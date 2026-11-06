@@ -168,6 +168,9 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 	}
 	data, err := os.ReadFile(reportPath)
 	if err != nil {
+		if r.missingReportAllowed(err) {
+			return nil
+		}
 		return report(fmt.Errorf("reading Bun final report: %w%s", err, r.stderrDetail()))
 	}
 	if err := p.reconcile(data); err != nil {
@@ -192,6 +195,22 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 		return report(fmt.Errorf("Bun exited without a reported test failure: %w%s", r.waitErr, r.stderrDetail()))
 	}
 	return nil
+}
+
+// Bun does not create a JUnit report when an otherwise successful file declares
+// no tests. Describe containers alone are also empty, but unknown records or any
+// actual test declaration must still be reconciled against a real report.
+func (r *inspectorRun) missingReportAllowed(err error) bool {
+	p := r.parser
+	if !errors.Is(err, os.ErrNotExist) || !r.waitSeen || r.waitErr != nil || p.hadDiagnostic || p.running() || p.unresolved() {
+		return false
+	}
+	for _, record := range p.records {
+		if record.found == nil || record.found.Type != "describe" {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *inspectorRun) send(e inspectorEvent) {

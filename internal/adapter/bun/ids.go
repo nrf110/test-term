@@ -14,7 +14,11 @@ const runtimeID = "bun:<bun>"
 // project-relative identity. Existing symlinks are resolved for both operands so
 // Bun's real paths (notably /private/tmp on macOS) match static discovery.
 func fileIdentity(root, path string) (id string, abs string, err error) {
-	if strings.HasPrefix(path, "file:") {
+	if path == "file:" {
+		return "", "", fmt.Errorf("Bun file URL has no path")
+	}
+	// Opaque file:relative names are valid raw paths, not absolute file URLs.
+	if strings.HasPrefix(path, "file:/") {
 		parsed, parseErr := url.Parse(path)
 		if parseErr != nil {
 			return "", "", parseErr
@@ -23,7 +27,7 @@ func fileIdentity(root, path string) (id string, abs string, err error) {
 			return "", "", fmt.Errorf("non-local Bun file URL %q", path)
 		}
 		path = filepath.FromSlash(parsed.Path)
-		if path == "" {
+		if !filepath.IsAbs(path) {
 			return "", "", fmt.Errorf("Bun file URL has no path")
 		}
 	}

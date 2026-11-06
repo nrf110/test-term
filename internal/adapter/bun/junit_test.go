@@ -181,3 +181,69 @@ func TestReconcileActiveRepeatWithSameFinalStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileDuplicateCompletionOrderWithLostTerminal(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		t.Run(map[bool]string{false: "complete", true: "lost-first-terminal"}[missing], func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			now := time.Unix(100, 0)
+			feed(t, p, now,
+				`{"method":"TestReporter.found","params":{"id":1,"name":"same","url":"/PROJECT/a.test.ts","line":3}}`,
+				`{"method":"TestReporter.found","params":{"id":2,"name":"same","url":"/PROJECT/a.test.ts","line":3}}`,
+				`{"method":"TestReporter.start","params":{"id":1}}`,
+				`{"method":"TestReporter.start","params":{"id":2}}`,
+				`{"method":"TestReporter.end","params":{"id":2,"status":"fail"}}`)
+			if !missing {
+				feed(t, p, now, `{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`)
+			}
+			report := `<testsuites><testsuite file="a.test.ts"><testcase name="same" line="3"><failure/></testcase><testcase name="same" line="3"/></testsuite></testsuites>`
+			if err := p.reconcile([]byte(report)); err != nil {
+				t.Fatal(err)
+			}
+			for id, status := range map[string]event.Status{
+				"bun:a.test.ts::test:same@3#1": event.StatusPass,
+				"bun:a.test.ts::test:same@3#2": event.StatusFail,
+			} {
+				if node := session.Get(id); node == nil || node.Status != status {
+					t.Fatalf("reassigned duplicate %s: %+v", id, node)
+				}
+			}
+			if p.running() || p.unresolved() {
+				t.Fatalf("lost terminal not repaired: active=%v", p.active)
+			}
+		})
+	}
+}
+
+func TestReconcileDeferredHelperOwnershipAcrossFiles(t *testing.T) {
+	session := engine.New()
+	p := newRunParser("/PROJECT", session.Apply)
+	feed(t, p, time.Unix(100, 0),
+		`{"method":"TestReporter.found","params":{"id":1,"name":"factory","type":"describe","url":"/PROJECT/helper.ts","line":2}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"case","url":"/PROJECT/helper.ts","line":3}}`,
+		`{"method":"TestReporter.end","params":{"id":2,"status":"pass"}}`,
+		`{"method":"TestReporter.found","params":{"id":3,"name":"factory","type":"describe","url":"/PROJECT/helper.ts","line":2}}`,
+		`{"method":"TestReporter.found","params":{"id":4,"parentId":3,"name":"case","url":"/PROJECT/helper.ts","line":3}}`,
+		`{"method":"TestReporter.end","params":{"id":4,"status":"fail"}}`)
+	report := `<testsuites>
+		<testsuite file="a.test.ts"><testsuite name="factory" line="2"><testcase name="case" line="3"/></testsuite></testsuite>
+		<testsuite file="b.test.ts"><testsuite name="factory" line="2"><testcase name="case" line="3"><failure/></testcase></testsuite></testsuite>
+	</testsuites>`
+	if err := p.reconcile([]byte(report)); err != nil {
+		t.Fatal(err)
+	}
+	for file, status := range map[string]event.Status{"a.test.ts": event.StatusPass, "b.test.ts": event.StatusFail} {
+		id := "bun:" + file + "::suite:factory@2#1::test:case@3#1"
+		node := session.Get(id)
+		if node == nil || node.Status != status || node.Location.File != "/PROJECT/helper.ts" || node.Location.Line != 3 {
+			t.Fatalf("helper lost identity, outcome or source: %+v", node)
+		}
+		if p.files[id] != "/PROJECT/"+file || p.files[node.ParentID] != "/PROJECT/"+file {
+			t.Fatalf("helper selections do not own %s: %v", file, p.files)
+		}
+	}
+	if summary := session.Summary(); summary.Total != 2 || summary.Passed != 1 || summary.Failed != 1 || p.unresolved() {
+		t.Fatalf("helper ownership created phantom leaves: %+v", summary)
+	}
+}

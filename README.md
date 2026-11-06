@@ -103,9 +103,13 @@ preloads remain in effect.
 
 Results stream through Bun's inspector as tests run. Because Bun can drop final
 inspector events during shutdown, `tt` also reads Bun's native JUnit report to
-repair missing final results; this does not defer live updates until process exit.
-Selecting a test/suite or rerunning failures executes its entire containing file,
-not an exact test-name filter.
+repair missing results without reassigning completed concurrent duplicate cases.
+Source locations remain at their declarations, including imported helpers.
+Top-level helper declarations wait for the final report to identify their owning
+test file; ordinary declarations and helpers inside known suites stream live.
+Selecting a test/suite or rerunning failures executes its entire owning test file,
+not the helper source file or an exact test-name filter. Successful zero-case runs
+remain successful even when Bun writes no report.
 
 Missing Bun, incompatible inspector capabilities, and execution/reporting errors
 appear as a **Bun runtime** error node. Concurrent errors without an inspector test

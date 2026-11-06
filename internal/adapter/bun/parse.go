@@ -26,6 +26,7 @@ type testRecord struct {
 	found    *foundRecord
 	stableID string
 	kind     event.Kind
+	runnable string // Set on top-level declarations; distinct from their source.
 	pending  []transition
 }
 
@@ -209,7 +210,21 @@ func (p *runParser) resolve() error {
 				continue
 			}
 			parentID := fileID
-			if found.ParentID > 0 {
+			if found.ParentID == 0 {
+				if record.runnable == "" {
+					if !testFileRe.MatchString(filepath.Base(abs)) {
+						// The inspector supplies declaration sources, not entrypoints.
+						// Native JUnit supplies ownership for top-level helpers.
+						continue
+					}
+					record.runnable = abs
+				}
+				fileID, _, err = fileIdentity(p.root, record.runnable)
+				if err != nil {
+					return err
+				}
+				parentID = fileID
+			} else {
 				parent := p.records[found.ParentID]
 				if parent == nil || parent.stableID == "" {
 					continue
@@ -228,9 +243,19 @@ func (p *runParser) resolve() error {
 					continue
 				}
 				if found.ParentID == 0 {
-					otherFile, _, err := p.recordFile(previous)
+					otherFile := ""
+					_, source, err := p.recordFile(previous)
 					if err != nil {
 						return err
+					}
+					if previous.runnable == "" && testFileRe.MatchString(filepath.Base(source)) {
+						previous.runnable = source
+					}
+					if previous.runnable != "" {
+						otherFile, _, err = fileIdentity(p.root, previous.runnable)
+						if err != nil {
+							return err
+						}
 					}
 					if otherFile == "" {
 						blocked = true
@@ -245,7 +270,9 @@ func (p *runParser) resolve() error {
 			if blocked {
 				continue
 			}
-			p.ensure(fileID, "", strings.TrimPrefix(fileID, "bun:"), event.KindFile, event.Location{File: abs})
+			if found.ParentID == 0 {
+				p.ensure(fileID, "", strings.TrimPrefix(fileID, "bun:"), event.KindFile, event.Location{File: record.runnable})
+			}
 			record.stableID = childIdentity(parentID, string(record.kind), *found.Name, found.Line, occurrence)
 			p.ensure(record.stableID, parentID, *found.Name, record.kind, event.Location{File: abs, Line: found.Line})
 			for _, action := range record.pending {
@@ -264,7 +291,11 @@ func (p *runParser) ensure(id, parent, name string, kind event.Kind, loc event.L
 	}
 	p.discovered[id] = true
 	p.locs[id] = loc
-	p.files[id] = loc.File
+	if parent == "" {
+		p.files[id] = loc.File
+	} else {
+		p.files[id] = p.files[parent]
+	}
 	p.emit(event.NodeDiscovered(id, parent, name, kind, &loc))
 }
 
