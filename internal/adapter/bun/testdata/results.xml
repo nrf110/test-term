@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="8" assertions="6" failures="2" skipped="2" time="0.013816">
+  <testsuite name="other_test.js" file="other_test.js" tests="1" assertions="1" failures="0" skipped="0" time="0" hostname="HOST">
+    <testcase name="waits for release" classname="" time="0.000613" file="other_test.js" line="4" assertions="1" />
+  </testsuite>
+  <testsuite name="math.test.ts" file="math.test.ts" tests="7" assertions="5" failures="2" skipped="2" time="0" hostname="HOST">
+    <testsuite name="arithmetic" file="math.test.ts" line="3" tests="7" assertions="5" failures="2" skipped="2" time="0" hostname="HOST">
+      <testcase name="adds" classname="arithmetic" time="0.00001" file="math.test.ts" line="4" assertions="1" />
+      <testcase name="fails intentionally" classname="arithmetic" time="0.000049" file="math.test.ts" line="5" assertions="1">
+        <failure type="AssertionError" />
+      </testcase>
+      <testcase name="skipped" classname="arithmetic" time="0" file="math.test.ts" line="6" assertions="0">
+        <skipped />
+      </testcase>
+      <testcase name="future" classname="arithmetic" time="0" file="math.test.ts" line="7" assertions="0">
+        <skipped message="TODO" />
+      </testcase>
+      <testsuite name="nested" file="math.test.ts" line="8" tests="1" assertions="1" failures="0" skipped="0" time="0" hostname="HOST">
+        <testcase name="still adds" classname="nested &amp;gt; arithmetic" time="0" file="math.test.ts" line="9" assertions="1" />
+      </testsuite>
+      <testcase name="same label" classname="arithmetic" time="0.000016" file="math.test.ts" line="11" assertions="1" />
+      <testcase name="same label" classname="arithmetic" time="0.000009" file="math.test.ts" line="11" assertions="1">
+        <failure type="AssertionError" />
+      </testcase>
+    </testsuite>
+  </testsuite>
+</testsuites>

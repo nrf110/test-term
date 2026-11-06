@@ -1,0 +1,402 @@
+package bun
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/nrf110/test-term/internal/adapter"
+	"github.com/nrf110/test-term/internal/event"
+)
+
+const compatibilityMessage = "Bun inspector test reporting is unavailable; use Bun 1.3.5 or newer."
+
+type inspectorEvent struct {
+	stream event.Stream
+	data   []byte
+	err    error
+	kind   string
+}
+
+type outputSink struct {
+	ctx    context.Context
+	events chan<- inspectorEvent
+	stream event.Stream
+}
+
+func (w outputSink) Write(p []byte) (int, error) {
+	e := inspectorEvent{kind: "output", stream: w.stream, data: append([]byte(nil), p...)}
+	select {
+	case w.events <- e:
+		return len(p), nil
+	case <-w.ctx.Done():
+		return 0, w.ctx.Err()
+	}
+}
+
+type inspectorRun struct {
+	parser       *runParser
+	emit         adapter.Emit
+	events       chan inspectorEvent
+	conn         *websocket.Conn
+	ioCtx        context.Context
+	stopIO       context.CancelFunc
+	cancel       context.CancelFunc
+	readers      sync.WaitGroup
+	waitSeen     bool
+	waitErr      error
+	socketClosed bool
+	stderr       string
+	line         string
+	endpoint     string
+}
+
+// Run streams native inspector results. Selected leaves and suites rerun their
+// containing files, matching Vitest; no exact test-name filtering is claimed.
+func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, emit adapter.Emit) error {
+	p := newRunParser(dir, emit)
+	a.mu.RLock()
+	hadDiagnostic := a.diagnostic
+	a.mu.RUnlock()
+	if hadDiagnostic {
+		emit(event.NodeFinished(runtimeID, event.StatusSkip, 0, nil))
+	}
+	defer func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		for id, loc := range p.locs {
+			a.locs[id] = loc
+		}
+		for id, file := range p.files {
+			a.files[id] = file
+		}
+		if p.hadDiagnostic {
+			a.diagnostic = true
+		}
+	}()
+	report := func(err error) error {
+		if ctx.Err() != nil {
+			p.finish(event.StatusSkip, "")
+			return ctx.Err()
+		}
+		p.finish(event.StatusError, err.Error())
+		p.diagnostic(err.Error())
+		return err
+	}
+	args := []string{"test", "--inspect-wait=127.0.0.1:0"}
+	if len(sel.NodeIDs) > 0 {
+		seen := map[string]bool{}
+		diagnosticOnly := true
+		a.mu.RLock()
+		for _, id := range sel.NodeIDs {
+			if id == runtimeID {
+				continue
+			}
+			diagnosticOnly = false
+			if file, ok := a.files[id]; ok && !seen[file] {
+				seen[file] = true
+				args = append(args, file)
+			}
+		}
+		a.mu.RUnlock()
+		if !diagnosticOnly && len(args) == 2 {
+			return report(errors.New("Bun selection contains no known test files"))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	reportDir, err := os.MkdirTemp("", "tt-bun-report-*")
+	if err != nil {
+		return report(fmt.Errorf("creating Bun report directory: %w", err))
+	}
+	defer os.RemoveAll(reportDir)
+	reportPath := filepath.Join(reportDir, "results.xml")
+	args = append(args, "--reporter=junit", "--reporter-outfile="+reportPath)
+	childCtx, cancel := context.WithCancel(ctx)
+	ioCtx, stopIO := context.WithCancel(context.Background())
+	r := &inspectorRun{parser: p, emit: emit, events: make(chan inspectorEvent, 256), ioCtx: ioCtx, stopIO: stopIO, cancel: cancel}
+	cmd := exec.CommandContext(childCtx, "bun", args...)
+	cmd.Dir = dir
+	// Descendants can retain inherited output pipes after Bun exits or is
+	// cancelled. Bound os/exec's copy-goroutine join as well as process lifetime.
+	cmd.WaitDelay = time.Second
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if key != "BUN_INSPECT" && key != "BUN_INSPECT_NOTIFY" && key != "FORCE_COLOR" && key != "NO_COLOR" {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	cmd.Env = append(cmd.Env, "NO_COLOR=1")
+	cmd.Stdout = outputSink{ioCtx, r.events, event.StreamStdout}
+	cmd.Stderr = outputSink{ioCtx, r.events, event.StreamStderr}
+	if err := cmd.Start(); err != nil {
+		cancel()
+		stopIO()
+		if errors.Is(err, exec.ErrNotFound) {
+			return report(fmt.Errorf("Bun is not available on PATH; install Bun to run native tests. %w", err))
+		}
+		return report(fmt.Errorf("starting Bun: %w", err))
+	}
+	r.readers.Add(1)
+	go func() { defer r.readers.Done(); err := cmd.Wait(); r.send(inspectorEvent{kind: "wait", err: err}) }()
+	defer r.close()
+	startup, stopStartup := context.WithTimeout(ctx, 10*time.Second)
+	defer stopStartup()
+	if err := r.initialize(startup); err != nil {
+		if ctx.Err() != nil {
+			return report(ctx.Err())
+		}
+		return report(fmt.Errorf("%s %w%s", compatibilityMessage, err, r.stderrDetail()))
+	}
+	stopStartup()
+	if err := r.run(ctx); err != nil {
+		return report(err)
+	}
+	if ctx.Err() != nil {
+		return report(ctx.Err())
+	}
+	data, err := os.ReadFile(reportPath)
+	if err != nil {
+		return report(fmt.Errorf("reading Bun final report: %w%s", err, r.stderrDetail()))
+	}
+	if err := p.reconcile(data); err != nil {
+		return report(fmt.Errorf("reconciling Bun final report: %w%s", err, r.stderrDetail()))
+	}
+	if p.unresolved() || p.running() {
+		var incomplete []string
+		for id, record := range p.records {
+			if record.stableID == "" {
+				incomplete = append(incomplete, fmt.Sprintf("unresolved protocol ID %d", id))
+			}
+			if _, active := p.active[id]; active {
+				incomplete = append(incomplete, fmt.Sprintf("unfinished %s", record.stableID))
+			}
+		}
+		return report(fmt.Errorf("Bun inspector left unresolved or unfinished tests (%s)%s", strings.Join(incomplete, ", "), r.stderrDetail()))
+	}
+	if p.hadDiagnostic {
+		return errors.New(strings.Join(p.diagnostics, "\n\n"))
+	}
+	if r.waitErr != nil && !p.failed {
+		return report(fmt.Errorf("Bun exited without a reported test failure: %w%s", r.waitErr, r.stderrDetail()))
+	}
+	return nil
+}
+
+func (r *inspectorRun) send(e inspectorEvent) {
+	select {
+	case r.events <- e:
+	case <-r.ioCtx.Done():
+	}
+}
+func (r *inspectorRun) stderrDetail() string {
+	if strings.TrimSpace(r.stderr) == "" {
+		return ""
+	}
+	return "\n" + strings.TrimSpace(r.stderr)
+}
+
+func (r *inspectorRun) consume(e inspectorEvent) error {
+	switch e.kind {
+	case "wait":
+		r.waitSeen = true
+		r.waitErr = e.err
+	case "socket":
+		r.socketClosed = true
+		return e.err
+	case "message":
+		return r.parser.handle(e.data, time.Now())
+	case "output":
+		text := string(e.data)
+		r.emit(event.Output("", e.stream, text))
+		if e.stream == event.StreamStderr {
+			r.stderr += text
+			if len(r.stderr) > 64<<10 {
+				r.stderr = r.stderr[len(r.stderr)-(64<<10):]
+			}
+			r.line += text
+			for {
+				line, rest, ok := strings.Cut(r.line, "\n")
+				if !ok {
+					break
+				}
+				r.line = rest
+				line = strings.TrimSpace(line)
+				if r.endpoint == "" && strings.HasPrefix(line, "ws:") {
+					u, err := url.Parse(line)
+					if err != nil || u.Scheme != "ws" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.Port() == "0" {
+						return fmt.Errorf("invalid Bun inspector endpoint %q", line)
+					}
+					r.endpoint = line
+				}
+			}
+			if len(r.line) > 64<<10 {
+				r.line = r.line[len(r.line)-(64<<10):]
+			}
+		}
+	}
+	return nil
+}
+
+func (r *inspectorRun) initialize(ctx context.Context) error {
+	for r.endpoint == "" {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case e := <-r.events:
+			if err := r.consume(e); err != nil {
+				return err
+			}
+			if r.waitSeen {
+				return fmt.Errorf("Bun exited before advertising its inspector: %v", r.waitErr)
+			}
+		}
+	}
+	conn, _, err := websocket.Dial(ctx, r.endpoint, nil)
+	if err != nil {
+		return err
+	}
+	r.conn = conn
+	conn.SetReadLimit(16 << 20)
+	r.readers.Add(1)
+	go func() {
+		defer r.readers.Done()
+		for {
+			_, data, err := conn.Read(r.ioCtx)
+			if err != nil {
+				r.send(inspectorEvent{kind: "socket", err: err})
+				return
+			}
+			r.send(inspectorEvent{kind: "message", data: data})
+		}
+	}()
+	commands := []struct {
+		method string
+		params any
+	}{
+		{"Inspector.enable", nil}, {"Runtime.enable", nil}, {"Debugger.enable", nil},
+		{"Debugger.setBreakpointsActive", map[string]bool{"active": false}},
+		{"Debugger.setPauseOnDebuggerStatements", map[string]bool{"enabled": false}},
+		{"Debugger.setPauseOnExceptions", map[string]string{"state": "none"}},
+		{"LifecycleReporter.enable", nil}, {"TestReporter.enable", nil},
+		{"Inspector.initialized", nil},
+	}
+	for i, c := range commands {
+		request := struct {
+			ID     int    `json:"id"`
+			Method string `json:"method"`
+			Params any    `json:"params,omitempty"`
+		}{i + 1, c.method, c.params}
+		if err := wsjson.Write(ctx, conn, request); err != nil {
+			return err
+		}
+		replied := false
+		for !replied {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case e := <-r.events:
+				if e.kind == "message" {
+					var reply struct {
+						ID    int             `json:"id"`
+						Error json.RawMessage `json:"error"`
+					}
+					if err := json.Unmarshal(e.data, &reply); err != nil {
+						return err
+					}
+					if len(reply.Error) > 0 && string(reply.Error) != "null" {
+						return fmt.Errorf("%s: %s", c.method, reply.Error)
+					}
+					if reply.ID == i+1 {
+						replied = true
+						continue
+					}
+				}
+				if err := r.consume(e); err != nil {
+					return err
+				}
+				if r.waitSeen && i < len(commands)-1 {
+					return fmt.Errorf("Bun exited during inspector initialization: %v", r.waitErr)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (r *inspectorRun) run(ctx context.Context) error {
+	var deadline <-chan time.Time
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	var transportErr error
+	for {
+		if r.waitSeen && r.socketClosed {
+			return transportErr
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline:
+			if !r.waitSeen {
+				r.cancel()
+				if transportErr == nil {
+					transportErr = errors.New("inspector closed while Bun was still running")
+				}
+				return fmt.Errorf("Bun inspector connection lost: %w%s", transportErr, r.stderrDetail())
+			}
+			return nil
+		case e := <-r.events:
+			err := r.consume(e)
+			if err != nil && e.kind != "socket" {
+				return fmt.Errorf("Bun inspector: %w", err)
+			}
+			// A normal process exit closes the socket without a WebSocket close frame.
+			// Give Wait and final reporter frames time to arrive before diagnosing it.
+			if e.kind == "socket" && !r.waitSeen {
+				transportErr = nil
+				if websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+					transportErr = err
+				}
+			}
+			if (r.waitSeen || r.socketClosed) && timer == nil {
+				timer = time.NewTimer(time.Second)
+				deadline = timer.C
+			}
+			if r.waitSeen && r.socketClosed {
+				return nil
+			}
+		}
+	}
+}
+
+func (r *inspectorRun) close() {
+	r.cancel()
+	if r.conn != nil {
+		_ = r.conn.CloseNow()
+	}
+	// Wait joins os/exec's output copy goroutines; keep consuming their writes
+	// until its single owner reports completion, including on initialization errors.
+	for !r.waitSeen {
+		e := <-r.events
+		if e.kind == "output" || e.kind == "wait" {
+			_ = r.consume(e)
+		}
+	}
+	r.stopIO()
+	r.readers.Wait()
+}

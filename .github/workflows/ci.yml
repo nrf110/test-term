@@ -22,6 +22,9 @@ jobs:
         with:
           go-version: stable
           cache: true
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.5"
       - name: Build
         run: go build ./...
       - name: Vet

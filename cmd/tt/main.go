@@ -21,6 +21,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/nrf110/test-term/internal/adapter"
+	"github.com/nrf110/test-term/internal/adapter/bun"
 	"github.com/nrf110/test-term/internal/adapter/gotest"
 	"github.com/nrf110/test-term/internal/adapter/pytest"
 	"github.com/nrf110/test-term/internal/adapter/vitest"
@@ -103,7 +104,7 @@ func dirArg(args []string) string {
 
 // registry returns the adapters available in this build.
 func registry() *adapter.Registry {
-	return adapter.NewRegistry(gotest.New(), vitest.New(), pytest.New())
+	return adapter.NewRegistry(gotest.New(), vitest.New(), pytest.New(), bun.New())
 }
 
 // setupEngine detects frameworks under dir, discovers tests, and returns a ready

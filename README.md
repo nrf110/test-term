@@ -13,7 +13,8 @@ and AI agents over MCP all watch and drive the **same** test session.
 
 ## Features
 
-- **Multiple frameworks** in one view: Go (`go test`), **Vitest**, and **pytest**.
+- **Multiple frameworks** in one view: Go (`go test`), **Vitest**, **pytest**, and
+  **Bun native tests** (`bun test`).
 - **Tree view** suited to hierarchical BDD/spec suites (describe/it, classes,
   parametrized cases), with live pass/fail/skip status and roll-ups.
 - **Headless engine**: run tests on a remote/sandboxed devbox and observe them
@@ -75,6 +76,7 @@ path used for remote engines.
 | **Go** | `go.mod` | Uses `go test -json`; discovery via `go list` + AST. |
 | **Vitest** | vitest config or `vitest` in `package.json` | Uses the JSON reporter; files discovered by glob, test cases populate on run. |
 | **pytest** | `pytest.ini`/`conftest.py`/test files | Discovery via `--collect-only`; runs via the **`pytest-reportlog`** plugin. |
+| **Bun** | `bun test` script, `[test]` in `bunfig.toml`, or `bun:test` imports in test files | Live native inspector events; native JUnit reconciles results lost at process exit. Requires Bun 1.3.5+. Selected/rerun-failed tests run their containing files. |
 
 ### pytest requires `pytest-reportlog`
 
@@ -87,6 +89,31 @@ pip install pytest-reportlog
 ```
 
 If it's missing, `tt` shows a setup-error node explaining how to install it.
+
+### Bun native tests
+
+Install [Bun](https://bun.com/docs/installation) 1.3.5 or newer on PATH, then run
+`tt` in a project using `bun:test`. No reporter package or npm install is needed.
+Using Bun only as a package manager or to launch Vitest does not enable this adapter.
+
+Discovery lists test files without executing them and honors `[test].root` in
+`bunfig.toml`. Suites and cases populate live during execution, including nested
+describes, skipped tests, and repeated `test.each` cases. Bun's configuration and
+preloads remain in effect.
+
+Results stream through Bun's inspector as tests run. Because Bun can drop final
+inspector events during shutdown, `tt` also reads Bun's native JUnit report to
+repair missing final results; this does not defer live updates until process exit.
+Selecting a test/suite or rerunning failures executes its entire containing file,
+not an exact test-name filter.
+
+Missing Bun, incompatible inspector capabilities, and execution/reporting errors
+appear as a **Bun runtime** error node. Concurrent errors without an inspector test
+ID are labeled as shared context rather than attributed to an arbitrary test.
+
+Cancellation stops Bun and bounds output-pipe cleanup, even if a background
+subprocess retains an inherited stream. Tests remain responsible for cleaning up
+their own background subprocesses.
 
 ## Configuration
 
@@ -141,8 +168,8 @@ An adapter is one Go package implementing four methods
 
 Everything an adapter emits is in the normalized event vocabulary
 ([`internal/event`](internal/event/event.go)); nothing else in the system knows
-about a specific framework. See the Go, Vitest, and pytest adapters for
-worked examples, each with golden-file parser tests.
+about a specific framework. See the Go, Vitest, pytest, and Bun adapters for
+worked examples with parser fixtures and real-runtime integration tests.
 
 ## Development
 

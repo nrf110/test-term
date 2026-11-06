@@ -1,0 +1,15 @@
+{"method":"TestReporter.found","params":{"id":1,"url":"/PROJECT/probe.test.ts","line":3,"name":"fast pass","type":"test"}}
+{"method":"TestReporter.found","params":{"id":2,"url":"/PROJECT/probe.test.ts","line":4,"name":"nested","type":"describe"}}
+{"method":"TestReporter.found","params":{"id":3,"url":"/PROJECT/probe.test.ts","line":9,"name":"gate","type":"test"}}
+{"method":"TestReporter.found","params":{"id":4,"url":"/PROJECT/probe.test.ts","line":5,"name":"failure","type":"test","parentId":2}}
+{"method":"TestReporter.found","params":{"id":5,"url":"/PROJECT/probe.test.ts","line":6,"name":"skipped","type":"test","parentId":2}}
+{"method":"TestReporter.found","params":{"id":6,"url":"/PROJECT/probe.test.ts","line":7,"name":"future","type":"test","parentId":2}}
+{"method":"TestReporter.start","params":{"id":1}}
+{"method":"TestReporter.end","params":{"id":1,"status":"pass","elapsed":590250}}
+{"method":"TestReporter.start","params":{"id":4}}
+{"method":"LifecycleReporter.error","params":{"message":"expect(received).toBe(expected)\n\nExpected: 2\nReceived: 1\n","name":"Error","urls":[],"lineColumns":[],"sourceLines":["","","","","",""]}}
+{"method":"TestReporter.end","params":{"id":4,"status":"fail","elapsed":2069250}}
+{"method":"TestReporter.end","params":{"id":5,"status":"skip","elapsed":0}}
+{"method":"TestReporter.end","params":{"id":6,"status":"todo","elapsed":0}}
+{"method":"TestReporter.start","params":{"id":3}}
+{"method":"TestReporter.end","params":{"id":3,"status":"pass","elapsed":983325167}}

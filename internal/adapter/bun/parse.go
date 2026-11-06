@@ -1,0 +1,422 @@
+package bun
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/nrf110/test-term/internal/adapter"
+	"github.com/nrf110/test-term/internal/event"
+)
+
+type foundRecord struct {
+	ID       int     `json:"id"`
+	URL      string  `json:"url"`
+	ScriptID string  `json:"scriptId"`
+	Line     int     `json:"line"`
+	Name     *string `json:"name"`
+	Type     string  `json:"type"`
+	ParentID int     `json:"parentId"`
+}
+
+type testRecord struct {
+	found    *foundRecord
+	stableID string
+	kind     event.Kind
+	pending  []transition
+}
+
+type execution struct {
+	start   time.Time
+	details []event.Failure
+}
+
+type transition struct {
+	start     bool
+	at        time.Time
+	status    event.Status
+	execution *execution
+}
+
+// runParser belongs to one run and is used only by the transport coordinator.
+// Numeric inspector IDs never escape this parser into the persistent test tree.
+type runParser struct {
+	root          string
+	emit          adapter.Emit
+	locs          map[string]event.Location
+	files         map[string]string
+	failed        bool
+	hadDiagnostic bool
+	diagnostics   []string
+	scripts       map[string]string
+	records       map[int]*testRecord
+	declarations  []*testRecord
+	active        map[int]*execution
+	discovered    map[string]bool
+	terminal      map[string]event.Event
+}
+
+func newRunParser(root string, emit adapter.Emit) *runParser {
+	return &runParser{
+		root: root, emit: emit,
+		locs: make(map[string]event.Location), files: make(map[string]string),
+		scripts: make(map[string]string), records: make(map[int]*testRecord),
+		active: make(map[int]*execution), discovered: make(map[string]bool),
+		terminal: make(map[string]event.Event),
+	}
+}
+
+func (p *runParser) handle(data []byte, now time.Time) error {
+	var envelope struct {
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return fmt.Errorf("decode Bun inspector message: %w", err)
+	}
+	if len(envelope.Error) > 0 && !bytes.Equal(bytes.TrimSpace(envelope.Error), []byte("null")) {
+		return fmt.Errorf("Bun inspector error: %s", envelope.Error)
+	}
+	switch envelope.Method {
+	case "Debugger.scriptParsed":
+		var script struct {
+			ID  string `json:"scriptId"`
+			URL string `json:"url"`
+		}
+		if err := decodeParams(envelope.Params, &script); err != nil {
+			return fmt.Errorf("Debugger.scriptParsed: %w", err)
+		}
+		if script.ID == "" {
+			return fmt.Errorf("Debugger.scriptParsed: missing scriptId")
+		}
+		p.scripts[script.ID] = script.URL
+		return p.resolve()
+	case "TestReporter.found":
+		var found foundRecord
+		if err := decodeParams(envelope.Params, &found); err != nil {
+			return fmt.Errorf("TestReporter.found: %w", err)
+		}
+		if found.ID <= 0 || found.Name == nil || found.Line < 0 || found.ParentID < 0 || found.ParentID == found.ID || (found.Type != "" && found.Type != "test" && found.Type != "describe") || (found.URL == "" && found.ScriptID == "") {
+			return fmt.Errorf("TestReporter.found: invalid test declaration")
+		}
+		record := p.record(found.ID)
+		if record.found != nil {
+			return fmt.Errorf("TestReporter.found: duplicate id %d", found.ID)
+		}
+		record.found = &found
+		record.kind = event.KindTest
+		if found.Type == "describe" {
+			record.kind = event.KindSuite
+			delete(p.active, found.ID)
+		}
+		p.declarations = append(p.declarations, record)
+		return p.resolve()
+	case "TestReporter.start", "TestReporter.end":
+		var params struct {
+			ID     int    `json:"id"`
+			Status string `json:"status"`
+		}
+		if err := decodeParams(envelope.Params, &params); err != nil {
+			return fmt.Errorf("%s: %w", envelope.Method, err)
+		}
+		if params.ID <= 0 {
+			return fmt.Errorf("%s: invalid test id", envelope.Method)
+		}
+		record := p.record(params.ID)
+		action := transition{at: now, start: envelope.Method == "TestReporter.start"}
+		if action.start {
+			action.execution = &execution{start: now}
+			if record.kind != event.KindSuite {
+				p.active[params.ID] = action.execution
+			}
+		} else {
+			var err error
+			action.status, err = resultStatus(params.Status)
+			if err != nil {
+				return err
+			}
+			action.execution = p.active[params.ID]
+			delete(p.active, params.ID)
+		}
+		if record.stableID == "" {
+			record.pending = append(record.pending, action)
+		} else {
+			p.apply(record, action)
+		}
+	case "LifecycleReporter.error":
+		failure, err := p.errorDetail(envelope.Params)
+		if err != nil {
+			return err
+		}
+		if len(p.active) == 0 {
+			p.diagnostic(failure.Message)
+			return nil
+		}
+		if len(p.active) > 1 {
+			failure.Message = "Concurrent Bun error context (the inspector does not identify the owning test):\n" + failure.Message
+		}
+		for _, active := range p.active {
+			active.details = append(active.details, failure)
+		}
+	}
+	return nil
+}
+
+func decodeParams(data json.RawMessage, target any) error {
+	if len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return fmt.Errorf("missing params")
+	}
+	return json.Unmarshal(data, target)
+}
+
+func (p *runParser) record(id int) *testRecord {
+	if record := p.records[id]; record != nil {
+		return record
+	}
+	record := &testRecord{}
+	p.records[id] = record
+	return record
+}
+
+func (p *runParser) recordFile(record *testRecord) (string, string, error) {
+	path := record.found.URL
+	if path == "" {
+		path = p.scripts[record.found.ScriptID]
+	}
+	if path == "" {
+		return "", "", nil
+	}
+	return fileIdentity(p.root, path)
+}
+
+func (p *runParser) resolve() error {
+	for changed := true; changed; {
+		changed = false
+		for index, record := range p.declarations {
+			if record.stableID != "" {
+				continue
+			}
+			found := record.found
+			fileID, abs, err := p.recordFile(record)
+			if err != nil {
+				return fmt.Errorf("TestReporter.found: %w", err)
+			}
+			if fileID == "" {
+				continue
+			}
+			parentID := fileID
+			if found.ParentID > 0 {
+				parent := p.records[found.ParentID]
+				if parent == nil || parent.stableID == "" {
+					continue
+				}
+				if parent.kind != event.KindSuite {
+					return fmt.Errorf("TestReporter.found: parent %d is not a describe", found.ParentID)
+				}
+				parentID = parent.stableID
+			}
+			// Count declaration order, not resolution order: a delayed script or
+			// parent must not swap the identities of duplicate test.each cases.
+			occurrence, blocked := 1, false
+			for _, previous := range p.declarations[:index] {
+				other := previous.found
+				if other.ParentID != found.ParentID || previous.kind != record.kind || *other.Name != *found.Name || other.Line != found.Line {
+					continue
+				}
+				if found.ParentID == 0 {
+					otherFile, _, err := p.recordFile(previous)
+					if err != nil {
+						return err
+					}
+					if otherFile == "" {
+						blocked = true
+						break
+					}
+					if otherFile != fileID {
+						continue
+					}
+				}
+				occurrence++
+			}
+			if blocked {
+				continue
+			}
+			p.ensure(fileID, "", strings.TrimPrefix(fileID, "bun:"), event.KindFile, event.Location{File: abs})
+			record.stableID = childIdentity(parentID, string(record.kind), *found.Name, found.Line, occurrence)
+			p.ensure(record.stableID, parentID, *found.Name, record.kind, event.Location{File: abs, Line: found.Line})
+			for _, action := range record.pending {
+				p.apply(record, action)
+			}
+			record.pending = nil
+			changed = true
+		}
+	}
+	return nil
+}
+
+func (p *runParser) ensure(id, parent, name string, kind event.Kind, loc event.Location) {
+	if p.discovered[id] {
+		return
+	}
+	p.discovered[id] = true
+	p.locs[id] = loc
+	p.files[id] = loc.File
+	p.emit(event.NodeDiscovered(id, parent, name, kind, &loc))
+}
+
+func (p *runParser) apply(record *testRecord, action transition) {
+	if record.kind != event.KindTest {
+		return
+	}
+	id := record.stableID
+	if action.start {
+		p.emit(event.NodeStarted(id))
+		return
+	}
+	var duration int64
+	if action.execution != nil {
+		duration = action.at.Sub(action.execution.start).Round(time.Millisecond).Milliseconds()
+		if duration < 0 {
+			duration = 0
+		}
+	}
+	var failure *event.Failure
+	if action.status == event.StatusFail || action.status == event.StatusError {
+		p.failed = true
+		fallback := "Bun test failed"
+		if action.status == event.StatusError {
+			fallback = "Bun test timed out"
+		}
+		failure = executionFailure(action.execution, fallback)
+		if len(failure.Frames) > 0 {
+			frame := failure.Frames[0]
+			p.locs[id] = event.Location{File: frame.File, Line: frame.Line, Col: frame.Col}
+		}
+	}
+	result := event.NodeFinished(id, action.status, duration, failure)
+	p.terminal[id] = result
+	p.emit(result)
+}
+
+func executionFailure(active *execution, fallback string) *event.Failure {
+	failure := &event.Failure{}
+	if active != nil {
+		for _, detail := range active.details {
+			if failure.Message != "" {
+				failure.Message += "\n\n"
+			}
+			failure.Message += detail.Message
+			failure.Frames = append(failure.Frames, detail.Frames...)
+		}
+	}
+	if failure.Message == "" {
+		failure.Message = fallback
+	}
+	return failure
+}
+
+func resultStatus(status string) (event.Status, error) {
+	switch status {
+	case "pass":
+		return event.StatusPass, nil
+	case "fail":
+		return event.StatusFail, nil
+	case "timeout":
+		return event.StatusError, nil
+	case "skip", "todo", "skipped_because_label":
+		return event.StatusSkip, nil
+	default:
+		return "", fmt.Errorf("TestReporter.end: unknown status %q", status)
+	}
+}
+
+func (p *runParser) errorDetail(params json.RawMessage) (event.Failure, error) {
+	var detail struct {
+		Name        string   `json:"name"`
+		Message     string   `json:"message"`
+		URLs        []string `json:"urls"`
+		LineColumns []int    `json:"lineColumns"`
+		SourceLines []string `json:"sourceLines"`
+	}
+	if err := decodeParams(params, &detail); err != nil {
+		return event.Failure{}, fmt.Errorf("LifecycleReporter.error: %w", err)
+	}
+	if (strings.TrimSpace(detail.Name) == "" && strings.TrimSpace(detail.Message) == "") || len(detail.LineColumns) != 2*len(detail.URLs) {
+		return event.Failure{}, fmt.Errorf("LifecycleReporter.error: invalid error detail")
+	}
+	failure := event.Failure{Message: strings.TrimSpace(detail.Name)}
+	if message := strings.TrimSpace(detail.Message); message != "" {
+		if failure.Message != "" {
+			failure.Message += ": "
+		}
+		failure.Message += message
+	}
+	for _, source := range detail.SourceLines {
+		if strings.TrimSpace(source) != "" {
+			failure.Message += "\n" + source
+		}
+	}
+	for index, path := range detail.URLs {
+		line, col := detail.LineColumns[2*index], detail.LineColumns[2*index+1]
+		if line < 0 || col < 0 {
+			return event.Failure{}, fmt.Errorf("LifecycleReporter.error: negative source coordinates")
+		}
+		if path == "" || (!filepath.IsAbs(path) && strings.Contains(path, ":") && !strings.HasPrefix(path, "file:")) {
+			continue
+		}
+		_, abs, err := fileIdentity(p.root, path)
+		if err != nil {
+			return event.Failure{}, fmt.Errorf("LifecycleReporter.error: %w", err)
+		}
+		if strings.Contains("/"+filepath.ToSlash(abs)+"/", "/node_modules/") {
+			continue
+		}
+		failure.Frames = append(failure.Frames, event.Frame{File: abs, Line: line, Col: col})
+	}
+	return failure, nil
+}
+
+func (p *runParser) diagnostic(message string) {
+	if !p.hadDiagnostic {
+		p.emit(event.NodeDiscovered(runtimeID, "", "Bun runtime", event.KindTest, nil))
+		p.hadDiagnostic = true
+	}
+	p.diagnostics = append(p.diagnostics, message)
+	p.failed = true
+	p.emit(event.NodeFinished(runtimeID, event.StatusError, 0, &event.Failure{Message: strings.Join(p.diagnostics, "\n\n")}))
+}
+
+func (p *runParser) unresolved() bool {
+	for _, record := range p.records {
+		if record.stableID == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *runParser) running() bool { return len(p.active) > 0 }
+
+// finish never changes completed tests, and cancellation does not manufacture
+// an assertion failure. The transport separately emits infrastructure detail.
+func (p *runParser) finish(status event.Status, message string) {
+	for _, record := range p.declarations {
+		if record.kind != event.KindTest || record.stableID == "" {
+			continue
+		}
+		if _, ok := p.active[record.found.ID]; !ok {
+			continue
+		}
+		var failure *event.Failure
+		if status == event.StatusError || status == event.StatusFail {
+			failure = &event.Failure{Message: message}
+			p.failed = true
+		}
+		p.emit(event.NodeFinished(record.stableID, status, 0, failure))
+	}
+	clear(p.active)
+}

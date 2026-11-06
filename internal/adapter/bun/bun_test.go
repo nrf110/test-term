@@ -1,0 +1,381 @@
+package bun
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/nrf110/test-term/internal/event"
+)
+
+func writeBunFiles(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for name, contents := range files {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func bunScriptPackage(t *testing.T, command string) string {
+	t.Helper()
+	contents, err := json.Marshal(map[string]any{"scripts": map[string]string{"test:native": command}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(contents)
+}
+
+func TestDetectBunScripts(t *testing.T) {
+	cases := []struct {
+		command string
+		want    bool
+	}{
+		{"bun test", true},
+		{"bun test --coverage", true},
+		{"prepare; bun test", true},
+		{"prepare && bun test", true},
+		{"prepare || bun test", true},
+		{"MODE=test BUN_DEBUG=0 bun test", true},
+		{"MODE= bun test", true},
+		{`MODE="with spaces" bun test`, true},
+		{"env MODE=test bun test", true},
+		{"MODE=test env OTHER=yes bun test", true},
+		{"bun run test", false},
+		{"echo bun test", false},
+		{"bunx vitest", false},
+		{"bun test:unit", false},
+		{"notbun test", false},
+		{"vitest --run", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.command, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{"package.json": bunScriptPackage(t, tc.command)})
+			got, ok := New().Detect(root)
+			if ok != tc.want || ok && got.RootDir != root {
+				t.Fatalf("Detect = %+v, %v; want detected=%v at %s", got, ok, tc.want, root)
+			}
+		})
+	}
+}
+
+func TestDetectBunImports(t *testing.T) {
+	for _, source := range []string{
+		`import { test, expect } from "bun:test";`,
+		"import\n{ test }\nfrom\n'bun:test';",
+		`import * as tests from "bun:test";`,
+		`import tests from "bun:test";`,
+		`import tests, { test } from "bun:test";`,
+		`import type { TestOptions } from "bun:test";`,
+		`import "bun:test";`,
+		`export { test } from "bun:test";`,
+		`export * from "bun:test";`,
+		`const tests = import("bun:test");`,
+		"const tests = require(\n'bun:test'\n);",
+		`import{test}from"bun:test";`,
+		`export{test}from"bun:test";`,
+	} {
+		t.Run(source, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{"native_test.mts": source})
+			got, ok := New().Detect(root)
+			if !ok || got.RootDir != root {
+				t.Fatalf("standalone import Detect = %+v, %v; want %s", got, ok, root)
+			}
+		})
+	}
+}
+
+func TestDetectBunNativeEvidence(t *testing.T) {
+	cases := []struct {
+		name  string
+		files map[string]string
+		want  bool
+	}{
+		{"test table", map[string]string{"bunfig.toml": "[test]\n"}, true},
+		{"configured test table", map[string]string{"bunfig.toml": "[test]\nroot = 'tests'\n"}, true},
+		{"malformed package with import", map[string]string{"package.json": "{", "math.test.ts": `import {test} from 'bun:test'`}, true},
+		{"malformed bunfig with script", map[string]string{"bunfig.toml": "[test", "package.json": `{"scripts":{"test":"bun test"}}`}, true},
+		{"lockfile package manager vitest", map[string]string{
+			"bun.lock": "{}", "bun.lockb": "lock", "package.json": `{"packageManager":"bun@1.3.5","devDependencies":{"vitest":"*","@types/bun":"*"},"scripts":{"test":"bun run test"}}`,
+			"math.test.ts": `import {test} from 'vitest'`,
+		}, false},
+		{"bare bunfig", map[string]string{"bunfig.toml": "telemetry = false\n", "math.test.ts": "test('generic', () => {})"}, false},
+		{"malformed bunfig alone", map[string]string{"bunfig.toml": "[test"}, false},
+		{"malformed package alone", map[string]string{"package.json": "{\"scripts\": \"bun test\""}, false},
+		{"module mention", map[string]string{"math.test.ts": `const label = "bun:test";`}, false},
+		{"non-test source import", map[string]string{"main.ts": `import {test} from 'bun:test'`}, false},
+		{"empty", map[string]string{}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, tc.files)
+			got, ok := New().Detect(root)
+			if ok != tc.want || ok && got.RootDir != root {
+				t.Fatalf("Detect = %+v, %v; want %v at %s", got, ok, tc.want, root)
+			}
+		})
+	}
+}
+
+func TestDetectBunNearestBoundary(t *testing.T) {
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{
+		"package.json":                   bunScriptPackage(t, "bun test"),
+		"native/package.json":            bunScriptPackage(t, "bun test"),
+		"native/src/nested/placeholder":  "",
+		"other/package.json":             `{"scripts":{"test":"vitest"}}`,
+		"other/src/nested/placeholder":   "",
+		"configured/bunfig.toml":         "telemetry = false\n",
+		"configured/nested/placeholder":  "",
+		"without-boundary/nested/unused": "",
+	})
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"native/src/nested", filepath.Join(root, "native")},
+		{"without-boundary/nested", root},
+		{"other/src/nested", ""},
+		{"configured/nested", ""},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			got, ok := New().Detect(filepath.Join(root, tc.path))
+			if ok != (tc.want != "") || ok && got.RootDir != tc.want {
+				t.Fatalf("Detect = %+v, %v; want root %q", got, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestBunWalkerExclusionsAndExplicitRoot(t *testing.T) {
+	for _, name := range []string{"node_modules", "vendor", "testdata", "dist", "build", "coverage", ".hidden"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":                        "{}",
+				filepath.Join(name, "native.test.ts"): `import {test} from 'bun:test'`,
+			})
+			if detection, ok := New().Detect(root); ok {
+				t.Fatalf("nested excluded import detected: %+v", detection)
+			}
+			var events []event.Event
+			if err := New().Discover(context.Background(), root, func(e event.Event) { events = append(events, e) }); err != nil {
+				t.Fatal(err)
+			}
+			if len(events) != 0 {
+				t.Fatalf("excluded files discovered: %+v", events)
+			}
+			// An explicitly supplied excluded directory is still a valid walk root.
+			explicit := filepath.Join(root, name)
+			if err := New().Discover(context.Background(), explicit, func(e event.Event) { events = append(events, e) }); err != nil {
+				t.Fatal(err)
+			}
+			if len(events) != 1 || events[0].NodeID != "bun:native.test.ts" {
+				t.Fatalf("explicit walk root = %+v", events)
+			}
+		})
+	}
+}
+
+func TestDiscoverBunFilesAndLocations(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{"plain.ts": "", "wrong.test.json": "", "suffix.test.ts.bak": ""}
+	want := make(map[string]bool)
+	for _, suffix := range []string{".test", "_test", ".spec", "_spec"} {
+		for _, extension := range []string{"js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"} {
+			name := "nested/case" + suffix + "." + extension
+			files[name] = "throw new Error('discovery must never execute this')"
+			want["bun:"+name] = true
+		}
+	}
+	files["name::with space.test.ts"] = ""
+	want["bun:name::with space.test.ts"] = true
+	writeBunFiles(t, root, files)
+	a := New()
+	seen := make(map[string]bool)
+	err := a.Discover(context.Background(), root, func(e event.Event) {
+		if !want[e.NodeID] || seen[e.NodeID] {
+			t.Errorf("unexpected or repeated node: %+v", e)
+		}
+		seen[e.NodeID] = true
+		if e.Type != event.TypeNodeDiscovered || e.NodeKind != event.KindFile || e.ParentID != "" {
+			t.Errorf("not a root file: %+v", e)
+		}
+		if e.Location == nil || !filepath.IsAbs(e.Location.File) {
+			t.Fatalf("not an absolute source location: %+v", e)
+		}
+		if loc, ok := a.Locate(e.NodeID); !ok || loc != *e.Location {
+			t.Errorf("Locate = %+v, %v; want %+v", loc, ok, e.Location)
+		}
+		if a.files[e.NodeID] != e.Location.File {
+			t.Errorf("containing file for %q = %q; want %q", e.NodeID, a.files[e.NodeID], e.Location.File)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(seen, want) {
+		t.Fatalf("discovered IDs = %v; want %v", seen, want)
+	}
+	if _, ok := a.Locate("bun:missing"); ok {
+		t.Fatal("unknown node has a location")
+	}
+}
+
+func TestDiscoverBunConfiguredRoots(t *testing.T) {
+	for _, configured := range []string{"", "tests", "../outside"} {
+		t.Run(configured, func(t *testing.T) {
+			base := t.TempDir()
+			root := filepath.Join(base, "project")
+			writeBunFiles(t, root, map[string]string{
+				"bunfig.toml": "[test]\nroot = '" + configured + "'\n",
+				"top.test.ts": "", "tests/inner.spec.cts": "",
+			})
+			writeBunFiles(t, base, map[string]string{"outside/external_test.js": ""})
+			var got []string
+			if err := New().Discover(context.Background(), root, func(e event.Event) { got = append(got, e.NodeID) }); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string][]string{
+				"":           {"bun:tests/inner.spec.cts", "bun:top.test.ts"},
+				"tests":      {"bun:tests/inner.spec.cts"},
+				"../outside": {"bun:../outside/external_test.js"},
+			}[configured]
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("configured root %q discovered %v; want %v", configured, got, want)
+			}
+		})
+	}
+}
+
+func TestDiscoverBunErrorsAndEmpty(t *testing.T) {
+	for _, contents := range []string{"[test", "[test]\nroot = 42\n", "test = 'not a table'\n"} {
+		t.Run(contents, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"bunfig.toml":  contents,
+				"package.json": bunScriptPackage(t, "bun test"),
+			})
+			if _, ok := New().Detect(root); !ok {
+				t.Fatal("independent script evidence should still detect malformed config")
+			}
+			if err := New().Discover(context.Background(), root, func(event.Event) { t.Error("invalid configuration emitted a node") }); err == nil {
+				t.Fatal("invalid bunfig was ignored")
+			}
+		})
+	}
+	root := t.TempDir()
+	if err := New().Discover(context.Background(), root, func(event.Event) { t.Error("empty project emitted a node") }); err != nil {
+		t.Fatal(err)
+	}
+	writeBunFiles(t, root, map[string]string{"bunfig.toml": "[test]\nroot = 'missing'\n"})
+	if err := New().Discover(context.Background(), root, func(event.Event) {}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing configured root error = %v", err)
+	}
+}
+
+func TestDiscoverBunCancellation(t *testing.T) {
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{"a.test.ts": "", "b.test.ts": ""})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := New().Discover(ctx, root, func(event.Event) { t.Error("canceled discovery emitted a node") }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled Discover = %v", err)
+	}
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	var names []string
+	err := New().Discover(ctx, root, func(e event.Event) {
+		names = append(names, e.Name)
+		cancel()
+	})
+	if !errors.Is(err, context.Canceled) || !reflect.DeepEqual(names, []string{"a.test.ts"}) {
+		t.Fatalf("mid-walk cancellation = %v, files %v", err, names)
+	}
+}
+
+func TestBunFileIdentityPathsAndURLs(t *testing.T) {
+	root := t.TempDir()
+	name := "name::with space.test.ts"
+	writeBunFiles(t, root, map[string]string{name: ""})
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAbs := filepath.Join(canonical, name)
+	fileURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(root, name))}).String()
+	for _, path := range []string{name, filepath.Join(root, name), fileURL} {
+		id, abs, err := fileIdentity(root, path)
+		if err != nil || id != "bun:"+name || abs != wantAbs {
+			t.Fatalf("fileIdentity(%q) = %q, %q, %v", path, id, abs, err)
+		}
+	}
+	id, _, err := fileIdentity(root, "../outside.test.ts")
+	if err != nil || id != "bun:../outside.test.ts" {
+		t.Fatalf("external identity = %q, %v", id, err)
+	}
+	for _, invalid := range []string{"file:///bad%zz", "file://remote/tmp/test.ts", "file:"} {
+		if _, _, err := fileIdentity(root, invalid); err == nil {
+			t.Errorf("invalid file URL %q accepted", invalid)
+		}
+	}
+}
+
+func TestBunSymlinkRootIdentity(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "real")
+	writeBunFiles(t, root, map[string]string{
+		"package.json": bunScriptPackage(t, "bun test"), "math.test.ts": "",
+	})
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	if detected, ok := New().Detect(alias); !ok || detected.RootDir != alias {
+		t.Fatalf("Detection must retain supplied absolute root: %+v, %v", detected, ok)
+	}
+	var got []event.Event
+	if err := New().Discover(context.Background(), alias, func(e event.Event) { got = append(got, e) }); err != nil {
+		t.Fatal(err)
+	}
+	id, file, err := fileIdentity(root, filepath.Join(root, "math.test.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].NodeID != id || got[0].Location.File != file {
+		t.Fatalf("symlink discovery = %+v; want %s at %s", got, id, file)
+	}
+	aliasID, aliasFile, err := fileIdentity(alias, filepath.Join(root, "math.test.ts"))
+	if err != nil || aliasID != id || aliasFile != file {
+		t.Fatalf("real runtime path under alias root = %q, %q, %v", aliasID, aliasFile, err)
+	}
+}
+
+func TestBunChildIdentityEscapingAndOccurrence(t *testing.T) {
+	parent := "bun:name::with space.test.ts"
+	first := childIdentity(parent, "test", "title::a b+@#", 12, 1)
+	want := parent + "::test:title%3A%3Aa+b%2B%40%23@12#1"
+	if first != want {
+		t.Fatalf("child identity = %q; want %q", first, want)
+	}
+	second := childIdentity(parent, "test", "title::a b+@#", 12, 2)
+	if second != strings.TrimSuffix(want, "1")+"2" {
+		t.Fatalf("second occurrence = %q", second)
+	}
+	if suite := childIdentity(parent, "suite", "group", 7, 1); suite != parent+"::suite:group@7#1" {
+		t.Fatalf("suite identity = %q", suite)
+	}
+}

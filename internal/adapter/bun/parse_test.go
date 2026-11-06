@@ -1,0 +1,371 @@
+package bun
+
+import (
+	"encoding/json"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nrf110/test-term/internal/event"
+)
+
+type parserRecorder struct{ events []event.Event }
+
+func (r *parserRecorder) emit(e event.Event) { r.events = append(r.events, e) }
+
+func (r *parserRecorder) last(t *testing.T, kind event.Type, id string) event.Event {
+	t.Helper()
+	for i := len(r.events) - 1; i >= 0; i-- {
+		if e := r.events[i]; e.Type == kind && e.NodeID == id {
+			return e
+		}
+	}
+	t.Fatalf("missing %s for %s", kind, id)
+	return event.Event{}
+}
+
+func feed(t *testing.T, p *runParser, at time.Time, messages ...string) {
+	t.Helper()
+	for _, message := range messages {
+		if err := p.handle([]byte(message), at); err != nil {
+			t.Fatalf("handle %s: %v", message, err)
+		}
+	}
+}
+
+func TestParserRealBunEvents(t *testing.T) {
+	data, err := os.ReadFile("testdata/events.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var baseline []event.Event
+	for _, renumber := range []bool{false, true} {
+		var rec parserRecorder
+		p := newRunParser("/PROJECT", rec.emit)
+		for index, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			if renumber {
+				var message map[string]any
+				if err := json.Unmarshal([]byte(line), &message); err != nil {
+					t.Fatal(err)
+				}
+				params := message["params"].(map[string]any)
+				for _, key := range []string{"id", "parentId"} {
+					if value, ok := params[key].(float64); ok {
+						params[key] = value + 100
+					}
+				}
+				encoded, err := json.Marshal(message)
+				if err != nil {
+					t.Fatal(err)
+				}
+				line = string(encoded)
+			}
+			feed(t, p, time.Unix(0, int64(index)*int64(time.Millisecond)), line)
+		}
+		if p.unresolved() || p.running() || !p.failed || p.hadDiagnostic {
+			t.Fatalf("unexpected final parser state: %+v", p)
+		}
+		if renumber {
+			if !reflect.DeepEqual(rec.events, baseline) {
+				t.Fatalf("renumbering changed stable events\nbaseline: %+v\nreplay: %+v", baseline, rec.events)
+			}
+			continue
+		}
+		baseline = rec.events
+		file := "bun:probe.test.ts"
+		suite := file + "::suite:nested@4#1"
+		seen, started := map[string]bool{}, map[string]bool{}
+		for _, e := range rec.events {
+			switch e.Type {
+			case event.TypeNodeDiscovered:
+				if e.ParentID != "" && !seen[e.ParentID] {
+					t.Fatalf("child precedes parent: %+v", e)
+				}
+				seen[e.NodeID] = true
+			case event.TypeNodeStarted:
+				if !seen[e.NodeID] {
+					t.Fatalf("start precedes discovery: %+v", e)
+				}
+				started[e.NodeID] = true
+			case event.TypeNodeFinished:
+				if e.NodeID == suite || e.NodeID == file {
+					t.Fatalf("container finished directly: %+v", e)
+				}
+				if e.Status != event.StatusSkip && !started[e.NodeID] {
+					t.Fatalf("finish precedes start: %+v", e)
+				}
+			}
+		}
+		if e := rec.last(t, event.TypeNodeDiscovered, suite); e.ParentID != file || e.NodeKind != event.KindSuite {
+			t.Fatalf("suite = %+v", e)
+		}
+		for id, status := range map[string]event.Status{
+			file + "::test:fast+pass@3#1": event.StatusPass,
+			file + "::test:gate@9#1":      event.StatusPass,
+			suite + "::test:failure@5#1":  event.StatusFail,
+			suite + "::test:skipped@6#1":  event.StatusSkip,
+			suite + "::test:future@7#1":   event.StatusSkip,
+		} {
+			if e := rec.last(t, event.TypeNodeFinished, id); e.Status != status {
+				t.Errorf("%s status = %s, want %s", id, e.Status, status)
+			}
+		}
+		id := suite + "::test:failure@5#1"
+		failure := rec.last(t, event.TypeNodeFinished, id).Failure
+		if failure == nil || !strings.Contains(failure.Message, "Expected: 2\nReceived: 1") {
+			t.Fatalf("assertion detail = %+v", failure)
+		}
+		if loc := p.locs[id]; loc.File != "/PROJECT/probe.test.ts" || loc.Line != 5 {
+			t.Fatalf("found source lost without frames: %+v", loc)
+		}
+	}
+}
+
+func TestParserLiveDurationAndDuplicateDeclarations(t *testing.T) {
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	now := time.Unix(100, 0)
+	feed(t, p, now,
+		`{"method":"TestReporter.found","params":{"id":1,"name":"case::same","line":8,"url":"file:///PROJECT/a%20space::name.test.ts"}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"name":"case::same","line":8,"url":"file:///PROJECT/a%20space::name.test.ts"}}`,
+		`{"method":"TestReporter.start","params":{"id":1}}`)
+	first := "bun:a space::name.test.ts::test:case%3A%3Asame@8#1"
+	second := "bun:a space::name.test.ts::test:case%3A%3Asame@8#2"
+	if e := rec.events[len(rec.events)-1]; e.Type != event.TypeNodeStarted || e.NodeID != first {
+		t.Fatalf("not live at start: %+v", e)
+	}
+	feed(t, p, now.Add(125*time.Millisecond), `{"method":"TestReporter.end","params":{"id":1,"status":"pass","elapsed":99999999999999999}}`)
+	if e := rec.events[len(rec.events)-1]; e.NodeID != first || e.Status != event.StatusPass || e.DurationMs != 125 {
+		t.Fatalf("not live or incorrect local duration: %+v", e)
+	}
+	feed(t, p, now, `{"method":"TestReporter.end","params":{"id":2,"status":"timeout","elapsed":99999999999999999}}`)
+	if e := rec.last(t, event.TypeNodeFinished, second); e.Status != event.StatusError || e.DurationMs != 0 || e.Failure.Message != "Bun test timed out" {
+		t.Fatalf("duplicate case timeout = %+v", e)
+	}
+	if p.files[first] != "/PROJECT/a space::name.test.ts" || p.files[second] != p.files[first] {
+		t.Fatalf("selection file mappings = %v", p.files)
+	}
+}
+
+func TestParserDurationRoundingAndLabelSkip(t *testing.T) {
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	now := time.Unix(100, 0)
+	feed(t, p, now,
+		`{"method":"TestReporter.found","params":{"id":1,"name":"rounded","line":1,"url":"/PROJECT/a.test.ts"}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"name":"label skip","line":2,"url":"/PROJECT/a.test.ts"}}`,
+		`{"method":"TestReporter.start","params":{"id":1}}`)
+	feed(t, p, now.Add(125500*time.Microsecond),
+		`{"method":"TestReporter.end","params":{"id":1,"status":"pass","elapsed":0}}`,
+		`{"method":"TestReporter.end","params":{"id":2,"status":"skipped_because_label"}}`)
+	if e := rec.last(t, event.TypeNodeFinished, "bun:a.test.ts::test:rounded@1#1"); e.DurationMs != 126 {
+		t.Fatalf("duration was not rounded: %+v", e)
+	}
+	if e := rec.last(t, event.TypeNodeFinished, "bun:a.test.ts::test:label+skip@2#1"); e.Status != event.StatusSkip || e.Failure != nil {
+		t.Fatalf("label skip = %+v", e)
+	}
+}
+
+func TestParserBuffersScriptParentAndTransitions(t *testing.T) {
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	now := time.Unix(100, 0)
+	feed(t, p, now,
+		`{"method":"TestReporter.start","params":{"id":3}}`,
+		`{"method":"TestReporter.found","params":{"id":3,"parentId":2,"name":"child","line":12,"scriptId":"script"}}`,
+		`{"method":"LifecycleReporter.error","params":{"name":"Error","message":"buffered failure"}}`)
+	feed(t, p, now.Add(125*time.Millisecond), `{"method":"TestReporter.end","params":{"id":3,"status":"fail"}}`)
+	if !p.unresolved() || p.hadDiagnostic || len(rec.events) != 0 {
+		t.Fatalf("unresolved events leaked: %+v", rec.events)
+	}
+	feed(t, p, now.Add(time.Second),
+		`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"inner","type":"describe","line":9,"scriptId":"script"}}`,
+		`{"method":"TestReporter.found","params":{"id":1,"name":"outer","type":"describe","line":8,"scriptId":"script"}}`,
+		`{"method":"Debugger.scriptParsed","params":{"scriptId":"script","url":"/PROJECT/buffer.test.ts"}}`)
+	parents := []string{"bun:buffer.test.ts", "bun:buffer.test.ts::suite:outer@8#1", "bun:buffer.test.ts::suite:outer@8#1::suite:inner@9#1"}
+	for i, id := range parents {
+		if e := rec.events[i]; e.Type != event.TypeNodeDiscovered || e.NodeID != id {
+			t.Fatalf("parent-first event %d = %+v", i, e)
+		}
+	}
+	id := parents[2] + "::test:child@12#1"
+	if e := rec.last(t, event.TypeNodeFinished, id); e.Status != event.StatusFail || e.DurationMs != 125 || !strings.Contains(e.Failure.Message, "buffered failure") {
+		t.Fatalf("buffered result = %+v", e)
+	}
+	if p.unresolved() || p.running() {
+		t.Fatal("resolved declarations remained unresolved/running")
+	}
+}
+
+func TestParserDuplicateOrderWithDelayedScript(t *testing.T) {
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	feed(t, p, time.Now(),
+		`{"method":"TestReporter.found","params":{"id":8,"name":"same","line":2,"scriptId":"late"}}`,
+		`{"method":"TestReporter.found","params":{"id":3,"name":"same","line":2,"url":"/PROJECT/dup.test.ts"}}`,
+		`{"method":"TestReporter.end","params":{"id":3,"status":"pass"}}`,
+		`{"method":"TestReporter.end","params":{"id":8,"status":"fail"}}`,
+		`{"method":"Debugger.scriptParsed","params":{"scriptId":"late","url":"/PROJECT/dup.test.ts"}}`)
+	for id, status := range map[string]event.Status{"bun:dup.test.ts::test:same@2#1": event.StatusFail, "bun:dup.test.ts::test:same@2#2": event.StatusPass} {
+		if e := rec.last(t, event.TypeNodeFinished, id); e.Status != status {
+			t.Fatalf("declaration identity swapped: %+v", e)
+		}
+	}
+}
+
+func TestParserErrorFramesAndExpectedFailure(t *testing.T) {
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	now := time.Now()
+	feed(t, p, now,
+		`{"method":"TestReporter.found","params":{"id":1,"name":"expected failure","line":4,"url":"/PROJECT/found.test.ts","scriptId":"other"}}`,
+		`{"method":"Debugger.scriptParsed","params":{"scriptId":"other","url":"/PROJECT/wrong.test.ts"}}`,
+		`{"method":"TestReporter.start","params":{"id":1}}`,
+		`{"method":"LifecycleReporter.error","params":{"name":"AssertionError","message":"expected assertion","urls":["bun:internal","/PROJECT/node_modules/pkg/a.js","file:///PROJECT/source%20file.ts"],"lineColumns":[1,2,3,4,17,9],"sourceLines":["","expect(value).toBe(2)"]}}`,
+		`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`)
+	id := "bun:found.test.ts::test:expected+failure@4#1"
+	if e := rec.last(t, event.TypeNodeFinished, id); e.Failure != nil || e.Status != event.StatusPass || p.failed {
+		t.Fatalf("expected failure leaked: %+v", e)
+	}
+	if p.locs[id].Line != 4 {
+		t.Fatal("expected failure changed source location")
+	}
+	feed(t, p, now,
+		`{"method":"TestReporter.start","params":{"id":1}}`,
+		`{"method":"LifecycleReporter.error","params":{"name":"AssertionError","message":"actual assertion","urls":["bun:internal","/PROJECT/node_modules/pkg/a.js","file:///PROJECT/source%20file.ts"],"lineColumns":[1,2,3,4,17,9],"sourceLines":["","expect(value).toBe(2)"]}}`,
+		`{"method":"TestReporter.end","params":{"id":1,"status":"fail"}}`)
+	failure := rec.last(t, event.TypeNodeFinished, id).Failure
+	if failure == nil || !strings.Contains(failure.Message, "AssertionError: actual assertion") || !strings.Contains(failure.Message, "expect(value).toBe(2)") || strings.Contains(failure.Message, "expected assertion") {
+		t.Fatalf("failure detail = %+v", failure)
+	}
+	want := []event.Frame{{File: "/PROJECT/source file.ts", Line: 17, Col: 9}}
+	if !reflect.DeepEqual(failure.Frames, want) {
+		t.Fatalf("frames = %+v, want %+v", failure.Frames, want)
+	}
+	if p.locs[id] != (event.Location{File: "/PROJECT/source file.ts", Line: 17, Col: 9}) {
+		t.Fatalf("jump location = %+v", p.locs[id])
+	}
+}
+
+func TestParserConcurrentErrorContextAndRetryReset(t *testing.T) {
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	now := time.Now()
+	feed(t, p, now,
+		`{"method":"TestReporter.found","params":{"id":1,"name":"one","line":1,"url":"/PROJECT/a.test.ts"}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"name":"two","line":2,"url":"/PROJECT/a.test.ts"}}`,
+		`{"method":"TestReporter.start","params":{"id":1}}`,
+		`{"method":"TestReporter.start","params":{"id":2}}`,
+		`{"method":"LifecycleReporter.error","params":{"message":"ambiguous assertion"}}`,
+		`{"method":"TestReporter.end","params":{"id":1,"status":"fail"}}`,
+		`{"method":"TestReporter.end","params":{"id":2,"status":"pass"}}`)
+	one, two := "bun:a.test.ts::test:one@1#1", "bun:a.test.ts::test:two@2#1"
+	failure := rec.last(t, event.TypeNodeFinished, one).Failure
+	if failure == nil || !strings.HasPrefix(failure.Message, "Concurrent Bun error context (the inspector does not identify the owning test):\n") || !strings.Contains(failure.Message, "ambiguous assertion") {
+		t.Fatalf("ambiguous failure attribution = %+v", failure)
+	}
+	if rec.last(t, event.TypeNodeFinished, two).Failure != nil {
+		t.Fatal("concurrent context attached to passing test")
+	}
+	feed(t, p, now, `{"method":"TestReporter.start","params":{"id":1}}`, `{"method":"TestReporter.end","params":{"id":1,"status":"fail"}}`)
+	if e := rec.last(t, event.TypeNodeFinished, one); e.Failure.Message != "Bun test failed" {
+		t.Fatalf("retry retained old error: %+v", e)
+	}
+	var discovered, finishes int
+	for _, e := range rec.events {
+		if e.NodeID == one {
+			if e.Type == event.TypeNodeDiscovered {
+				discovered++
+			}
+			if e.Type == event.TypeNodeFinished {
+				finishes++
+			}
+		}
+	}
+	if discovered != 1 || finishes != 2 {
+		t.Fatalf("retry created new identity: discoveries=%d finishes=%d", discovered, finishes)
+	}
+}
+
+func TestParserDiagnosticsAndFinish(t *testing.T) {
+	for _, status := range []event.Status{event.StatusSkip, event.StatusError} {
+		t.Run(string(status), func(t *testing.T) {
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", rec.emit)
+			feed(t, p, time.Now(),
+				`{"method":"TestReporter.found","params":{"id":1,"name":"done","url":"/PROJECT/a.test.ts"}}`,
+				`{"method":"TestReporter.found","params":{"id":2,"name":"running","url":"/PROJECT/a.test.ts"}}`,
+				`{"method":"TestReporter.found","params":{"id":3,"name":"suite","type":"describe","url":"/PROJECT/a.test.ts"}}`,
+				`{"method":"TestReporter.start","params":{"id":3}}`,
+				`{"method":"TestReporter.end","params":{"id":3,"status":"pass"}}`,
+				`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`,
+				`{"method":"TestReporter.start","params":{"id":2}}`)
+			p.finish(status, "reporting lost")
+			if p.running() || p.hadDiagnostic {
+				t.Fatal("finish left running tests or invented diagnostic")
+			}
+			if e := rec.last(t, event.TypeNodeFinished, "bun:a.test.ts::test:done@0#1"); e.Status != event.StatusPass {
+				t.Fatal("completed result changed")
+			}
+			e := rec.last(t, event.TypeNodeFinished, "bun:a.test.ts::test:running@0#1")
+			if e.Status != status || (status == event.StatusSkip && e.Failure != nil) || (status == event.StatusError && (e.Failure == nil || e.Failure.Message != "reporting lost")) {
+				t.Fatalf("unfinished result = %+v", e)
+			}
+			for _, e := range rec.events {
+				if e.NodeID == "bun:a.test.ts::suite:suite@0#1" && e.Type != event.TypeNodeDiscovered {
+					t.Fatalf("suite treated as test: %+v", e)
+				}
+			}
+		})
+	}
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	feed(t, p, time.Now(), `{"method":"LifecycleReporter.error","params":{"name":"Error","message":"load failed"}}`)
+	p.diagnostic("transport closed")
+	if !p.hadDiagnostic || !p.failed || rec.events[0].NodeID != runtimeID || rec.events[0].Type != event.TypeNodeDiscovered {
+		t.Fatalf("runtime diagnostic not visible: %+v", rec.events)
+	}
+	if e := rec.last(t, event.TypeNodeFinished, runtimeID); e.Status != event.StatusError || e.Failure.Message != "Error: load failed\n\ntransport closed" {
+		t.Fatalf("diagnostics overwritten: %+v", e)
+	}
+	if len(rec.events) != 3 {
+		t.Fatalf("runtime diagnostic discovered repeatedly: %+v", rec.events)
+	}
+}
+
+func TestParserProtocolErrorsAndUnrelatedMessages(t *testing.T) {
+	for _, message := range []string{
+		`{"error":{"code":-1,"message":"unsupported"},"id":1}`,
+		`{"method":"TestReporter.found","params":{"id":1,"url":"/PROJECT/a.test.ts"}}`,
+		`{"method":"TestReporter.found","params":{"id":1,"name":"a","type":"mystery","url":"/PROJECT/a.test.ts"}}`,
+		`{"method":"TestReporter.found","params":{"id":1,"name":"a"}}`,
+		`{"method":"TestReporter.found","params":{"id":1,"name":"a","parentId":1,"url":"/PROJECT/a.test.ts"}}`,
+		`{"method":"TestReporter.start","params":{"id":"not numeric"}}`,
+		`{"method":"TestReporter.start","params":{}}`,
+		`{"method":"TestReporter.end","params":{"id":1,"status":"mystery"}}`,
+		`{"method":"LifecycleReporter.error","params":{"message":"error","urls":["/PROJECT/a.ts"],"lineColumns":[1]}}`,
+		`{"method":"LifecycleReporter.error","params":{}}`,
+		`{"method":"LifecycleReporter.error","params":{"message":"error","urls":["/PROJECT/a.ts"],"lineColumns":[-1,1]}}`,
+		`{"method":"Debugger.scriptParsed","params":{"url":"/PROJECT/a.ts"}}`,
+		`{"method":"TestReporter.start","params":null}`,
+		`{"method":"TestReporter.end","params":[]}`,
+		`{`,
+	} {
+		t.Run(message, func(t *testing.T) {
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", rec.emit)
+			if err := p.handle([]byte(message), time.Now()); err == nil {
+				t.Fatalf("malformed recognized message accepted: %s", message)
+			}
+		})
+	}
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	feed(t, p, time.Now(), `{"id":1,"result":{}}`, `{"method":"Runtime.consoleAPICalled","params":["unrelated"]}`,
+		`{"method":"TestReporter.found","params":{"id":1,"name":"unresolved","scriptId":"missing"}}`)
+	if !p.unresolved() || len(rec.events) != 0 {
+		t.Fatal("unresolved record lost or unrelated message emitted events")
+	}
+}
