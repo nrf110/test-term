@@ -13,13 +13,13 @@ import (
 )
 
 type foundRecord struct {
-	ID       int     `json:"id"`
-	URL      string  `json:"url"`
-	ScriptID string  `json:"scriptId"`
-	Line     int     `json:"line"`
-	Name     *string `json:"name"`
-	Type     string  `json:"type"`
-	ParentID int     `json:"parentId"`
+	ID       int    `json:"id"`
+	URL      string `json:"url"`
+	ScriptID string `json:"scriptId"`
+	Line     int    `json:"line"`
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	ParentID int    `json:"parentId"`
 }
 
 type testRecord struct {
@@ -122,7 +122,7 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 		if err := decodeParams(envelope.Params, &found); err != nil {
 			return fmt.Errorf("TestReporter.found: %w", err)
 		}
-		if found.ID <= 0 || found.Name == nil || found.Line < 0 || found.ParentID < 0 || found.ParentID == found.ID || (found.Type != "" && found.Type != "test" && found.Type != "describe") || (found.URL == "" && found.ScriptID == "") {
+		if found.ID <= 0 || found.Line < 0 || found.ParentID < 0 || found.ParentID == found.ID || (found.Type != "" && found.Type != "test" && found.Type != "describe") {
 			return fmt.Errorf("TestReporter.found: invalid test declaration")
 		}
 		record := p.record(found.ID)
@@ -246,7 +246,7 @@ func (p *runParser) resolve() error {
 			if err != nil {
 				return fmt.Errorf("TestReporter.found: %w", err)
 			}
-			if fileID == "" {
+			if fileID == "" && (found.URL != "" || found.ScriptID != "") {
 				continue
 			}
 			parentID := fileID
@@ -271,7 +271,7 @@ func (p *runParser) resolve() error {
 			occurrence, blocked := 1, false
 			for _, previous := range p.declarations[:index] {
 				other := previous.found
-				if other.ParentID != found.ParentID || previous.kind != record.kind || *other.Name != *found.Name || other.Line != found.Line {
+				if other.ParentID != found.ParentID || previous.kind != record.kind || other.Name != found.Name || other.Line != found.Line {
 					continue
 				}
 				if found.ParentID == 0 {
@@ -289,10 +289,14 @@ func (p *runParser) resolve() error {
 				continue
 			}
 			if found.ParentID == 0 {
-				p.ensure(fileID, "", strings.TrimPrefix(fileID, "bun:"), event.KindFile, event.Location{File: record.runnable})
+				p.ensure(fileID, "", strings.TrimPrefix(fileID, "bun:"), event.KindFile, &event.Location{File: record.runnable})
 			}
-			record.stableID = childIdentity(parentID, string(record.kind), *found.Name, found.Line, occurrence)
-			p.ensure(record.stableID, parentID, *found.Name, record.kind, event.Location{File: abs, Line: found.Line})
+			record.stableID = childIdentity(parentID, string(record.kind), found.Name, found.Line, occurrence)
+			var loc *event.Location
+			if abs != "" {
+				loc = &event.Location{File: abs, Line: found.Line}
+			}
+			p.ensure(record.stableID, parentID, found.Name, record.kind, loc)
 			for _, action := range record.pending {
 				p.apply(record, action)
 			}
@@ -303,18 +307,20 @@ func (p *runParser) resolve() error {
 	return nil
 }
 
-func (p *runParser) ensure(id, parent, name string, kind event.Kind, loc event.Location) {
+func (p *runParser) ensure(id, parent, name string, kind event.Kind, loc *event.Location) {
 	if p.discovered[id] {
 		return
 	}
 	p.discovered[id] = true
-	p.locs[id] = loc
+	if loc != nil {
+		p.locs[id] = *loc
+	}
 	if parent == "" {
 		p.files[id] = loc.File
 	} else {
 		p.files[id] = p.files[parent]
 	}
-	p.emit(event.NodeDiscovered(id, parent, name, kind, &loc))
+	p.emit(event.NodeDiscovered(id, parent, name, kind, loc))
 }
 
 func (p *runParser) apply(record *testRecord, action transition) {

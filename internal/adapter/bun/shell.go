@@ -182,7 +182,7 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 		if quote == 0 && c == close {
 			return i + 1, true
 		}
-		if quote != '\'' && (c == '`' || c == '$' && i+1 < len(source) && (source[i+1] == '(' || source[i+1] == '{') || quote == 0 && c == '(') {
+		if quote != '\'' && (c == '`' || c == '$' && i+1 < len(source) && (source[i+1] == '(' || source[i+1] == '{') || close != '}' && quote == 0 && c == '(') {
 			start, nestedClose := i+1, byte(')')
 			if c == '`' {
 				nestedClose = '`'
@@ -199,10 +199,12 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 			}
 			continue
 		}
-		if quote == 0 && strings.HasPrefix(source[i:], "<<") {
+		// Parameter-default text is opaque expansion content, not a command
+		// scope: its hashes, parentheses, and redirection text are literal.
+		if close != '}' && quote == 0 && strings.HasPrefix(source[i:], "<<") {
 			return i, false
 		}
-		if quote == 0 && c == '#' && (i == 0 || strings.ContainsRune(" \t\r\n;|&(", rune(source[i-1]))) {
+		if close != '}' && quote == 0 && c == '#' && (i == 0 || strings.ContainsRune(" \t\r\n;|&(", rune(source[i-1]))) {
 			for i < len(source) && source[i] != '\n' {
 				i++
 			}
@@ -223,6 +225,7 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 type shellHeredoc struct {
 	delimiter string
 	stripTabs bool
+	quoted    bool
 }
 
 func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
@@ -250,9 +253,8 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 				return doc, i, false
 			}
 			next := source[i+1]
-			if quote == '"' && !strings.ContainsRune("$`\"\\\n", rune(next)) {
-				delimiter.WriteByte(c)
-			} else {
+			if quote != '"' || strings.ContainsRune("$`\"\\\n", rune(next)) {
+				doc.quoted = doc.quoted || next != '\n'
 				i++
 				if next == '\n' {
 					i++
@@ -262,6 +264,7 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 		} else if c == '\'' || c == '"' {
 			if quote == 0 {
 				hasDelimiter = true
+				doc.quoted = true
 				quote = c
 				i++
 				continue
@@ -281,22 +284,50 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 
 func (doc shellHeredoc) skipBody(source string, i int) (int, bool) {
 	for i < len(source) {
-		end := strings.IndexByte(source[i:], '\n')
-		next := len(source)
-		if end < 0 {
-			end = len(source)
-		} else {
-			end += i
-			next = end + 1
+		matched := 0
+		stripTabs := doc.stripTabs
+		for {
+			end := strings.IndexByte(source[i:], '\n')
+			next := len(source)
+			continued := false
+			if end < 0 {
+				end = len(source)
+			} else {
+				end += i
+				next = end + 1
+				if !doc.quoted {
+					backslashes := 0
+					for j := end; j > i && source[j-1] == '\\'; j-- {
+						backslashes++
+					}
+					continued = backslashes%2 != 0
+				}
+			}
+			line := source[i:end]
+			if continued {
+				line = line[:len(line)-1]
+			}
+			// Continuations join physical lines before delimiter matching and
+			// <<- tab stripping; only the logical line's leading tabs vanish.
+			if stripTabs {
+				line = strings.TrimLeft(line, "\t")
+				stripTabs = len(line) == 0
+			}
+			if matched >= 0 {
+				if strings.HasPrefix(doc.delimiter[matched:], line) {
+					matched += len(line)
+				} else {
+					matched = -1
+				}
+			}
+			i = next
+			if !continued {
+				break
+			}
 		}
-		line := source[i:end]
-		if doc.stripTabs {
-			line = strings.TrimLeft(line, "\t")
+		if matched == len(doc.delimiter) {
+			return i, true
 		}
-		if line == doc.delimiter {
-			return next, true
-		}
-		i = next
 	}
 	return i, false
 }

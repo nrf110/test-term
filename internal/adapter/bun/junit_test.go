@@ -474,6 +474,17 @@ func TestReconcileNativeControlWhitespaceTitles(t *testing.T) {
 		{"a&#10;b", "a&amp;#10;b"},
 		{"&#10;", "&amp;#10;"},
 		{"quotes\"'<>", "quotes&quot;&apos;&lt;&gt;"},
+		{"a\x00b", "&#0;a\x00b"},
+		{"a\x01b", "&#1;a\x01b"},
+		{"a\x1bb", "&#27;a\x1bb"},
+		{"a\x08&\x1fb", "&#8;a\x08&amp;&#31;\x1fb"},
+		{"a\ufffeb", "a\ufffeb"},
+		{"a\uffffb", "a\uffffb"},
+		{"a&#1;b", "a&amp;#1;b"},
+		{"\ue000", "\ue000"},
+		{"\ue000\U00010001", "\ue000\U00010001"},
+		{"\ue000\U00010000", "&#57344;\U00010000"},
+		{"literal\\u0001", "literal\\u0001"},
 	}
 	for _, complete := range []bool{false, true} {
 		t.Run(map[bool]string{false: "lost-terminals", true: "completed-live-results"}[complete], func(t *testing.T) {
@@ -558,5 +569,39 @@ func TestReconcileNativeControlWhitespaceTitles(t *testing.T) {
 				t.Fatalf("title repair left invalid state: running=%v unresolved=%v diagnostic=%v", p.running(), p.unresolved(), p.hadDiagnostic)
 			}
 		})
+	}
+}
+
+func TestReconcileOmitsEmptySuiteNamesOnlyFromReportAncestry(t *testing.T) {
+	session := engine.New()
+	p := newRunParser("/PROJECT", session.Apply)
+	enterFile(t, p, "/PROJECT/empty.test.ts")
+	now := time.Unix(100, 0)
+	feed(t, p, now,
+		`{"method":"TestReporter.found","params":{"id":1,"type":"describe","url":"/PROJECT/empty.test.ts","line":2}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"named","type":"describe","url":"/PROJECT/empty.test.ts","line":3}}`,
+		`{"method":"TestReporter.found","params":{"id":3,"parentId":2,"type":"describe","url":"/PROJECT/empty.test.ts","line":4}}`,
+		`{"method":"TestReporter.found","params":{"id":4,"parentId":3,"url":"/PROJECT/empty.test.ts","line":5}}`,
+		`{"method":"TestReporter.start","params":{"id":4}}`)
+	report := `<testsuites><testsuite file="empty.test.ts"><testsuite name="named"><testcase name="" line="5" time="0.125"/></testsuite></testsuite></testsuites>`
+	if err := p.reconcile([]byte(report)); err != nil {
+		t.Fatal(err)
+	}
+	parent := childIdentity("bun:empty.test.ts", "suite", "", 2, 1)
+	named := childIdentity(parent, "suite", "named", 3, 1)
+	inner := childIdentity(named, "suite", "", 4, 1)
+	id := childIdentity(inner, "test", "", 5, 1)
+	for nodeID, name := range map[string]string{parent: "", named: "named", inner: "", id: ""} {
+		node := session.Get(nodeID)
+		if node == nil || node.Name != name || node.Status != event.StatusPass {
+			t.Fatalf("lost original empty-name hierarchy %s: %+v", nodeID, node)
+		}
+	}
+	node := session.Get(id)
+	if node.ParentID != inner || node.DurationMs != 125 || node.Location.File != "/PROJECT/empty.test.ts" || node.Location.Line != 5 || p.running() {
+		t.Fatalf("empty declaration result changed: %+v", node)
+	}
+	if summary := session.Summary(); summary.Total != 1 || summary.Passed != 1 {
+		t.Fatalf("report invented empty-name declarations: %+v", summary)
 	}
 }

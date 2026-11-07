@@ -95,11 +95,14 @@ If it's missing, `tt` shows a setup-error node explaining how to install it.
 Install [Bun](https://bun.com/docs/installation) 1.3.5 or newer on PATH, then run
 `tt` in a project using `bun:test`. No reporter package or npm install is needed.
 Using Bun only as a package manager or to launch Vitest does not enable this adapter.
-Quoted command examples, nested command substitutions, heredoc input, commented-out
-imports, and JSX text (including generic components) are not detection evidence.
+Quoted command examples, nested command substitutions, heredoc input (including
+continued logical lines), commented-out imports, and JSX text are not detection
+evidence, including text in generic JSX components.
 Executable JSX expressions, TypeScript angle assertions, BOM-prefixed imports,
 escaped module specifiers, and dynamic import options are recognized using the
-source file's lexical mode. Trailing-comma module calls still count.
+source file's lexical mode. Unicode line endings and JSX whitespace are honored;
+trailing-comma calls and nested import-option statements still count. Parameter
+defaults remain opaque, while genuine command prefixes after them still count.
 
 Discovery lists test files without executing them and honors `[test].root` in
 `bunfig.toml`. Suites and cases populate live during execution, including nested
@@ -112,12 +115,17 @@ repair missing terminal events when live declarations establish their identities
 Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
 duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
-Multiline and control-whitespace titles retain their original names, identities,
-and source locations when matched against Bun's XML-encoded names.
+Multiline, control-character, and noncharacter titles retain their original names,
+identities, and available source locations when matched against Bun's XML-encoded
+names. The native XML compatibility handling is reversible; malformed Unicode
+references and XML syntax remain reporting errors.
 A passive module-resolution observer installed through the inspector identifies
 the native entrypoint before its declarations arrive. Imported helpers, including
 top-level declarations and test-named sources outside the test root, stream live
 under their owning test file while retaining their original source locations.
+Empty names and declarations without source metadata remain in the live tree.
+Unknown declaration locations are not guessed; available user-code failure frames
+still provide jump targets.
 Project sources, configuration, and preloads are not rewritten.
 `Bun.plugin.clearAll()` still removes project plugins; `tt` restores its passive
 observer after each reset.

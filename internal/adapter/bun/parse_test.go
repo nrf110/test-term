@@ -203,6 +203,63 @@ func TestParserBuffersScriptParentAndTransitions(t *testing.T) {
 	}
 }
 
+func TestParserOptionalNativeDeclarationMetadata(t *testing.T) {
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/main.test.ts")
+	now := time.Unix(100, 0)
+	feed(t, p, now,
+		`{"method":"TestReporter.start","params":{"id":3}}`,
+		`{"method":"TestReporter.found","params":{"id":3,"parentId":2,"name":"unknown","type":"test","line":0}}`)
+	feed(t, p, now.Add(125*time.Millisecond),
+		`{"method":"TestReporter.end","params":{"id":3,"status":"pass"}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"concise","type":"describe"}}`)
+	if len(rec.events) != 0 {
+		t.Fatalf("source-less child escaped its unresolved parent: %+v", rec.events)
+	}
+	feed(t, p, now,
+		`{"method":"TestReporter.found","params":{"id":1,"type":"describe","url":"/PROJECT/helper.ts","line":5}}`,
+		`{"method":"TestReporter.found","params":{"id":4,"type":"test"}}`,
+		`{"method":"TestReporter.found","params":{"id":5,"name":"","type":"test"}}`,
+		`{"method":"TestReporter.start","params":{"id":4}}`,
+		`{"method":"TestReporter.end","params":{"id":4,"status":"pass"}}`,
+		`{"method":"TestReporter.end","params":{"id":5,"status":"skip"}}`)
+	outer := "bun:main.test.ts::suite:@5#1"
+	inner := outer + "::suite:concise@0#1"
+	child := inner + "::test:unknown@0#1"
+	for index, id := range []string{"bun:main.test.ts", outer, inner, child} {
+		if e := rec.events[index]; e.Type != event.TypeNodeDiscovered || e.NodeID != id {
+			t.Fatalf("optional metadata changed parent-first identity: %+v", rec.events)
+		}
+	}
+	if e := rec.last(t, event.TypeNodeDiscovered, outer); e.Name != "" || e.Location == nil || e.Location.File != "/PROJECT/helper.ts" || e.Location.Line != 5 {
+		t.Fatalf("unnamed suite lost known source: %+v", e)
+	}
+	for _, id := range []string{inner, child, "bun:main.test.ts::test:@0#1", "bun:main.test.ts::test:@0#2"} {
+		if e := rec.last(t, event.TypeNodeDiscovered, id); e.Location != nil {
+			t.Fatalf("invented a declaration location for %s: %+v", id, e.Location)
+		}
+		if loc, ok := p.locs[id]; ok {
+			t.Fatalf("invented a source lookup for %s: %+v", id, loc)
+		}
+		if p.files[id] != "/PROJECT/main.test.ts" {
+			t.Fatalf("optional source lost owning file: %s -> %q", id, p.files[id])
+		}
+	}
+	if e := rec.last(t, event.TypeNodeFinished, child); e.Status != event.StatusPass || e.DurationMs != 125 {
+		t.Fatalf("buffered source-less test lost its live outcome: %+v", e)
+	}
+	if e := rec.last(t, event.TypeNodeFinished, "bun:main.test.ts::test:@0#1"); e.Status != event.StatusPass {
+		t.Fatalf("omitted name did not finish independently: %+v", e)
+	}
+	if e := rec.last(t, event.TypeNodeFinished, "bun:main.test.ts::test:@0#2"); e.Status != event.StatusSkip {
+		t.Fatalf("explicit empty name merged with omitted name: %+v", e)
+	}
+	if p.unresolved() || p.running() || p.hadDiagnostic || p.failed {
+		t.Fatalf("valid optional metadata became an execution error: %+v", p)
+	}
+}
+
 func TestParserDuplicateOrderWithDelayedScript(t *testing.T) {
 	var rec parserRecorder
 	p := newRunParser("/PROJECT", rec.emit)
@@ -387,9 +444,7 @@ func TestParserDiagnosticsAndFinish(t *testing.T) {
 func TestParserProtocolErrorsAndUnrelatedMessages(t *testing.T) {
 	for _, message := range []string{
 		`{"error":{"code":-1,"message":"unsupported"},"id":1}`,
-		`{"method":"TestReporter.found","params":{"id":1,"url":"/PROJECT/a.test.ts"}}`,
 		`{"method":"TestReporter.found","params":{"id":1,"name":"a","type":"mystery","url":"/PROJECT/a.test.ts"}}`,
-		`{"method":"TestReporter.found","params":{"id":1,"name":"a"}}`,
 		`{"method":"TestReporter.found","params":{"id":1,"name":"a","parentId":1,"url":"/PROJECT/a.test.ts"}}`,
 		`{"method":"TestReporter.start","params":{"id":"not numeric"}}`,
 		`{"method":"TestReporter.start","params":{}}`,

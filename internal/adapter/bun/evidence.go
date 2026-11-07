@@ -41,7 +41,7 @@ func importsBunTests(source, filename string) bool {
 		if token.text == "import" && isModule(j) {
 			return true
 		}
-		if j+1 < len(tokens) && tokens[j].text == "type" && tokens[j+1].text != "from" {
+		if j+1 < len(tokens) && tokens[j].text == "type" && tokens[j+1].text != "from" && tokens[j+1].text != "," {
 			j++
 		}
 		if token.text == "import" && j < len(tokens) && tokens[j].kind == 'i' {
@@ -121,7 +121,9 @@ func moduleCallEnds(tokens []evidenceToken, i int, options bool) bool {
 				return i > start && i+1 < len(tokens) && tokens[i+1].kind == 'p' && tokens[i+1].text == ")"
 			}
 		case ";":
-			return false
+			if len(closing) == 0 {
+				return false
+			}
 		}
 	}
 	return false
@@ -147,6 +149,36 @@ func evidenceWhitespace(source string) int {
 	return 0
 }
 
+func evidenceLineTerminator(source string) int {
+	if source[0] == '\n' || source[0] == '\r' {
+		return 1
+	}
+	if strings.HasPrefix(source, "\u2028") || strings.HasPrefix(source, "\u2029") {
+		return 3
+	}
+	return 0
+}
+
+type evidenceParen struct {
+	control      bool
+	functionBody bool
+	declaration  bool
+}
+
+// Objects and function/class expressions end an expression; statement blocks
+// and declarations instead permit a following regular-expression literal.
+type evidenceBrace struct {
+	statement   bool
+	regexpAfter bool
+	parenDepth  int
+}
+
+type evidenceClass struct {
+	braceDepth  int
+	parenDepth  int
+	declaration bool
+}
+
 func identifierStart(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$' || c >= 128
 }
@@ -159,9 +191,12 @@ func identifierPart(c byte) bool {
 // executable code. Separate their tokens so syntax cannot bridge literals.
 func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, int, bool) {
 	var tokens []evidenceToken
-	var controlParens []bool
+	var parens []evidenceParen
+	var braces []evidenceBrace
+	var classes []evidenceClass
 	canStartRegexp := true
-	braceDepth := 0
+	statementExpected := !stopAtBrace
+	var pendingFunction, functionDeclaration, functionBody, bodyDeclaration bool
 	for i := 0; i < len(source); {
 		c := source[i]
 		if n := evidenceWhitespace(source[i:]); n > 0 {
@@ -170,7 +205,7 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 		}
 		if c == '/' && i+1 < len(source) && source[i+1] == '/' {
 			i += 2
-			for i < len(source) && source[i] != '\n' && source[i] != '\r' {
+			for i < len(source) && evidenceLineTerminator(source[i:]) == 0 {
 				i++
 			}
 			continue
@@ -190,6 +225,7 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 				tokens = append(tokens, evidenceToken{kind: 'x'})
 				i += consumed
 				canStartRegexp = false
+				statementExpected = false
 				continue
 			}
 		}
@@ -197,25 +233,10 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 		token := evidenceToken{kind: 'p'}
 		switch {
 		case c == '`':
-			i++
-			tokens = append(tokens, evidenceToken{kind: 'x'})
-			for i < len(source) {
-				if source[i] == '\\' {
-					i += 2
-				} else if source[i] == '`' {
-					i++
-					break
-				} else if source[i] == '$' && i+1 < len(source) && source[i+1] == '{' {
-					expression, consumed, _ := scanModuleEvidence(source[i+2:], jsx, true)
-					tokens = append(tokens, expression...)
-					tokens = append(tokens, evidenceToken{kind: 'x'})
-					i += consumed + 2
-				} else {
-					i++
-				}
-			}
+			tokens, i, _ = scanEvidenceTemplate(source, i, jsx, tokens)
 			token.kind = 'x'
 			canStartRegexp = false
+			statementExpected = false
 		case c == '\'' || c == '"':
 			i = skipEvidenceQuote(source, i)
 			token.kind = 'x'
@@ -226,27 +247,31 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 				}
 			}
 			canStartRegexp = false
+			statementExpected = false
 		case c == '/' && canStartRegexp:
 			i++
 			inClass := false
-			for i < len(source) {
+			closed := false
+			for i < len(source) && evidenceLineTerminator(source[i:]) == 0 {
 				c = source[i]
 				i++
-				if c == '\\' && i < len(source) {
+				if c == '\\' && i < len(source) && evidenceLineTerminator(source[i:]) == 0 {
 					i++
 				} else if c == '[' {
 					inClass = true
 				} else if c == ']' {
 					inClass = false
-				} else if c == '/' && !inClass || c == '\n' || c == '\r' {
+				} else if c == '/' && !inClass {
+					closed = true
 					break
 				}
 			}
-			for i < len(source) && evidenceWhitespace(source[i:]) == 0 && identifierPart(source[i]) {
+			for closed && i < len(source) && evidenceWhitespace(source[i:]) == 0 && identifierPart(source[i]) {
 				i++
 			}
 			token.kind = 'x'
 			canStartRegexp = false
+			statementExpected = false
 		case identifierStart(c):
 			i++
 			for i < len(source) && evidenceWhitespace(source[i:]) == 0 && identifierPart(source[i]) {
@@ -254,11 +279,26 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 			}
 			token.kind = 'i'
 			token.text = source[start:i]
+			if token.text == "function" {
+				pendingFunction = true
+				functionDeclaration = statementExpected
+			}
+			if token.text == "class" && (len(tokens) == 0 || tokens[len(tokens)-1].text != "." && tokens[len(tokens)-1].text != "?.") {
+				classes = append(classes, evidenceClass{braceDepth: len(braces), parenDepth: len(parens), declaration: statementExpected})
+			}
 			switch token.text {
 			case "return", "throw", "case", "default", "delete", "void", "typeof", "new", "in", "of", "yield", "await", "else", "do":
 				canStartRegexp = true
 			default:
 				canStartRegexp = false
+			}
+			switch token.text {
+			case "else", "do", "try", "finally":
+				statementExpected = true
+			case "export", "default", "async":
+				// These may prefix a function declaration at statement level.
+			default:
+				statementExpected = false
 			}
 		case c >= '0' && c <= '9':
 			i++
@@ -267,47 +307,85 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 			}
 			token.kind = 'x'
 			canStartRegexp = false
+			statementExpected = false
 		default:
 			i++
-			if stopAtBrace {
-				if c == '{' {
-					braceDepth++
-				} else if c == '}' {
-					if braceDepth == 0 {
-						return tokens, i, true
-					}
-					braceDepth--
-				}
+			if stopAtBrace && c == '}' && len(braces) == 0 {
+				return tokens, i, true
 			}
 			token.text = source[start:i]
 			if token.text == "." && i+1 < len(source) && source[i] == '.' && source[i+1] == '.' {
 				i += 2
 				token.text = source[start:i]
-			} else if i < len(source) && (token.text == "+" && source[i] == '+' || token.text == "-" && source[i] == '-' || token.text == "?" && source[i] == '.') {
+			} else if i < len(source) && (token.text == "+" && source[i] == '+' || token.text == "-" && source[i] == '-' || token.text == "?" && source[i] == '.' || token.text == "=" && source[i] == '>') {
 				i++
 				token.text = source[start:i]
 			}
+			if n := len(classes); n > 0 && classes[n-1].braceDepth == len(braces) && classes[n-1].parenDepth == len(parens) {
+				if token.text == ":" || token.text == "=" || token.text == "(" && len(tokens) > 0 && tokens[len(tokens)-1].text == "class" {
+					classes = classes[:n-1] // property named class, not a class body
+				}
+			}
 			switch token.text {
 			case "(":
-				control := false
+				paren := evidenceParen{functionBody: pendingFunction, declaration: functionDeclaration}
+				pendingFunction = false
 				if len(tokens) > 0 {
 					switch tokens[len(tokens)-1].text {
 					case "if", "while", "for", "with", "switch", "catch":
-						control = true
+						paren.control = true
 					}
 				}
-				controlParens = append(controlParens, control)
+				parens = append(parens, paren)
 				canStartRegexp = true
+				statementExpected = false
 			case ")":
 				canStartRegexp = false
-				if n := len(controlParens); n > 0 {
-					canStartRegexp = controlParens[n-1]
-					controlParens = controlParens[:n-1]
+				statementExpected = false
+				if n := len(parens); n > 0 {
+					paren := parens[n-1]
+					parens = parens[:n-1]
+					canStartRegexp = paren.control
+					statementExpected = paren.control
+					functionBody, bodyDeclaration = paren.functionBody, paren.declaration
 				}
+			case "{":
+				brace := evidenceBrace{statement: statementExpected, regexpAfter: statementExpected}
+				if functionBody {
+					brace = evidenceBrace{statement: true, regexpAfter: bodyDeclaration}
+				} else if !statementExpected && len(tokens) > 0 && (tokens[len(tokens)-1].text == "=>" || tokens[len(tokens)-1].text == ")") {
+					// Arrow functions and object methods contain statements, but
+					// closing their bodies does not end a statement declaration.
+					brace = evidenceBrace{statement: true}
+				}
+				if n := len(classes); n > 0 && !functionBody && classes[n-1].braceDepth == len(braces) && classes[n-1].parenDepth == len(parens) {
+					brace = evidenceBrace{statement: true, regexpAfter: classes[n-1].declaration}
+					classes = classes[:n-1]
+				}
+				functionBody = false
+				brace.parenDepth = len(parens)
+				braces = append(braces, brace)
+				canStartRegexp = true
+				statementExpected = brace.statement
+			case "}":
+				canStartRegexp = true
+				if n := len(braces); n > 0 {
+					canStartRegexp = braces[n-1].regexpAfter
+					braces = braces[:n-1]
+				}
+				statementExpected = canStartRegexp
+			case ";":
+				canStartRegexp = true
+				statementExpected = len(parens) == 0 || len(braces) > 0 && braces[len(braces)-1].statement && len(parens) == braces[len(braces)-1].parenDepth
+			case ":":
+				canStartRegexp = true
+				statementExpected = len(braces) == 0 || braces[len(braces)-1].statement
 			case "]", ".", "?.", "++", "--":
 				canStartRegexp = false
+				statementExpected = false
 			default:
 				canStartRegexp = true
+				statementExpected = false
 			}
 		}
 		tokens = append(tokens, token)
@@ -347,8 +425,8 @@ func scanJSXEvidence(source string) ([]evidenceToken, int, bool) {
 	}
 	if name != "" {
 		for i < len(source) {
-			for i < len(source) && strings.ContainsRune(" \t\r\n", rune(source[i])) {
-				i++
+			for i < len(source) && evidenceWhitespace(source[i:]) > 0 {
+				i += evidenceWhitespace(source[i:])
 			}
 			if i >= len(source) {
 				return nil, 0, false
@@ -370,8 +448,8 @@ func scanJSXEvidence(source string) ([]evidenceToken, int, bool) {
 				return nil, 0, false
 			}
 			i = end
-			for i < len(source) && strings.ContainsRune(" \t\r\n", rune(source[i])) {
-				i++
+			for i < len(source) && evidenceWhitespace(source[i:]) > 0 {
+				i += evidenceWhitespace(source[i:])
 			}
 			if i >= len(source) || source[i] != '=' {
 				// Keep the whitespace for the next boolean attribute.
@@ -379,8 +457,8 @@ func scanJSXEvidence(source string) ([]evidenceToken, int, bool) {
 				continue
 			}
 			i++
-			for i < len(source) && strings.ContainsRune(" \t\r\n", rune(source[i])) {
-				i++
+			for i < len(source) && evidenceWhitespace(source[i:]) > 0 {
+				i += evidenceWhitespace(source[i:])
 			}
 			if i >= len(source) {
 				return nil, 0, false
@@ -419,8 +497,8 @@ func scanJSXEvidence(source string) ([]evidenceToken, int, bool) {
 				if closing != name {
 					return nil, 0, false
 				}
-				for end < len(source) && strings.ContainsRune(" \t\r\n", rune(source[end])) {
-					end++
+				for end < len(source) && evidenceWhitespace(source[end:]) > 0 {
+					end += evidenceWhitespace(source[end:])
 				}
 				if end < len(source) && source[end] == '>' {
 					return tokens, end + 1, true
@@ -446,7 +524,14 @@ func scanJSXTypeArguments(source string, i int) (int, bool) {
 	depth := 0
 	for i < len(source) {
 		switch source[i] {
-		case '\'', '"', '`':
+		case '`':
+			_, end, closed := scanEvidenceTemplate(source, i, false, nil)
+			if !closed {
+				return 0, false
+			}
+			i = end
+			continue
+		case '\'', '"':
 			end := skipEvidenceQuote(source, i)
 			if end <= i+1 || source[end-1] != source[i] {
 				return 0, false
@@ -463,7 +548,7 @@ func scanJSXTypeArguments(source string, i int) (int, bool) {
 				continue
 			}
 			if i+1 < len(source) && source[i+1] == '/' {
-				for i < len(source) && source[i] != '\n' && source[i] != '\r' {
+				for i < len(source) && evidenceLineTerminator(source[i:]) == 0 {
 					i++
 				}
 				continue
@@ -486,9 +571,9 @@ func scanJSXTypeArguments(source string, i int) (int, bool) {
 
 func scanJSXName(source string, i int) (string, int) {
 	start := i
-	if i < len(source) && identifierStart(source[i]) {
+	if i < len(source) && evidenceWhitespace(source[i:]) == 0 && identifierStart(source[i]) {
 		i++
-		for i < len(source) && (identifierPart(source[i]) || strings.ContainsRune("-:.", rune(source[i]))) {
+		for i < len(source) && evidenceWhitespace(source[i:]) == 0 && (identifierPart(source[i]) || strings.ContainsRune("-:.", rune(source[i]))) {
 			i++
 		}
 	}
@@ -505,6 +590,38 @@ func skipEvidenceQuote(source string, i int) int {
 		}
 	}
 	return len(source)
+}
+
+// Share template balancing with executable source even when the caller, such
+// as JSX type arguments, discards every interpolation token as opaque type text.
+func scanEvidenceTemplate(source string, i int, jsx bool, tokens []evidenceToken) ([]evidenceToken, int, bool) {
+	tokens = append(tokens, evidenceToken{kind: 'x'})
+	for i++; i < len(source); {
+		switch source[i] {
+		case '\\':
+			i++
+			if i < len(source) {
+				i++
+			}
+		case '`':
+			return tokens, i + 1, true
+		case '$':
+			if i+1 < len(source) && source[i+1] == '{' {
+				expression, consumed, closed := scanModuleEvidence(source[i+2:], jsx, true)
+				tokens = append(tokens, expression...)
+				tokens = append(tokens, evidenceToken{kind: 'x'})
+				i += consumed + 2
+				if !closed {
+					return tokens, i, false
+				}
+			} else {
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return tokens, i, false
 }
 
 // Unescaped strings retain a slice of the source. Decode escapes only when
@@ -605,8 +722,8 @@ func evidenceStringValue(source string) (string, bool) {
 				i++
 			}
 		default:
-			if strings.HasPrefix(source[i:], "\u2028") || strings.HasPrefix(source[i:], "\u2029") {
-				i += 2 // UTF-8 line continuation
+			if n := evidenceLineTerminator(source[i:]); n > 0 {
+				i += n - 1 // UTF-8 line continuation
 				continue
 			}
 			value.WriteByte(c) // quote, backslash, or a JS identity escape

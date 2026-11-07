@@ -19,12 +19,15 @@ func TestRealBunControlWhitespaceTitlesAndStableRerun(t *testing.T) {
 		"suite\nline", "\nsuite\nline", "suite\tline", "suite\rline", "suite\r\nline",
 		"suite\r\n\tline\nend", "suite\n&\tline\r\"end", "suite line", "suiteline",
 		`suite\nline`, "suite&#10;line", "&#10;", "quotes\"'<>",
+		"", "suite\x00line", "suite\x01line", "suite\x1bline", "suite\ufffeline", "suite\uffffline",
+		"\ue000", "\ue000\U00010001", "suite&#1;line", `suite\u0001line`,
 	}
 	lines := []string{`import {describe,test,expect} from "bun:test";`}
 	type declaration struct {
-		name string
-		kind event.Kind
-		line int
+		name    string
+		kind    event.Kind
+		line    int
+		failure string
 	}
 	want := map[string]declaration{}
 	for _, title := range titles {
@@ -36,14 +39,29 @@ func TestRealBunControlWhitespaceTitlesAndStableRerun(t *testing.T) {
 		lines = append(lines, fmt.Sprintf("describe(%s, () => {", quoted))
 		nestedLine := len(lines) + 1
 		lines = append(lines, `describe("inner\r\n\t&\"suite", () => {`)
+		emptyLine := len(lines) + 1
+		lines = append(lines, `describe("", () => {`)
 		testLine := len(lines) + 1
-		lines = append(lines, fmt.Sprintf("test(%s, () => expect(1).toBe(1));", quoted), "});", "});")
+		lines = append(lines, fmt.Sprintf("test(%s, () => expect(1).toBe(1));", quoted), "});", "});", "});")
 		suiteID := childIdentity("bun:titles.test.ts", "suite", title, suiteLine, 1)
 		nestedID := childIdentity(suiteID, "suite", "inner\r\n\t&\"suite", nestedLine, 1)
-		testID := childIdentity(nestedID, "test", title, testLine, 1)
-		want[suiteID] = declaration{title, event.KindSuite, suiteLine}
-		want[nestedID] = declaration{"inner\r\n\t&\"suite", event.KindSuite, nestedLine}
-		want[testID] = declaration{title, event.KindTest, testLine}
+		emptyID := childIdentity(nestedID, "suite", "", emptyLine, 1)
+		testID := childIdentity(emptyID, "test", title, testLine, 1)
+		want[suiteID] = declaration{name: title, kind: event.KindSuite, line: suiteLine}
+		want[nestedID] = declaration{name: "inner\r\n\t&\"suite", kind: event.KindSuite, line: nestedLine}
+		want[emptyID] = declaration{kind: event.KindSuite, line: emptyLine}
+		want[testID] = declaration{name: title, kind: event.KindTest, line: testLine}
+	}
+	failures := []string{"unsafe failure [\x00]", "unsafe failure [\x01]", "unsafe failure [\x1b]"}
+	for _, message := range failures {
+		quoted, err := json.Marshal(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		line := len(lines) + 1
+		lines = append(lines, fmt.Sprintf("test(%s, () => { throw new Error(%s); });", quoted, quoted))
+		id := childIdentity("bun:titles.test.ts", "test", message, line, 1)
+		want[id] = declaration{name: message, kind: event.KindTest, line: line, failure: message}
 	}
 	writeBunFiles(t, dir, map[string]string{
 		"package.json":   `{"scripts":{"test":"bun test"}}`,
@@ -64,8 +82,15 @@ func TestRealBunControlWhitespaceTitlesAndStableRerun(t *testing.T) {
 		}
 		for id, expected := range want {
 			node := session.Get(id)
-			if node == nil || node.Name != expected.name || node.Kind != expected.kind || node.Status != event.StatusPass {
+			status := event.StatusPass
+			if expected.failure != "" {
+				status = event.StatusFail
+			}
+			if node == nil || node.Name != expected.name || node.Kind != expected.kind || node.Status != status {
 				t.Fatalf("run %d changed title or stable identity %q: %+v", attempt+1, id, node)
+			}
+			if expected.failure != "" && (node.Failure == nil || !strings.Contains(node.Failure.Message, expected.failure)) {
+				t.Fatalf("run %d lost native unsafe failure text: %+v", attempt+1, node.Failure)
 			}
 			loc, ok := a.Locate(id)
 			if !ok || loc.File != filepath.Join(dir, "titles.test.ts") || loc.Line != expected.line {
@@ -75,7 +100,7 @@ func TestRealBunControlWhitespaceTitlesAndStableRerun(t *testing.T) {
 		if nodes := collectNodes(session); len(nodes) != len(want)+1 {
 			t.Fatalf("run %d created unexpected or duplicate identities: %+v", attempt+1, nodes)
 		}
-		if summary := session.Summary(); summary.Total != len(titles) || summary.Passed != len(titles) || summary.Failed != 0 || summary.Skipped != 0 {
+		if summary := session.Summary(); summary.Total != len(titles)+len(failures) || summary.Passed != len(titles) || summary.Failed != len(failures) || summary.Skipped != 0 {
 			t.Fatalf("run %d title results: %+v", attempt+1, summary)
 		}
 	}

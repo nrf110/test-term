@@ -56,8 +56,14 @@ func (p *runParser) reconcile(data []byte) error {
 		XMLName xml.Name     `xml:"testsuites"`
 		Suites  []junitSuite `xml:"testsuite"`
 	}
-	if err := xml.Unmarshal(data, &report); err != nil {
+	encoded, err := decodeNativeJUnit(data, &report)
+	if err != nil {
 		return err
+	}
+	if encoded {
+		for i := range report.Suites {
+			restoreJUnitSuite(&report.Suites[i])
+		}
 	}
 	var cases []*reportCase
 	var walk func(junitSuite, *reportSuite) error
@@ -138,7 +144,7 @@ func (p *runParser) reconcile(data []byte) error {
 			continue
 		}
 		path := ancestry[record]
-		key := declarationKey{path.root.runnable, path.path, nativeJUnitName(*record.found.Name), record.found.Line}
+		key := declarationKey{path.root.runnable, path.path, nativeJUnitName(record.found.Name), record.found.Line}
 		live[key] = append(live[key], record)
 	}
 	for key, group := range reported {
@@ -313,12 +319,14 @@ func writeJUnitLiteral(decoded *strings.Builder, literal string) {
 func (p *runParser) declarationAncestry(record *testRecord) (*testRecord, string) {
 	var names []string
 	root := record
-	for root.found.ParentID != 0 {
+	for depth := 0; root.found.ParentID != 0; depth++ {
 		root = p.records[root.found.ParentID]
-		if root == nil || root.found == nil || len(names) >= len(p.records) {
+		if root == nil || root.found == nil || depth >= len(p.records) {
 			return nil, ""
 		}
-		names = append(names, *root.found.Name)
+		if root.found.Name != "" {
+			names = append(names, root.found.Name)
+		}
 	}
 	var path strings.Builder
 	for i := len(names) - 1; i >= 0; i-- {

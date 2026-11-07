@@ -78,8 +78,12 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 	defer func() {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		for id, loc := range p.locs {
-			a.locs[id] = loc
+		for id := range p.discovered {
+			if loc, ok := p.locs[id]; ok {
+				a.locs[id] = loc
+			} else {
+				delete(a.locs, id)
+			}
 		}
 		for id, file := range p.files {
 			a.files[id] = file

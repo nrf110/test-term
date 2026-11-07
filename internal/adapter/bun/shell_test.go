@@ -52,6 +52,47 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "parameter default hash is not a command comment",
+			command: `echo "${MESSAGE:- # example}" && bun test`,
+			want:    true,
+		},
+		{
+			name:    "unquoted parameter default hash is not a command comment",
+			command: `echo ${MESSAGE:- # example} && bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested parameter defaults retain independent quote scopes",
+			command: `echo "${MESSAGE:-"${OTHER:- # example}"}" && bun test`,
+			want:    true,
+		},
+		{
+			name:    "parameter default command text remains opaque",
+			command: `echo "${MESSAGE:- # example; bun test}" && vitest --run`,
+		},
+		{
+			name:    "parameter default punctuation is not command syntax",
+			command: `echo "${MESSAGE:- # ( << example}" && bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested command comment retains its own scope",
+			command: "echo \"${MESSAGE:-$(printf example # } ) ; bun test\n)}\" && vitest --run",
+		},
+		{
+			name:    "literal command after nested command comment",
+			command: "echo \"${MESSAGE:-$(printf example # } ) ; bun test\n)}\" && bun test",
+			want:    true,
+		},
+		{
+			name:    "group comments cannot close their scope",
+			command: "(printf example # ) ; bun test\n) && vitest --run",
+		},
+		{
+			name:    "actual command comment after expansion remains opaque",
+			command: "echo \"${MESSAGE:- # example}\" # ; bun test\nvitest --run",
+		},
+		{
 			name:    "substitution comments cannot close its scope",
 			command: "echo \"$(printf example # ) ; bun test\n)\" && vitest --run",
 		},
@@ -73,6 +114,20 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			command: "cat <<\"HELP\"\nbun test\nHELP\nvitest --run",
 		},
 		{
+			name:    "double quoted delimiter retains one ordinary backslash",
+			command: "cat <<\"E\\OF\"\nexample\nE\\OF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ordinary backslash delimiter does not end at slashless text",
+			command: "cat <<\"E\\OF\"\nEOF\nbun test\nE\\OF\nvitest --run",
+		},
+		{
+			name:    "double quoted escaped backslash delimiter",
+			command: "cat <<\"E\\\\OF\"\nexample\nE\\OF\nbun test",
+			want:    true,
+		},
+		{
 			name:    "mixed quoted heredoc delimiter",
 			command: "cat <<H\"EL\"'P'\nbun test\nHELP\nvitest --run",
 		},
@@ -87,6 +142,85 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 		{
 			name:    "tab stripped heredoc body",
 			command: "cat <<-'HELP'\n\tbun test\n\tHELP\nvitest --run",
+		},
+		{
+			name:    "unquoted continuation joins before delimiter matching",
+			command: "cat <<EOF\ntext \\\nEOF\nbun test\nEOF\nvitest --run",
+		},
+		{
+			name:    "literal command after continued unquoted heredoc",
+			command: "cat <<EOF\ntext \\\nEOF\nnot commands\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "single quoted heredoc preserves continuation",
+			command: "cat <<'EOF'\ntext \\\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "double quoted heredoc preserves continuation",
+			command: "cat <<\"EOF\"\ntext \\\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "mixed empty quoting preserves continuation",
+			command: "cat <<E''OF\ntext \\\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "escaped delimiter preserves continuation",
+			command: "cat <<E\\OF\ntext \\\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "continued header alone does not quote delimiter",
+			command: "cat <<E\\\nOF\ntext \\\nEOF\nbun test\nEOF\nvitest --run",
+		},
+		{
+			name:    "even backslashes preserve delimiter boundary",
+			command: "cat <<EOF\ntext " + `\\` + "\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "odd backslashes continue across delimiter boundary",
+			command: "cat <<EOF\ntext " + `\\\` + "\nEOF\nbun test\nEOF\nvitest --run",
+		},
+		{
+			name:    "continuation can construct an unquoted delimiter",
+			command: "cat <<EOF\nE\\\nOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "quoted heredoc does not join a split delimiter",
+			command: "cat <<'EOF'\nE\\\nOF\nbun test\nEOF\nvitest --run",
+		},
+		{
+			name:    "tab stripping follows continuation joining",
+			command: "cat <<-EOF\n\tE\\\nOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "continuation tabs inside logical line remain significant",
+			command: "cat <<-EOF\n\tE\\\n\tOF\nbun test\n\tEOF\nvitest --run",
+		},
+		{
+			name:    "tabs after an empty continued prefix remain leading",
+			command: "cat <<-EOF\n\t\\\n\tEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "quoted tab stripped heredoc preserves continuation",
+			command: "cat <<-'EOF'\n\ttext \\\n\tEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "queued heredocs retain individual quoting modes",
+			command: "cat <<ONE <<'TWO'\ntext \\\nONE\nbun test\nONE\ntext \\\nTWO\nMODE=test env OTHER=yes bun test",
+			want:    true,
+		},
+		{
+			name:    "continued queued heredoc bodies remain opaque",
+			command: "cat <<ONE <<-TWO\ntext \\\nONE\nbun test\nONE\n\ttext \\\n\tTWO\nbun test\n\tTWO\nvitest --run",
 		},
 		{
 			name:    "multiple queued heredocs",
