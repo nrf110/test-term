@@ -605,3 +605,181 @@ func TestReconcileOmitsEmptySuiteNamesOnlyFromReportAncestry(t *testing.T) {
 		t.Fatalf("report invented empty-name declarations: %+v", summary)
 	}
 }
+
+func TestReconcileAnonymousAndExplicitUnnamedParents(t *testing.T) {
+	for _, scenario := range []struct {
+		name, first, second, wantError string
+		complete                       bool
+	}{
+		{name: "identical-passing-outcomes"},
+		{name: "ambiguous-outcomes", second: "<failure/>", wantError: "ambiguous Bun JUnit outcomes"},
+		{name: "ambiguous-failure-ownership", first: `<failure message="one"/>`, second: `<failure message="two"/>`, wantError: "ambiguous Bun JUnit failure detail"},
+		{name: "completed-outcomes-prove-ownership", second: "<failure/>", complete: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/anonymous.test.ts")
+			now := time.Unix(100, 0)
+			feed(t, p, now,
+				`{"method":"TestReporter.found","params":{"id":1,"name":"(unnamed)","type":"describe","url":"/PROJECT/anonymous.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"same","url":"/PROJECT/anonymous.test.ts","line":5}}`,
+				`{"method":"TestReporter.found","params":{"id":3,"name":"(unnamed)","type":"describe","url":"/PROJECT/anonymous.test.ts","line":3}}`,
+				`{"method":"TestReporter.found","params":{"id":4,"parentId":3,"name":"same","url":"/PROJECT/anonymous.test.ts","line":5}}`)
+			if scenario.complete {
+				feed(t, p, now,
+					`{"method":"TestReporter.end","params":{"id":2,"status":"fail"}}`,
+					`{"method":"TestReporter.end","params":{"id":4,"status":"pass"}}`)
+			}
+			report := `<testsuites><testsuite file="anonymous.test.ts"><testcase name="same" line="5">` + scenario.first +
+				`</testcase><testsuite name="(unnamed)"><testcase name="same" line="5">` + scenario.second + `</testcase></testsuite></testsuite></testsuites>`
+			err := p.reconcile([]byte(report))
+			if scenario.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), scenario.wantError) {
+					t.Fatalf("unproven anonymous ownership: %v", err)
+				}
+				for _, node := range collectNodes(session) {
+					if node.Kind == event.KindTest && node.Status != event.StatusPending {
+						t.Fatalf("ambiguous outcome was assigned: %+v", node)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, line := range []int{2, 3} {
+				parent := childIdentity("bun:anonymous.test.ts", "suite", "(unnamed)", line, 1)
+				id := childIdentity(parent, "test", "same", 5, 1)
+				want := event.StatusPass
+				if scenario.complete && i == 0 {
+					want = event.StatusFail
+				}
+				if node := session.Get(id); node == nil || node.ParentID != parent || node.Status != want {
+					t.Fatalf("anonymous/explicit parent identity changed: %+v", node)
+				}
+			}
+		})
+	}
+}
+
+func TestReconcileNearest64ScopesIncludesAnonymousScopes(t *testing.T) {
+	session := engine.New()
+	p := newRunParser("/PROJECT", session.Apply)
+	enterFile(t, p, "/PROJECT/deep.test.ts")
+	now := time.Unix(100, 0)
+	parentID := "bun:deep.test.ts"
+	var report strings.Builder
+	report.WriteString(`<testsuites><testsuite file="deep.test.ts">`)
+	reportScopes := 0
+	for depth := 1; depth <= 65; depth++ {
+		name := fmt.Sprintf("scope%d", depth)
+		if depth == 2 || depth == 40 {
+			name = "(unnamed)"
+		}
+		data, err := json.Marshal(map[string]any{
+			"method": "TestReporter.found",
+			"params": map[string]any{"id": depth, "parentId": depth - 1, "name": name, "type": "describe", "url": "/PROJECT/deep.test.ts", "line": depth},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		feed(t, p, now, string(data))
+		parentID = childIdentity(parentID, "suite", name, depth, 1)
+		if depth > 1 && depth != 2 && depth != 40 {
+			fmt.Fprintf(&report, `<testsuite name="%s">`, name)
+			reportScopes++
+		}
+	}
+	feed(t, p, now,
+		`{"method":"TestReporter.found","params":{"id":66,"parentId":65,"name":"ok","url":"/PROJECT/deep.test.ts","line":66}}`,
+		`{"method":"TestReporter.start","params":{"id":66}}`)
+	report.WriteString(`<testcase name="ok" line="66" time="0.125"/>`)
+	report.WriteString(strings.Repeat("</testsuite>", reportScopes+1))
+	report.WriteString("</testsuites>")
+	if err := p.reconcile([]byte(report.String())); err != nil {
+		t.Fatal(err)
+	}
+	node := session.Get(childIdentity(parentID, "test", "ok", 66, 1))
+	if node == nil || node.Status != event.StatusPass || node.ParentID != parentID || node.DurationMs != 125 || p.running() {
+		t.Fatalf("deep result lost full live ancestry: %+v", node)
+	}
+	for depth := 65; depth > 0; depth-- {
+		parent := session.Get(node.ParentID)
+		if parent == nil || parent.Kind != event.KindSuite || parent.Status != event.StatusPass {
+			t.Fatalf("lost live suite at depth %d: %+v", depth, parent)
+		}
+		node = parent
+	}
+}
+
+func TestReconcileNativeControlFileAttributes(t *testing.T) {
+	files := []struct{ inspector, entrypoint, attribute string }{
+		{"/PROJECT/control\x01.test.ts", "/PROJECT/control\x01.test.ts", "&#1;control\x01.test.ts"},
+		{"/PROJECT/control.test.ts", "/PROJECT/control.test.ts", "control.test.ts"},
+		{"/PROJECT/%26%231%3Bcontrol.test.ts", "/PROJECT/%26%231%3Bcontrol.test.ts", "%26%231%3Bcontrol.test.ts"},
+		{"file:///PROJECT/control%02%26.test.ts", "/PROJECT/control\x02&.test.ts", "&#2;control\x02&amp;.test.ts"},
+		{"file:literal\x03.test.ts", "/PROJECT/file:literal\x03.test.ts", "&#3;file:literal\x03.test.ts"},
+		{"../outside\x04.test.ts", "/outside\x04.test.ts", "&#4;/outside\x04.test.ts"},
+		{"/PROJECT/sub\x05/file.test.ts", "/PROJECT/sub\x05/file.test.ts", "&#5;sub\x05/file.test.ts"},
+	}
+	session := engine.New()
+	p := newRunParser("/PROJECT", session.Apply)
+	var report strings.Builder
+	report.WriteString("<testsuites>")
+	for i, file := range files {
+		enterFile(t, p, file.entrypoint)
+		data, err := json.Marshal(map[string]any{
+			"method": "TestReporter.found",
+			"params": map[string]any{"id": i + 1, "name": "same", "url": file.inspector, "line": 3},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		feed(t, p, time.Unix(100, 0), string(data))
+		fmt.Fprintf(&report, `<testsuite file="%s"><testcase name="same" line="3"/></testsuite>`, file.attribute)
+	}
+	report.WriteString("</testsuites>")
+	if err := p.reconcile([]byte(report.String())); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		fileID, _, err := fileIdentity("/PROJECT", file.entrypoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := childIdentity(fileID, "test", "same", 3, 1)
+		node := session.Get(id)
+		if node == nil || node.Status != event.StatusPass || node.Location == nil || node.Location.File != file.entrypoint || p.files[id] != file.entrypoint {
+			t.Fatalf("serialized control file confused source/ownership for %q: %+v runnable=%q", file.entrypoint, node, p.files[id])
+		}
+	}
+}
+
+func TestReconcileUnnamedScopesRespectDistinctParentConstraints(t *testing.T) {
+	session := engine.New()
+	p := newRunParser("/PROJECT", session.Apply)
+	enterFile(t, p, "/PROJECT/parents.test.ts")
+	feed(t, p, time.Unix(100, 0),
+		`{"method":"TestReporter.found","params":{"id":1,"name":"(unnamed)","type":"describe","url":"/PROJECT/parents.test.ts","line":2}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"same","url":"/PROJECT/parents.test.ts","line":8}}`,
+		`{"method":"TestReporter.found","params":{"id":3,"parentId":1,"name":"(unnamed)","type":"describe","url":"/PROJECT/parents.test.ts","line":3}}`,
+		`{"method":"TestReporter.found","params":{"id":4,"parentId":3,"name":"same","url":"/PROJECT/parents.test.ts","line":8}}`)
+	report := `<testsuites><testsuite file="parents.test.ts"><testsuite name="(unnamed)">
+		<testcase name="same" line="8"><failure message="outer failure"/></testcase>
+		<testsuite name="(unnamed)"><testcase name="same" line="8"/></testsuite>
+	</testsuite></testsuite></testsuites>`
+	if err := p.reconcile([]byte(report)); err != nil {
+		t.Fatal(err)
+	}
+	outer := childIdentity("bun:parents.test.ts", "suite", "(unnamed)", 2, 1)
+	inner := childIdentity(outer, "suite", "(unnamed)", 3, 1)
+	failed := session.Get(childIdentity(outer, "test", "same", 8, 1))
+	passed := session.Get(childIdentity(inner, "test", "same", 8, 1))
+	if failed == nil || failed.Status != event.StatusFail || failed.Failure == nil || failed.Failure.Message != "outer failure" {
+		t.Fatalf("explicit outer parent lost proven failure ownership: %+v", failed)
+	}
+	if passed == nil || passed.Status != event.StatusPass || passed.ParentID != inner {
+		t.Fatalf("nested explicit parent received another parent's failure: %+v", passed)
+	}
+}

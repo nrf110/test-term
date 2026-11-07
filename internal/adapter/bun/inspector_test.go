@@ -5,6 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -88,5 +92,151 @@ func TestRealBunOversizedInspectorErrorAndRecovery(t *testing.T) {
 	}
 	if diagnostic := s.Get(runtimeID); diagnostic.Status != event.StatusSkip || diagnostic.Failure != nil {
 		t.Fatalf("recovered run retained inspector failure: %+v", diagnostic)
+	}
+}
+
+func TestRealBunSuccessfulExitWithInheritedOutput(t *testing.T) {
+	requireBun(t)
+	dir := ownershipProject(t)
+	pidFile := filepath.Join(dir, "pipe-holder.pid")
+	releaseFile := filepath.Join(dir, "release")
+	ackFile := filepath.Join(dir, "alive")
+	childSource := fmt.Sprintf(`setInterval(async () => {
+  if (await Bun.file(%q).exists()) await Bun.write(%q, "alive");
+}, 10);`, releaseFile, ackFile)
+	writeBunFiles(t, dir, map[string]string{
+		"inherited.test.ts": fmt.Sprintf(`import {test,expect} from "bun:test";
+import {writeFileSync} from "node:fs";
+test("spawns pipe holder", () => {
+  const child = Bun.spawn([process.execPath, "-e", %q], {stdout:"inherit", stderr:"inherit"});
+  writeFileSync(%q, String(child.pid));
+  child.unref();
+  expect(child.pid).toBeGreaterThan(0);
+});
+`, childSource, pidFile),
+	})
+	ctx, cancel := context.WithCancel(runContext(t))
+	session := engine.New()
+	done := make(chan error, 1)
+	returned := false
+	t.Cleanup(func() {
+		cancel()
+		if data, err := os.ReadFile(pidFile); err == nil {
+			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil {
+				t.Errorf("pipe holder PID: %v", err)
+			} else if process, err := os.FindProcess(pid); err == nil {
+				_ = process.Kill()
+			}
+		}
+		if !returned {
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("Bun Run did not join after descendant cleanup")
+			}
+		}
+	})
+	go func() { done <- New().Run(ctx, dir, adapter.Selection{}, session.Apply) }()
+	err := awaitRun(t, done)
+	returned = true
+	if err != nil {
+		t.Fatalf("successful native exit with inherited output: %v", err)
+	}
+	if node := named(t, session, "spawns pipe holder"); node.Status != event.StatusPass {
+		t.Fatalf("native exit changed completed test: %+v", node)
+	}
+	if node := session.Get(runtimeID); node != nil {
+		t.Fatalf("inherited writers manufactured a runtime error: %+v", node)
+	}
+	// Prove the adapter did not achieve bounded shutdown by killing the child.
+	if err := os.WriteFile(releaseFile, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if data, err := os.ReadFile(ackFile); err == nil && string(data) == "alive" {
+			break
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatal("unref child did not survive successful Bun shutdown")
+		}
+	}
+}
+
+func TestRealBunTransportLossWhileProcessRunning(t *testing.T) {
+	bunPath := requireBun(t)
+	dir := ownershipProject(t)
+	writeBunFiles(t, dir, map[string]string{
+		"transport.test.ts": `import {test,expect} from "bun:test";
+test("already completed", () => expect(1).toBe(1));
+test("waits for transport loss", () => Promise.withResolvers().promise, 30000);
+`,
+	})
+	ctx := runContext(t)
+	childCtx, cancel := context.WithCancel(ctx)
+	ioCtx, stopIO := context.WithCancel(context.Background())
+	session := engine.New()
+	sub := session.Subscribe(1024)
+	defer sub.Close()
+	r := &inspectorRun{
+		parser: newRunParser(dir, session.Apply), emit: session.Apply,
+		events: make(chan inspectorEvent, 256), ioCtx: ioCtx, stopIO: stopIO, cancel: cancel,
+	}
+	r.parser.ownerPrefix = "__tt_test_transport_owner:"
+	cmd := exec.CommandContext(childCtx, bunPath, "test", "--inspect-wait=127.0.0.1:0")
+	cmd.Dir = dir
+	if err := r.start(cmd); err != nil {
+		cancel()
+		stopIO()
+		t.Fatal(err)
+	}
+	startup, stopStartup := context.WithTimeout(ctx, 10*time.Second)
+	err := r.initialize(startup)
+	stopStartup()
+	if err != nil {
+		r.close()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	returned := false
+	t.Cleanup(func() {
+		cancel()
+		if !returned {
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("Bun inspector did not join after cancellation")
+			}
+		}
+	})
+	go func() {
+		err := r.run(ctx)
+		r.close()
+		done <- err
+	}()
+	awaitEvent(t, sub.C, func(e event.Event) bool {
+		if e.Type != event.TypeNodeStarted {
+			return false
+		}
+		node := session.Get(e.NodeID)
+		return node != nil && node.Name == "waits for transport loss"
+	})
+	if err := r.conn.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+	err = awaitRun(t, done)
+	returned = true
+	if err == nil || !strings.Contains(err.Error(), "Bun inspector connection lost") {
+		t.Fatalf("live Bun socket loss was not reported: %v", err)
+	}
+	if !r.waitSeen || r.outputOpen != 0 || cmd.ProcessState == nil {
+		t.Fatalf("Run returned without joining process and output: wait=%v output=%d state=%v", r.waitSeen, r.outputOpen, cmd.ProcessState)
+	}
+	if node := named(t, session, "already completed"); node.Status != event.StatusPass {
+		t.Fatalf("socket loss changed completed test: %+v", node)
 	}
 }

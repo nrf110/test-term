@@ -353,12 +353,12 @@ func TestRealBunCancellationWithInheritedOutput(t *testing.T) {
 	requireBun(t)
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "pipe-holder.pid")
-	// A stopped descendant retains the real inherited descriptors without a
-	// wall-clock sleep or an eventual exit hiding an unbounded Wait.
+	// A long-lived Bun descendant retains the inherited descriptors until this
+	// test cleans it up, without depending on a POSIX shell or sleep duration.
 	source := fmt.Sprintf(`import {test,expect} from "bun:test";
 import {writeFileSync} from "node:fs";
 test("spawns pipe holder", () => {
-  const child = Bun.spawn(["/bin/sh", "-c", "kill -STOP $$"], {stdout:"inherit", stderr:"inherit"});
+  const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {stdout:"inherit", stderr:"inherit"});
   writeFileSync(%q, String(child.pid));
   child.unref();
   expect(child.pid).toBeGreaterThan(0);

@@ -109,19 +109,37 @@ func packageRunsBunTests(root string) bool {
 }
 
 type bunConfig struct {
-	Test *struct {
-		Root string `toml:"root"`
-	} `toml:"test"`
+	Test *bunTestConfig
+}
+
+type bunTestConfig struct {
+	Root string
 }
 
 func readTestConfig(root string) (bunConfig, error) {
 	var config bunConfig
-	_, err := toml.DecodeFile(filepath.Join(root, "bunfig.toml"), &config)
+	// Struct decoding is case-insensitive, unlike Bun's exact test/root keys.
+	var document map[string]any
+	_, err := toml.DecodeFile(filepath.Join(root, "bunfig.toml"), &document)
 	if errors.Is(err, fs.ErrNotExist) {
 		return config, nil
 	}
 	if err != nil {
 		return config, fmt.Errorf("read Bun test configuration: %w", err)
+	}
+	if table, ok := document["test"]; ok {
+		fields, ok := table.(map[string]any)
+		if !ok {
+			return config, errors.New("read Bun test configuration: test must be a table")
+		}
+		config.Test = &bunTestConfig{}
+		if value, ok := fields["root"]; ok {
+			value, ok := value.(string)
+			if !ok {
+				return config, errors.New("read Bun test configuration: test.root must be a string")
+			}
+			config.Test.Root = value
+		}
 	}
 	return config, nil
 }

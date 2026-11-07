@@ -288,6 +288,37 @@ func TestDiscoverBunConfiguredRoots(t *testing.T) {
 	}
 }
 
+func TestBunCaseSensitiveConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		detected     bool
+		want         []string
+	}{
+		{"uppercase table is ignored", "[TEST]\nroot = 'missing'\n", false, []string{"bun:tests/inner.test.ts", "bun:top.test.ts"}},
+		{"uppercase key is ignored", "[test]\nRoot = 'missing'\n", true, []string{"bun:tests/inner.test.ts", "bun:top.test.ts"}},
+		{"ignored key is not type checked", "[test]\nRoot = 42\n", true, []string{"bun:tests/inner.test.ts", "bun:top.test.ts"}},
+		{"exact table wins", "[TEST]\nroot = 42\n[test]\nroot = 'tests'\n", true, []string{"bun:tests/inner.test.ts"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"bunfig.toml": tc.config, "top.test.ts": "", "tests/inner.test.ts": "",
+			})
+			detection, ok := New().Detect(root)
+			if ok != tc.detected || ok && detection.RootDir != root {
+				t.Fatalf("Detect = %+v, %v; want detected=%v at %s", detection, ok, tc.detected, root)
+			}
+			var got []string
+			if err := New().Discover(context.Background(), root, func(e event.Event) { got = append(got, e.NodeID) }); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("Discover = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDiscoverBunErrorsAndEmpty(t *testing.T) {
 	for _, contents := range []string{"[test", "[test]\nroot = 42\n", "test = 'not a table'\n"} {
 		t.Run(contents, func(t *testing.T) {

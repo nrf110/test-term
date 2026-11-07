@@ -234,17 +234,20 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 		doc.stripTabs = true
 		i++
 	}
-	for i < len(source) && (source[i] == ' ' || source[i] == '\t') {
-		i++
-	}
-	if i == len(source) || source[i] == '#' {
-		return doc, i, false
-	}
 	hasDelimiter := false
 	var delimiter strings.Builder
 	var quote byte
 	for i < len(source) {
 		c := source[i]
+		if !hasDelimiter && quote == 0 {
+			if c == ' ' || c == '\t' {
+				i++
+				continue
+			}
+			if c == '#' {
+				return doc, i, false
+			}
+		}
 		if quote == 0 && strings.ContainsRune(" \t\r\n;&|()<>", rune(c)) {
 			break
 		}

@@ -177,6 +177,20 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			command: "cat <<E\\\nOF\ntext \\\nEOF\nbun test\nEOF\nvitest --run",
 		},
 		{
+			name:    "continued header accepts delimiter indentation",
+			command: "cat <<\\\n  EOF\npayload\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "continued header input stays opaque",
+			command: "cat <<\\\n \t\\\n  EOF\nbun test\nEOF\nvitest --run",
+		},
+		{
+			name:    "continued header keeps quoted delimiter spaces",
+			command: "cat <<\\\n  ' EOF'\npayload\n EOF\nbun test",
+			want:    true,
+		},
+		{
 			name:    "even backslashes preserve delimiter boundary",
 			command: "cat <<EOF\ntext " + `\\` + "\nEOF\nbun test",
 			want:    true,

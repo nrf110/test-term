@@ -96,18 +96,22 @@ Install [Bun](https://bun.com/docs/installation) 1.3.5 or newer on PATH, then ru
 `tt` in a project using `bun:test`. No reporter package or npm install is needed.
 Using Bun only as a package manager or to launch Vitest does not enable this adapter.
 Quoted command examples, nested command substitutions, heredoc input (including
-continued logical lines), commented-out imports, and JSX text are not detection
-evidence, including text in generic JSX components.
+continued logical lines and indented continued headers), commented-out imports,
+and JSX text remain opaque to detection, including JSX tag comments and generic
+components.
 Executable JSX expressions, TypeScript angle assertions, BOM-prefixed imports,
-escaped module specifiers, and dynamic import options are recognized using the
-source file's lexical mode. Unicode line endings and JSX whitespace are honored;
-trailing-comma calls and nested import-option statements still count. Parameter
+escaped module specifiers (including legacy CommonJS escapes), quoted namespace
+exports, and dynamic import options are recognized using the source file's lexical
+mode. Template interpolations preserve argument boundaries; regular expressions
+remain distinct from division after conditionals, catch blocks, and member calls.
+Unicode line endings, JSX whitespace, and trailing-comma calls are honored. Parameter
 defaults remain opaque, while genuine command prefixes after them still count.
 
-Discovery lists test files without executing them and honors `[test].root` in
-`bunfig.toml`. Suites and cases populate live during execution, including nested
-describes, skipped tests, and repeated `test.each` cases. Bun's configuration and
-preloads remain in effect.
+Discovery lists test files without executing them and honors the case-sensitive
+`[test].root` keys in `bunfig.toml`, matching Bun's handling of unknown keys.
+Suites and cases populate live during execution, including nested describes,
+skipped tests, and repeated `test.each` cases. Bun's configuration and preloads
+remain in effect.
 
 Results stream through Bun's inspector as tests run. Because Bun can drop final
 inspector events during shutdown, `tt` also reads Bun's native JUnit report to
@@ -115,10 +119,14 @@ repair missing terminal events when live declarations establish their identities
 Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
 duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
+Anonymous describes and nesting beyond the native report's 64-scope ancestry
+window retain their full live hierarchy during reconciliation.
 Multiline, control-character, and noncharacter titles retain their original names,
 identities, and available source locations when matched against Bun's XML-encoded
 names. The native XML compatibility handling is reversible; malformed Unicode
 references and XML syntax remain reporting errors.
+Control-bearing entrypoint paths are matched against their native XML
+representation without changing runnable file identities or source locations.
 A passive module-resolution observer installed through the inspector identifies
 the native entrypoint before its declarations arrive. Imported helpers, including
 top-level declarations and test-named sources outside the test root, stream live
@@ -141,9 +149,10 @@ retain ordinary or expected-failure outcomes instead of becoming protocol errors
 Unexpected inspector transport failures, including oversized messages, remain
 visible even when Bun exits immediately afterward.
 
-Cancellation stops Bun and bounds output-pipe cleanup, even if a background
-subprocess retains an inherited stream. Tests remain responsible for cleaning up
-their own background subprocesses.
+Native process exit is tracked independently of output-pipe draining. A successful
+Bun exit remains successful when an unreferenced subprocess retains an inherited
+stream. Cancellation still stops Bun and bounds pipe cleanup; tests remain
+responsible for cleaning up their own background subprocesses.
 
 ## Configuration
 

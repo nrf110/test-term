@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -55,6 +56,8 @@ type inspectorRun struct {
 	stopIO       context.CancelFunc
 	cancel       context.CancelFunc
 	readers      sync.WaitGroup
+	outputPipes  [2]*os.File
+	outputOpen   int
 	waitSeen     bool
 	waitErr      error
 	socketClosed bool
@@ -136,19 +139,7 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 	r := &inspectorRun{parser: p, emit: emit, events: make(chan inspectorEvent, 256), ioCtx: ioCtx, stopIO: stopIO, cancel: cancel}
 	cmd := exec.CommandContext(childCtx, "bun", args...)
 	cmd.Dir = dir
-	// Descendants can retain inherited output pipes after Bun exits or is
-	// cancelled. Bound os/exec's copy-goroutine join as well as process lifetime.
-	cmd.WaitDelay = time.Second
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		if key != "BUN_INSPECT" && key != "BUN_INSPECT_NOTIFY" && key != "FORCE_COLOR" && key != "NO_COLOR" {
-			cmd.Env = append(cmd.Env, entry)
-		}
-	}
-	cmd.Env = append(cmd.Env, "NO_COLOR=1")
-	cmd.Stdout = outputSink{ioCtx, r.events, event.StreamStdout}
-	cmd.Stderr = outputSink{ioCtx, r.events, event.StreamStderr}
-	if err := cmd.Start(); err != nil {
+	if err := r.start(cmd); err != nil {
 		cancel()
 		stopIO()
 		if errors.Is(err, exec.ErrNotFound) {
@@ -156,8 +147,6 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 		}
 		return report(fmt.Errorf("starting Bun: %w", err))
 	}
-	r.readers.Add(1)
-	go func() { defer r.readers.Done(); err := cmd.Wait(); r.send(inspectorEvent{kind: "wait", err: err}) }()
 	defer r.close()
 	startup, stopStartup := context.WithTimeout(ctx, 10*time.Second)
 	defer stopStartup()
@@ -205,6 +194,66 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 	return nil
 }
 
+func (r *inspectorRun) start(cmd *exec.Cmd) error {
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if key != "BUN_INSPECT" && key != "BUN_INSPECT_NOTIFY" && key != "FORCE_COLOR" && key != "NO_COLOR" {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	cmd.Env = append(cmd.Env, "NO_COLOR=1")
+	// Own the read ends rather than using StdoutPipe (whose ends Wait closes)
+	// or writer sinks (whose copy goroutines Wait joins). Native process exit
+	// must remain observable while unref descendants retain inherited writers.
+	streams := [...]event.Stream{event.StreamStdout, event.StreamStderr}
+	var childPipes [2]*os.File
+	for i, stream := range streams {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			for _, pipe := range childPipes {
+				if pipe != nil {
+					_ = pipe.Close()
+				}
+			}
+			r.closeOutput()
+			return fmt.Errorf("creating Bun output pipe: %w", err)
+		}
+		r.outputPipes[i] = reader
+		childPipes[i] = writer
+		if stream == event.StreamStdout {
+			cmd.Stdout = writer
+		} else {
+			cmd.Stderr = writer
+		}
+	}
+	err := cmd.Start()
+	for _, pipe := range childPipes {
+		_ = pipe.Close()
+	}
+	if err != nil {
+		r.closeOutput()
+		return err
+	}
+	r.outputOpen = len(r.outputPipes)
+	for i, pipe := range r.outputPipes {
+		stream := streams[i]
+		r.readers.Add(1)
+		go func() {
+			defer r.readers.Done()
+			_, err := io.Copy(outputSink{r.ioCtx, r.events, stream}, pipe)
+			_ = pipe.Close()
+			r.send(inspectorEvent{kind: "output-closed", err: err})
+		}()
+	}
+	r.readers.Add(1)
+	go func() {
+		defer r.readers.Done()
+		err := cmd.Wait()
+		r.send(inspectorEvent{kind: "wait", err: err})
+	}()
+	return nil
+}
+
 // Bun does not create a JUnit report when an otherwise successful file declares
 // no tests. Describe containers alone are also empty, but unknown records or any
 // actual test declaration must still be reconciled against a real report.
@@ -239,6 +288,11 @@ func (r *inspectorRun) consume(e inspectorEvent) error {
 	case "wait":
 		r.waitSeen = true
 		r.waitErr = e.err
+	case "output-closed":
+		r.outputOpen--
+		if e.err != nil && !errors.Is(e.err, os.ErrClosed) {
+			return fmt.Errorf("reading Bun output: %w", e.err)
+		}
 	case "socket":
 		r.socketClosed = true
 		return e.err
@@ -382,8 +436,9 @@ func (r *inspectorRun) run(ctx context.Context) error {
 		}
 	}()
 	var transportErr error
+	drainSocketClosed := false
 	for {
-		if r.waitSeen && r.socketClosed {
+		if r.waitSeen && r.socketClosed && r.outputOpen == 0 {
 			// Bun normally exits without a close frame and can drop a partial
 			// final frame. XML can repair those shutdown losses, not protocol
 			// failures or messages rejected by our read limit.
@@ -403,7 +458,14 @@ func (r *inspectorRun) run(ctx context.Context) error {
 				}
 				return fmt.Errorf("Bun inspector connection lost: %w%s", transportErr, r.stderrDetail())
 			}
-			return nil
+			// The native process has exited. Bound only its remaining output
+			// and inspector drain; inherited writers are not a process failure.
+			r.closeOutput()
+			if r.conn != nil && !r.socketClosed {
+				drainSocketClosed = true
+				_ = r.conn.CloseNow()
+			}
+			deadline = nil
 		case e := <-r.events:
 			err := r.consume(e)
 			if err != nil && e.kind != "socket" {
@@ -413,7 +475,7 @@ func (r *inspectorRun) run(ctx context.Context) error {
 			// closure or EOF paired with process exit is expected shutdown.
 			if e.kind == "socket" {
 				transportErr = err
-				if websocket.CloseStatus(err) == websocket.StatusNormalClosure {
+				if websocket.CloseStatus(err) == websocket.StatusNormalClosure || (drainSocketClosed && errors.Is(err, net.ErrClosed)) {
 					transportErr = nil
 				}
 			}
@@ -425,16 +487,26 @@ func (r *inspectorRun) run(ctx context.Context) error {
 	}
 }
 
+func (r *inspectorRun) closeOutput() {
+	for _, pipe := range r.outputPipes {
+		if pipe != nil {
+			_ = pipe.Close()
+		}
+	}
+}
+
 func (r *inspectorRun) close() {
 	r.cancel()
 	if r.conn != nil {
 		_ = r.conn.CloseNow()
 	}
-	// Wait joins os/exec's output copy goroutines; keep consuming their writes
-	// until its single owner reports completion, including on initialization errors.
-	for !r.waitSeen {
+	r.closeOutput()
+	// One Wait owns the native process. The separately owned output readers
+	// can now finish even when descendants still hold their inherited writers.
+	// Consume every queued write before joining the readers.
+	for !r.waitSeen || r.outputOpen > 0 {
 		e := <-r.events
-		if e.kind == "output" || e.kind == "wait" {
+		if e.kind == "output" || e.kind == "output-closed" || e.kind == "wait" {
 			_ = r.consume(e)
 		}
 	}
