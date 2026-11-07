@@ -38,15 +38,18 @@ func runsBunTests(source string) bool {
 			}
 			continue
 		}
-		if c == ';' || c == '\n' || i+1 < len(source) && (source[i:i+2] == "&&" || source[i:i+2] == "||") {
+		next := shellContinuationEnd(source, i+1)
+		logicalOperator := (c == '&' || c == '|') && next < len(source) && source[next] == c
+		if c == ';' || c == '\n' || logicalOperator {
 			// A newline continuing a single-pipe command is not a fresh prefix.
 			if c != '\n' || len(words) == 0 || words[len(words)-1] != "|" {
 				finish()
 			}
-			if c == '&' || c == '|' {
+			if logicalOperator {
+				i = next + 1
+			} else {
 				i++
 			}
-			i++
 			if c == '\n' {
 				for _, doc := range heredocs {
 					var ok bool
@@ -59,8 +62,8 @@ func runsBunTests(source string) bool {
 			}
 			continue
 		}
-		if strings.HasPrefix(source[i:], "<<") {
-			doc, end, ok := shellHeredocHeader(source, i+2)
+		if c == '<' && next < len(source) && source[next] == '<' {
+			doc, end, ok := shellHeredocHeader(source, next+1)
 			if !ok {
 				return false
 			}
@@ -96,6 +99,15 @@ func runsBunTests(source string) bool {
 	}
 	finish()
 	return found
+}
+
+// shellContinuationEnd skips only unquoted physical continuations. Callers
+// apply it at token boundaries, never to quoted words or heredoc bodies.
+func shellContinuationEnd(source string, i int) int {
+	for i+1 < len(source) && source[i] == '\\' && source[i+1] == '\n' {
+		i += 2
+	}
+	return i
 }
 
 func shellAssignment(word string) bool {
@@ -230,6 +242,7 @@ type shellHeredoc struct {
 
 func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 	var doc shellHeredoc
+	i = shellContinuationEnd(source, i)
 	if i < len(source) && source[i] == '-' {
 		doc.stripTabs = true
 		i++
@@ -246,6 +259,19 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 			}
 			if c == '#' {
 				return doc, i, false
+			}
+		}
+		if quote == 0 && c == '$' {
+			start := shellContinuationEnd(source, i+1)
+			if start < len(source) && source[start] == '\'' {
+				end, ok := shellANSIQuote(source, start+1, &delimiter)
+				if !ok {
+					return doc, end, false
+				}
+				hasDelimiter = true
+				doc.quoted = true
+				i = end
+				continue
 			}
 		}
 		if quote == 0 && strings.ContainsRune(" \t\r\n;&|()<>", rune(c)) {
@@ -283,6 +309,115 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 	}
 	doc.delimiter = delimiter.String()
 	return doc, i, hasDelimiter && quote == 0
+}
+
+// shellANSIQuote decodes Bash 3.2's $'...' delimiter quoting, not expansions.
+// Locate the closing quote first: escape decoding cannot consume shell syntax.
+func shellANSIQuote(source string, start int, delimiter *strings.Builder) (int, bool) {
+	end := start
+	for end < len(source) && source[end] != '\'' {
+		if source[end] == '\\' {
+			end++
+		}
+		end++
+	}
+	if end >= len(source) {
+		return len(source), false
+	}
+	for i := start; i < end; {
+		c := source[i]
+		i++
+		if c == '\\' && i < end {
+			c = source[i]
+			i++
+			switch c {
+			case 'a':
+				c = '\a'
+			case 'b':
+				c = '\b'
+			case 'e', 'E':
+				c = 0x1b
+			case 'f':
+				c = '\f'
+			case 'n':
+				c = '\n'
+			case 'r':
+				c = '\r'
+			case 't':
+				c = '\t'
+			case 'v':
+				c = '\v'
+			case 'u', 'U':
+				// Unicode escapes differ between the baseline and newer Bash.
+				// Reject the header instead of guessing where its body ends.
+				return end + 1, false
+			case '\\', '\'', '"', '?':
+			case '0', '1', '2', '3', '4', '5', '6', '7':
+				c -= '0'
+				for n := 1; n < 3 && i < end && source[i] >= '0' && source[i] <= '7'; n++ {
+					c = c*8 + source[i] - '0'
+					i++
+				}
+			case 'x':
+				braced := i < end && source[i] == '{'
+				if braced {
+					i++
+				}
+				digits := 0
+				value := byte(0)
+				for i < end && (braced || digits < 2) {
+					digit, ok := shellHexDigit(source[i])
+					if !ok {
+						break
+					}
+					value = value*16 + digit
+					i++
+					digits++
+				}
+				if braced && i < end && source[i] == '}' {
+					i++
+				}
+				if digits == 0 && !braced {
+					delimiter.WriteByte('\\')
+				} else {
+					c = value
+				}
+			case 'c':
+				if i < end {
+					if source[i] == '?' || source[i] == '\\' {
+						// Control-? and control-backslash differ across Bash versions.
+						return end + 1, false
+					}
+					c = source[i] & 0x1f
+					i++
+				} else {
+					delimiter.WriteByte('\\')
+				}
+			default:
+				delimiter.WriteByte('\\')
+			}
+		}
+		// Shell strings cannot contain NUL. The rest of this quoted segment
+		// vanishes, while subsequent concatenated delimiter parts remain.
+		if c == 0 {
+			return end + 1, true
+		}
+		delimiter.WriteByte(c)
+	}
+	return end + 1, true
+}
+
+func shellHexDigit(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 func (doc shellHeredoc) skipBody(source string, i int) (int, bool) {

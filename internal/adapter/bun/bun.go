@@ -94,13 +94,15 @@ func packageRunsBunTests(root string) bool {
 	if err != nil {
 		return false
 	}
-	var pkg struct {
-		Scripts map[string]string `json:"scripts"`
-	}
+	var pkg map[string]json.RawMessage
 	if json.Unmarshal(contents, &pkg) != nil {
 		return false
 	}
-	for _, command := range pkg.Scripts {
+	var scripts map[string]string
+	if json.Unmarshal(pkg["scripts"], &scripts) != nil {
+		return false
+	}
+	for _, command := range scripts {
 		if runsBunTests(command) {
 			return true
 		}

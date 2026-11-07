@@ -131,3 +131,49 @@ test('sibling', () => {});
 		}
 	}
 }
+
+func TestRealBunVirtualSourceRetainsOwningFile(t *testing.T) {
+	requireBun(t)
+	dir := ownershipProject(t)
+	writeBunFiles(t, dir, map[string]string{
+		"main.test.ts": `import {test} from "bun:test";
+new Function("test", "test('virtual', () => {});\n//# sourceURL=https://example.invalid/virtual.ts")(test);
+`,
+		"other.test.ts": `import {test} from "bun:test"; test("unrelated", () => {});`,
+	})
+	a := New()
+	ctx := runContext(t)
+	session := engine.New()
+	if err := a.Discover(ctx, dir, session.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Run(ctx, dir, adapter.Selection{}, session.Apply); err != nil {
+		t.Fatal(err)
+	}
+	virtual := named(t, session, "virtual")
+	if virtual.Status != event.StatusPass || virtual.Location != nil {
+		t.Fatalf("virtual declaration outcome or source: %+v", virtual)
+	}
+	if loc, ok := a.Locate(virtual.ID); ok {
+		t.Fatalf("virtual declaration fabricated a local source lookup: %+v", loc)
+	}
+	if summary := session.Summary(); summary.Total != 2 || summary.Passed != 2 || summary.Errored != 0 {
+		t.Fatalf("virtual declaration did not run normally: %+v", summary)
+	}
+	selected := engine.New()
+	if err := a.Run(ctx, dir, adapter.Selection{NodeIDs: []string{virtual.ID}}, selected.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if summary := selected.Summary(); summary.Total != 1 || summary.Passed != 1 || summary.Errored != 0 {
+		t.Fatalf("virtual declaration selection did not run its owner alone: %+v", summary)
+	}
+	if selected.Get("bun:other.test.ts") != nil {
+		t.Fatal("virtual declaration selection ran an unrelated entrypoint")
+	}
+	if got := selected.Get(virtual.ID); got == nil || got.Location != nil || got.Status != event.StatusPass {
+		t.Fatalf("virtual declaration rerun changed identity or fabricated source: %+v", got)
+	}
+	if loc, ok := a.Locate(virtual.ID); ok {
+		t.Fatalf("virtual declaration rerun fabricated a local source lookup: %+v", loc)
+	}
+}

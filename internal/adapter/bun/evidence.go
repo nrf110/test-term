@@ -7,9 +7,13 @@ import (
 )
 
 type evidenceToken struct {
-	kind    byte // identifier, string, legacy-escaped string, punctuation, or opaque literal
-	text    string
-	control bool
+	kind       byte // identifier, string, legacy-escaped string, punctuation, or opaque literal
+	text       string
+	control    bool
+	lineBefore bool
+	unescaped  bool
+	topLevel   bool
+	template   bool
 }
 
 // importsBunTests works on lexical tokens, so comments can separate tokens but
@@ -19,27 +23,15 @@ func importsBunTests(source, filename string) bool {
 	// .mjs/.cjs or TypeScript's non-JSX extensions.
 	ext := filepath.Ext(filename)
 	jsx := ext == ".js" || ext == ".jsx" || ext == ".tsx"
-	tokens, _, _ := scanModuleEvidence(source, jsx, false)
-	// Legacy numeric escapes are valid in sloppy CommonJS strings, but not in
-	// module specifiers or strict files. Keep that provenance on the token.
-	legacyStrings := ext != ".mjs" && ext != ".mts"
-	directives := true
+	typescript := ext == ".ts" || ext == ".tsx" || ext == ".mts" || ext == ".cts"
+	mode := evidenceMode{jsx: jsx, typescript: typescript}
+	tokens, _, _ := scanModuleEvidence(source, mode, false)
+	// Legacy escapes belong to ordinary sloppy-mode string expressions, not
+	// static module specifiers. Decoding must not turn an escaped directive
+	// into a Use Strict Directive.
+	legacyStrings := ext != ".mjs" && ext != ".mts" && !evidenceUseStrict(tokens, typescript)
 	for i, token := range tokens {
-		if directives {
-			if token.kind == 's' || token.kind == 'l' {
-				directiveEnd := i+1 == len(tokens) || tokens[i+1].text == ";" || tokens[i+1].kind == 'i' || tokens[i+1].kind == 's'
-				if token.text == "use strict" && directiveEnd {
-					legacyStrings = false
-				}
-				if i+1 < len(tokens) && tokens[i+1].text == ";" {
-					continue
-				}
-			} else if token.text == ";" && i > 0 && (tokens[i-1].kind == 's' || tokens[i-1].kind == 'l') {
-				continue
-			}
-			directives = false
-		}
-		if token.kind != 'i' || i+1 >= len(tokens) || i > 0 && (tokens[i-1].text == "." || tokens[i-1].text == "?.") {
+		if !token.topLevel || token.kind != 'i' || i+1 >= len(tokens) || i > 0 && (tokens[i-1].text == "." || tokens[i-1].text == "?.") {
 			continue
 		}
 		next := tokens[i+1]
@@ -47,7 +39,7 @@ func importsBunTests(source, filename string) bool {
 			legacyStrings = false
 		} else if token.text == "export" {
 			switch next.text {
-			case "{", "*", "default", "const", "let", "var", "function", "class", "async", "type":
+			case "{", "*", "default", "const", "let", "var", "function", "class", "async", "type", "namespace", "enum", "interface", "declare":
 				legacyStrings = false
 			}
 		}
@@ -60,18 +52,18 @@ func importsBunTests(source, filename string) bool {
 			continue
 		}
 		j := i + 1
-		isModule := func(index int) bool {
-			return index < len(tokens) && (tokens[index].kind == 's' || token.text == "require" && legacyStrings && tokens[index].kind == 'l') && tokens[index].text == "bun:test"
+		isModule := func(index int, expression bool) bool {
+			return index < len(tokens) && (tokens[index].kind == 's' || expression && legacyStrings && tokens[index].kind == 'l') && tokens[index].text == "bun:test"
 		}
-		if token.text != "export" && j+2 < len(tokens) && tokens[j].kind == 'p' && tokens[j].text == "(" && isModule(j+1) {
-			if moduleCallEnds(tokens, j+2, token.text == "import") {
+		if token.text != "export" && j+2 < len(tokens) && tokens[j].kind == 'p' && tokens[j].text == "(" && isModule(j+1, true) {
+			if moduleCallEnds(tokens, j+2, token.text == "import", typescript) {
 				return true
 			}
 		}
 		if token.text == "require" {
 			continue
 		}
-		if token.text == "import" && isModule(j) {
+		if token.text == "import" && isModule(j, false) {
 			return true
 		}
 		if j+1 < len(tokens) && tokens[j].text == "type" && tokens[j+1].text != "from" && tokens[j+1].text != "," {
@@ -98,8 +90,45 @@ func importsBunTests(source, filename string) bool {
 			}
 			j++
 		}
-		if j < len(tokens) && tokens[j].text == "from" && isModule(j+1) {
+		if j < len(tokens) && tokens[j].text == "from" && isModule(j+1, false) {
 			return true
+		}
+	}
+	return false
+}
+
+// A directive is a standalone string expression at the start of the file.
+// Newlines only end it when the next token cannot continue that expression.
+func evidenceUseStrict(tokens []evidenceToken, typescript bool) bool {
+	for i := 0; i < len(tokens); {
+		token := tokens[i]
+		if token.kind != 's' && token.kind != 'l' {
+			return false
+		}
+		next := i + 1
+		if next < len(tokens) && tokens[next].text != ";" {
+			t := tokens[next]
+			continues := t.template
+			if t.kind == 'p' {
+				switch t.text {
+				case "(", "[", ".", "?.", "+", "-", "*", "/", "%", "<", ">", "=", "?", ",", "&", "|", "^":
+					continues = true
+				case "!":
+					continues = next+1 < len(tokens) && tokens[next+1].text == "="
+				}
+			} else if t.kind == 'i' {
+				continues = t.text == "in" || t.text == "instanceof" || typescript && (t.text == "as" || t.text == "satisfies")
+			}
+			if !t.lineBefore || continues {
+				return false
+			}
+		}
+		if token.unescaped && token.text == "use strict" {
+			return true
+		}
+		i = next
+		if i < len(tokens) && tokens[i].text == ";" {
+			i++
 		}
 	}
 	return false
@@ -107,7 +136,7 @@ func importsBunTests(source, filename string) bool {
 
 // import() accepts an optional options expression; require() accepts only the
 // literal module argument. Both permit a trailing comma.
-func moduleCallEnds(tokens []evidenceToken, i int, options bool) bool {
+func moduleCallEnds(tokens []evidenceToken, i int, options, typescript bool) bool {
 	if tokens[i].kind != 'p' {
 		return false
 	}
@@ -132,6 +161,12 @@ func moduleCallEnds(tokens []evidenceToken, i int, options bool) bool {
 			continue
 		}
 		text := tokens[i].text
+		if typescript && text == "<" && i > start && (tokens[i-1].kind == 'i' || tokens[i-1].text == ")" || tokens[i-1].text == "]") {
+			if end, ok := evidenceTypeArgumentsEnd(tokens, i); ok {
+				i = end
+				continue
+			}
+		}
 		switch text {
 		case "(", "[", "{":
 			close := byte(')')
@@ -160,6 +195,54 @@ func moduleCallEnds(tokens []evidenceToken, i int, options bool) bool {
 		}
 	}
 	return false
+}
+
+// Type arguments can contain commas without adding import() arguments. Require
+// a complete type-argument list and an expression continuation; comparison
+// operands such as a < b, c > d must retain their top-level comma.
+func evidenceTypeArgumentsEnd(tokens []evidenceToken, start int) (int, bool) {
+	var stack [8]string
+	closing := append(stack[:0], ">")
+	for i := start + 1; i < len(tokens); i++ {
+		if tokens[i].kind != 'p' {
+			continue
+		}
+		text := tokens[i].text
+		switch text {
+		case "<":
+			closing = append(closing, ">")
+		case "(", "[", "{":
+			close := ")"
+			if text == "[" {
+				close = "]"
+			} else if text == "{" {
+				close = "}"
+			}
+			closing = append(closing, close)
+		case ">", ")", "]", "}":
+			if closing[len(closing)-1] != text {
+				return 0, false
+			}
+			closing = closing[:len(closing)-1]
+			if len(closing) == 0 {
+				if i == start+1 || i+1 >= len(tokens) {
+					return 0, false
+				}
+				switch tokens[i+1].text {
+				case "(", ")", ",", ".", "?.", "[":
+					return i, true
+				}
+				return 0, false
+			}
+		case ";":
+			if len(closing) == 1 {
+				return 0, false
+			}
+		case "=", "+", "/", "%", "&&", "||":
+			return 0, false
+		}
+	}
+	return 0, false
 }
 
 // Return a byte width, rather than trimming the source, so expression-container
@@ -201,9 +284,11 @@ type evidenceParen struct {
 // Objects and function/class expressions end an expression; statement blocks
 // and declarations instead permit a following regular-expression literal.
 type evidenceBrace struct {
-	statement   bool
-	regexpAfter bool
-	parenDepth  int
+	statement    bool
+	regexpAfter  bool
+	parenDepth   int
+	bracketDepth int
+	classBody    bool
 }
 
 type evidenceClass struct {
@@ -226,9 +311,14 @@ func identifierPart(c byte) bool {
 	return identifierStart(c) || c >= '0' && c <= '9'
 }
 
+type evidenceMode struct {
+	jsx        bool
+	typescript bool
+}
+
 // Template and JSX text are opaque, but their expression containers contain
 // executable code. Separate their tokens so syntax cannot bridge literals.
-func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, int, bool) {
+func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]evidenceToken, int, bool) {
 	var tokens []evidenceToken
 	var parens []evidenceParen
 	var braces []evidenceBrace
@@ -238,9 +328,11 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 	canStartRegexp := true
 	statementExpected := !stopAtBrace
 	var pendingFunction, functionDeclaration, functionBody, bodyDeclaration bool
+	lineBefore := false
 	for i := 0; i < len(source); {
 		c := source[i]
 		if n := evidenceWhitespace(source[i:]); n > 0 {
+			lineBefore = lineBefore || evidenceLineTerminator(source[i:]) > 0
 			i += n
 			continue
 		}
@@ -256,26 +348,30 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 			if end < 0 {
 				break
 			}
+			lineBefore = lineBefore || strings.ContainsAny(source[i:i+end+4], "\r\n\u2028\u2029")
 			i += end + 4
 			continue
 		}
-		if jsx && c == '<' && canStartRegexp {
-			if expressions, consumed, ok := scanJSXEvidence(source[i:]); ok {
+		if mode.jsx && c == '<' && canStartRegexp && !(mode.typescript && evidenceGenericArrow(source[i:])) {
+			if expressions, consumed, ok := scanJSXEvidence(source[i:], mode); ok {
 				tokens = append(tokens, evidenceToken{kind: 'x'})
 				tokens = append(tokens, expressions...)
 				tokens = append(tokens, evidenceToken{kind: 'x'})
 				i += consumed
 				canStartRegexp = false
 				statementExpected = false
+				lineBefore = false
 				continue
 			}
 		}
 		start := i
-		token := evidenceToken{kind: 'p'}
+		token := evidenceToken{kind: 'p', lineBefore: lineBefore, topLevel: !stopAtBrace && len(braces) == 0 && len(parens) == 0 && bracketDepth == 0}
+		lineBefore = false
 		switch {
 		case c == '`':
-			tokens, i, _ = scanEvidenceTemplate(source, i, jsx, tokens)
+			tokens, i, _ = scanEvidenceTemplate(source, i, mode, tokens)
 			token.kind = 'x'
+			token.template = true
 			canStartRegexp = false
 			statementExpected = false
 		case c == '\'' || c == '"':
@@ -285,6 +381,7 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 				if value, kind := evidenceStringValue(source[start+1 : i-1]); kind != 0 {
 					token.kind = kind
 					token.text = value
+					token.unescaped = strings.IndexByte(source[start+1:i-1], '\\') < 0
 				}
 			}
 			canStartRegexp = false
@@ -325,6 +422,20 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 				canStartRegexp = false
 				statementExpected = false
 				break
+			}
+			// A declaration keyword cannot continue a completed expression.
+			// Recover its statement context after ASI, but never turn every
+			// newline into a boundary (division and calls may continue there).
+			statementLevel := len(parens) == 0 && bracketDepth == 0
+			if len(braces) > 0 {
+				brace := braces[len(braces)-1]
+				statementLevel = brace.statement && len(parens) == brace.parenDepth && bracketDepth == brace.bracketDepth
+			}
+			if token.lineBefore && !canStartRegexp && statementLevel {
+				switch token.text {
+				case "function", "class", "async", "export", "const", "let", "var", "if", "while", "for", "switch", "try":
+					statementExpected = true
+				}
 			}
 			switch token.text {
 			case "if", "while", "for", "with", "switch", "catch":
@@ -383,6 +494,9 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 				pendingFunction = false
 				if len(tokens) > 0 {
 					paren.control = tokens[len(tokens)-1].control
+					if tokens[len(tokens)-1].text == "await" && len(tokens) > 1 && tokens[len(tokens)-2].text == "for" {
+						paren.control = tokens[len(tokens)-2].control
+					}
 				}
 				parens = append(parens, paren)
 				canStartRegexp = true
@@ -405,13 +519,18 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 					// Arrow functions and object methods contain statements, but
 					// closing their bodies does not end a statement declaration.
 					brace = evidenceBrace{statement: true}
+				} else if len(braces) > 0 && braces[len(braces)-1].classBody && len(tokens) > 0 && tokens[len(tokens)-1].text == "static" {
+					// A class static initialization block contains statements,
+					// unlike an object-valued field initializer.
+					brace = evidenceBrace{statement: true, regexpAfter: true}
 				}
 				if n := len(classes); n > 0 && !functionBody && classes[n-1].braceDepth == len(braces) && classes[n-1].parenDepth == len(parens) {
-					brace = evidenceBrace{statement: true, regexpAfter: classes[n-1].declaration}
+					brace = evidenceBrace{statement: true, regexpAfter: classes[n-1].declaration, classBody: true}
 					classes = classes[:n-1]
 				}
 				functionBody = false
 				brace.parenDepth = len(parens)
+				brace.bracketDepth = bracketDepth
 				braces = append(braces, brace)
 				canStartRegexp = true
 				statementExpected = brace.statement
@@ -446,6 +565,11 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 				}
 				canStartRegexp = false
 				statementExpected = false
+			case "!":
+				// TypeScript's postfix non-null assertion leaves an expression
+				// complete; prefix logical negation still expects an operand.
+				canStartRegexp = !(mode.typescript && !canStartRegexp && !token.lineBefore)
+				statementExpected = false
 			case ".", "?.", "++", "--":
 				canStartRegexp = false
 				statementExpected = false
@@ -459,14 +583,37 @@ func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, 
 	return tokens, len(source), false
 }
 
+// In TSX a comma or a real constraint after the first type parameter
+// disambiguates a generic arrow from JSX. Make that decision at the opening
+// syntax, not by searching ahead for a closing tag that may occur in a string.
+func evidenceGenericArrow(source string) bool {
+	name, i := scanJSXName(source, 1)
+	if name == "" {
+		return false
+	}
+	i = skipJSXTrivia(source, i)
+	if i < len(source) && source[i] == ',' {
+		return true
+	}
+	constraint, end := scanJSXName(source, i)
+	if constraint != "extends" {
+		return false
+	}
+	end = skipJSXTrivia(source, end)
+	return end < len(source) && source[end] != '=' && source[end] != '>' && source[end] != '/'
+}
+
 // Recognize a complete JSX element or fragment before treating any text as
 // opaque. In particular, an opening <T> alone may be TypeScript type syntax.
 // Only expression-container tokens escape this recognizer; tag names, text,
 // and quoted attributes cannot become module-loading evidence.
-func scanJSXEvidence(source string) ([]evidenceToken, int, bool) {
+func scanJSXEvidence(source string, mode evidenceMode) ([]evidenceToken, int, bool) {
 	i := 1 // opening <
 	name, end := scanJSXName(source, i)
 	i = end
+	if name != "" {
+		i = skipJSXTrivia(source, i)
+	}
 	if i < len(source) && source[i] == '<' {
 		var ok bool
 		i, ok = scanJSXTypeArguments(source, i)
@@ -479,7 +626,7 @@ func scanJSXEvidence(source string) ([]evidenceToken, int, bool) {
 	}
 	var tokens []evidenceToken
 	expression := func() bool {
-		part, consumed, closed := scanModuleEvidence(source[i+1:], true, true)
+		part, consumed, closed := scanModuleEvidence(source[i+1:], mode, true)
 		if !closed {
 			return false
 		}
@@ -563,7 +710,7 @@ func scanJSXEvidence(source string) ([]evidenceToken, int, bool) {
 				}
 				return nil, 0, false
 			}
-			nested, consumed, ok := scanJSXEvidence(source[i:])
+			nested, consumed, ok := scanJSXEvidence(source[i:], mode)
 			if !ok {
 				return nil, 0, false
 			}
@@ -607,7 +754,7 @@ func scanJSXTypeArguments(source string, i int) (int, bool) {
 	for i < len(source) {
 		switch source[i] {
 		case '`':
-			_, end, closed := scanEvidenceTemplate(source, i, false, nil)
+			_, end, closed := scanEvidenceTemplate(source, i, evidenceMode{typescript: true}, nil)
 			if !closed {
 				return 0, false
 			}
@@ -676,8 +823,8 @@ func skipEvidenceQuote(source string, i int) int {
 
 // Share template balancing with executable source even when the caller, such
 // as JSX type arguments, discards every interpolation token as opaque type text.
-func scanEvidenceTemplate(source string, i int, jsx bool, tokens []evidenceToken) ([]evidenceToken, int, bool) {
-	tokens = append(tokens, evidenceToken{kind: 'x'})
+func scanEvidenceTemplate(source string, i int, mode evidenceMode, tokens []evidenceToken) ([]evidenceToken, int, bool) {
+	tokens = append(tokens, evidenceToken{kind: 'x', template: true})
 	for i++; i < len(source); {
 		switch source[i] {
 		case '\\':
@@ -689,7 +836,7 @@ func scanEvidenceTemplate(source string, i int, jsx bool, tokens []evidenceToken
 			return tokens, i + 1, true
 		case '$':
 			if i+1 < len(source) && source[i+1] == '{' {
-				expression, consumed, closed := scanModuleEvidence(source[i+2:], jsx, true)
+				expression, consumed, closed := scanModuleEvidence(source[i+2:], mode, true)
 				// Keep interpolation punctuation nested for import() options,
 				// while retaining executable references within the expression.
 				tokens = append(tokens, evidenceToken{kind: 'p', text: "{"})

@@ -80,6 +80,49 @@ func TestReconcileLostInspectorTail(t *testing.T) {
 	}
 }
 
+func TestReconcileControlSuiteBoundariesWithLostTerminals(t *testing.T) {
+	session := engine.New()
+	p := newRunParser("/PROJECT", session.Apply)
+	enterFile(t, p, "/PROJECT/control.test.ts")
+	feed(t, p, time.Unix(100, 0),
+		`{"method":"TestReporter.found","params":{"id":1,"name":"\u0000\u0000\u0000\u0000","type":"describe","url":"/PROJECT/control.test.ts","line":4}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"same","url":"/PROJECT/helper.ts","line":2}}`,
+		`{"method":"TestReporter.found","params":{"id":3,"name":"\u0000","type":"describe","url":"/PROJECT/control.test.ts","line":5}}`,
+		`{"method":"TestReporter.found","params":{"id":4,"parentId":3,"name":"\u0000","type":"describe","url":"/PROJECT/control.test.ts","line":6}}`,
+		`{"method":"TestReporter.found","params":{"id":5,"parentId":4,"name":"\u0000","type":"describe","url":"/PROJECT/control.test.ts","line":7}}`,
+		`{"method":"TestReporter.found","params":{"id":6,"parentId":5,"name":"same","url":"/PROJECT/helper.ts","line":2}}`)
+	// Bun 1.3.5 writes both the numeric references and the original control
+	// bytes. Flattening these decoded scopes with NUL makes both paths 9 NULs.
+	report := `<testsuites><testsuite file="control.test.ts"><testsuite name="&#0;&#0;&#0;&#0;` + "\x00\x00\x00\x00" +
+		`"><testcase name="same" line="2"/></testsuite><testsuite name="&#0;` + "\x00" +
+		`"><testsuite name="&#0;` + "\x00" + `"><testsuite name="&#0;` + "\x00" +
+		`"><testcase name="same" line="2"><failure message="nested failure"/></testcase></testsuite></testsuite></testsuite></testsuite></testsuites>`
+	if err := p.reconcile([]byte(report)); err != nil {
+		t.Fatal(err)
+	}
+	outer := childIdentity("bun:control.test.ts", "suite", "\x00\x00\x00\x00", 4, 1)
+	nested := childIdentity("bun:control.test.ts", "suite", "\x00", 5, 1)
+	middle := childIdentity(nested, "suite", "\x00", 6, 1)
+	inner := childIdentity(middle, "suite", "\x00", 7, 1)
+	for parent, want := range map[string]event.Status{outer: event.StatusPass, inner: event.StatusFail} {
+		node := session.Get(childIdentity(parent, "test", "same", 2, 1))
+		if node == nil || node.ParentID != parent || node.Status != want || node.Location == nil || node.Location.File != "/PROJECT/helper.ts" {
+			t.Fatalf("control scope lost identity or outcome: %+v", node)
+		}
+		if want == event.StatusFail && (node.Failure == nil || node.Failure.Message != "nested failure") {
+			t.Fatalf("control scope lost failure detail: %+v", node)
+		}
+	}
+	for id, parent := range map[string]string{outer: "bun:control.test.ts", nested: "bun:control.test.ts", middle: nested, inner: middle} {
+		if node := session.Get(id); node == nil || node.ParentID != parent || node.Kind != event.KindSuite {
+			t.Fatalf("control suite hierarchy changed: %+v", node)
+		}
+	}
+	if summary := session.Summary(); summary.Total != 2 || summary.Passed != 1 || summary.Failed != 1 || p.running() || p.unresolved() {
+		t.Fatalf("control suite repair left incomplete outcomes: %+v", summary)
+	}
+}
+
 func TestReconcileMissingDeclarationsAndFinalRetry(t *testing.T) {
 	data, err := os.ReadFile("testdata/results.xml")
 	if err != nil {

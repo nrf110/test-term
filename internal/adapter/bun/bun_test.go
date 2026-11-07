@@ -89,6 +89,33 @@ func TestDetectBunScripts(t *testing.T) {
 	}
 }
 
+func TestDetectBunScriptPropertyCase(t *testing.T) {
+	cases := []struct {
+		name string
+		pkg  string
+		want bool
+	}{
+		{"uppercase only", `{"SCRIPTS":{"test":"bun test"}}`, false},
+		{"uppercase after lowercase", `{"scripts":{"test":"vitest --run"},"SCRIPTS":{"example":"bun test"}}`, false},
+		{"uppercase before lowercase", `{"SCRIPTS":{"example":"bun test"},"scripts":{"test":"vitest --run"}}`, false},
+		{"unrelated uppercase type", `{"scripts":{"test":"bun test"},"SCRIPTS":42}`, true},
+		{"lowercase remains independent", `{"SCRIPTS":{"test":"vitest --run"},"scripts":{"test":"bun test"}}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json": tc.pkg,
+				"a.test.ts":    `export const value = 1;`,
+			})
+			got, ok := New().Detect(root)
+			if ok != tc.want || ok && got.RootDir != root {
+				t.Fatalf("Detect = %+v, %v; want detected=%v at %s", got, ok, tc.want, root)
+			}
+		})
+	}
+}
+
 func TestDetectBunImports(t *testing.T) {
 	for _, source := range []string{
 		`import { test, expect } from "bun:test";`,

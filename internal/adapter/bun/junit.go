@@ -37,8 +37,9 @@ type declarationKey struct {
 }
 
 type reportSuite struct {
-	file string
-	path string
+	file   string
+	name   string
+	parent *reportSuite
 }
 type reportCase struct {
 	junitCase
@@ -80,10 +81,7 @@ func (p *runParser) reconcile(data []byte) error {
 		if err != nil {
 			return err
 		}
-		node := &reportSuite{file: abs}
-		if parent != nil {
-			node.path = parent.path + "\x00" + suite.Name
-		}
+		node := &reportSuite{file: abs, name: suite.Name, parent: parent}
 		for _, c := range suite.Cases {
 			if c.Time < 0 || math.IsNaN(c.Time) || math.IsInf(c.Time, 0) {
 				return fmt.Errorf("invalid duration for Bun test %q", c.Name)
@@ -155,7 +153,7 @@ func (p *runParser) reconcile(data []byte) error {
 		}
 		key := declarationKey{file: file, name: nativeJUnitName(record.found.Name), line: record.found.Line}
 		for _, c := range reported[key] {
-			if matchesJUnitAncestry(lineage.names, c.parent.path) {
+			if matchesJUnitAncestry(lineage.names, c.parent) {
 				live[key] = append(live[key], record)
 				break
 			}
@@ -172,7 +170,7 @@ func (p *runParser) reconcile(data []byte) error {
 		}
 		samePath := true
 		for _, c := range group[1:] {
-			if c.parent.path != group[0].parent.path {
+			if !sameJUnitAncestry(c.parent, group[0].parent) {
 				samePath = false
 				break
 			}
@@ -186,7 +184,7 @@ func (p *runParser) reconcile(data []byte) error {
 		candidates := make([][]int, len(group))
 		for i, c := range group {
 			for j, record := range records {
-				if matchesJUnitAncestry(ancestry[record].names, c.parent.path) {
+				if matchesJUnitAncestry(ancestry[record].names, c.parent) {
 					candidates[i] = append(candidates[i], j)
 				}
 			}
@@ -373,25 +371,43 @@ func (p *runParser) declarationAncestry(record *testRecord) (*testRecord, []stri
 	return root, names
 }
 
-func matchesJUnitAncestry(names []string, path string) bool {
-	type position struct{ scope, offset int }
+// Report scopes share their parent lineage. Compare whole names: decoded native
+// titles can contain every separator byte, including NUL.
+func sameJUnitAncestry(a, b *reportSuite) bool {
+	for a != b {
+		if a.parent == nil || b.parent == nil {
+			return a.parent == nil && b.parent == nil
+		}
+		if a.name != b.name {
+			return false
+		}
+		a, b = a.parent, b.parent
+	}
+	return true
+}
+
+func matchesJUnitAncestry(names []string, parent *reportSuite) bool {
+	type position struct {
+		scope  int
+		parent *reportSuite
+	}
 	var memo map[position]uint8
-	var match func(int, int) bool
-	match = func(scope, offset int) bool {
-		for scope < len(names) {
+	var match func(int, *reportSuite) bool
+	match = func(scope int, parent *reportSuite) bool {
+		for scope >= 0 {
 			name := names[scope]
 			if name == "" {
-				scope++
+				scope--
 				continue
 			}
 			if name == "(unnamed)" {
-				key := position{scope, offset}
+				key := position{scope, parent}
 				if cached := memo[key]; cached != 0 {
 					return cached == 2
 				}
-				ok := match(scope+1, offset)
-				if !ok && offset < len(path) && path[offset] == 0 && strings.HasPrefix(path[offset+1:], name) {
-					ok = match(scope+1, offset+1+len(name))
+				ok := match(scope-1, parent)
+				if !ok && parent.parent != nil && parent.name == name {
+					ok = match(scope-1, parent.parent)
 				}
 				if memo == nil {
 					memo = make(map[position]uint8)
@@ -402,15 +418,15 @@ func matchesJUnitAncestry(names []string, path string) bool {
 				}
 				return ok
 			}
-			if offset >= len(path) || path[offset] != 0 || !strings.HasPrefix(path[offset+1:], name) {
+			if parent.parent == nil || parent.name != name {
 				return false
 			}
-			offset += 1 + len(name)
-			scope++
+			parent = parent.parent
+			scope--
 		}
-		return offset == len(path)
+		return parent.parent == nil
 	}
-	return match(0, 0)
+	return match(len(names)-1, parent)
 }
 
 // Compare the producer's serialized path, not a guessed inverse of escapeXml.

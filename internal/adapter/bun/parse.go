@@ -208,15 +208,22 @@ func (p *runParser) record(id int) *testRecord {
 	return record
 }
 
-func (p *runParser) recordFile(record *testRecord) (string, string, error) {
+// recordFile distinguishes a pending script mapping from a known source that
+// has no local location. Virtual URLs must not become project-relative paths.
+func (p *runParser) recordFile(record *testRecord) (string, bool, error) {
 	path := record.found.URL
-	if path == "" {
-		path = p.scripts[record.found.ScriptID]
+	if path == "" && record.found.ScriptID != "" {
+		var known bool
+		path, known = p.scripts[record.found.ScriptID]
+		if !known {
+			return "", true, nil
+		}
 	}
-	if path == "" {
-		return "", "", nil
+	if !localSource(path) {
+		return "", false, nil
 	}
-	return fileIdentity(p.root, path)
+	_, abs, err := fileIdentity(p.root, path)
+	return abs, false, err
 }
 
 // beginFile is delivered on the inspector socket before declarations from that
@@ -242,20 +249,19 @@ func (p *runParser) resolve() error {
 				continue
 			}
 			found := record.found
-			fileID, abs, err := p.recordFile(record)
+			abs, pending, err := p.recordFile(record)
 			if err != nil {
 				return fmt.Errorf("TestReporter.found: %w", err)
 			}
-			if fileID == "" && (found.URL != "" || found.ScriptID != "") {
+			if pending {
 				continue
 			}
-			parentID := fileID
+			var parentID string
 			if found.ParentID == 0 {
-				fileID = p.fileIDs[record.runnable]
-				if fileID == "" {
+				parentID = p.fileIDs[record.runnable]
+				if parentID == "" {
 					continue
 				}
-				parentID = fileID
 			} else {
 				parent := p.records[found.ParentID]
 				if parent == nil || parent.stableID == "" {
@@ -289,7 +295,7 @@ func (p *runParser) resolve() error {
 				continue
 			}
 			if found.ParentID == 0 {
-				p.ensure(fileID, "", strings.TrimPrefix(fileID, "bun:"), event.KindFile, &event.Location{File: record.runnable})
+				p.ensure(parentID, "", strings.TrimPrefix(parentID, "bun:"), event.KindFile, &event.Location{File: record.runnable})
 			}
 			record.stableID = childIdentity(parentID, string(record.kind), found.Name, found.Line, occurrence)
 			var loc *event.Location
@@ -389,6 +395,10 @@ func resultStatus(status string) (event.Status, error) {
 	}
 }
 
+func localSource(path string) bool {
+	return path != "" && (filepath.IsAbs(path) || !strings.Contains(path, ":") || strings.HasPrefix(path, "file:"))
+}
+
 func (p *runParser) errorDetail(params json.RawMessage) (event.Failure, error) {
 	var detail struct {
 		Name        *string  `json:"name"`
@@ -425,7 +435,7 @@ func (p *runParser) errorDetail(params json.RawMessage) (event.Failure, error) {
 		if line < 0 || col < 0 {
 			return event.Failure{}, fmt.Errorf("LifecycleReporter.error: negative source coordinates")
 		}
-		if path == "" || (!filepath.IsAbs(path) && strings.Contains(path, ":") && !strings.HasPrefix(path, "file:")) {
+		if !localSource(path) {
 			continue
 		}
 		_, abs, err := fileIdentity(p.root, path)

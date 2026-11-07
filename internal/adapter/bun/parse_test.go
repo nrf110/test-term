@@ -260,6 +260,44 @@ func TestParserOptionalNativeDeclarationMetadata(t *testing.T) {
 	}
 }
 
+func TestParserVirtualSourcesAndDelayedUnknownScript(t *testing.T) {
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/main.test.ts")
+	now := time.Unix(100, 0)
+	feed(t, p, now,
+		`{"method":"TestReporter.found","params":{"id":1,"name":"inline","line":3,"url":"https://example.invalid/virtual.ts"}}`,
+		`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"name":"delayed","line":3,"scriptId":"virtual"}}`,
+		`{"method":"TestReporter.end","params":{"id":2,"status":"pass"}}`)
+	if !p.unresolved() {
+		t.Fatal("unobserved script mapping did not remain pending")
+	}
+	feed(t, p, now,
+		`{"method":"Debugger.scriptParsed","params":{"scriptId":"virtual","url":"https://example.invalid/virtual.ts"}}`,
+		`{"method":"Debugger.scriptParsed","params":{"scriptId":"empty","url":""}}`,
+		`{"method":"TestReporter.found","params":{"id":3,"name":"known unknown","line":3,"scriptId":"empty"}}`,
+		`{"method":"TestReporter.end","params":{"id":3,"status":"pass"}}`)
+	for _, name := range []string{"inline", "delayed", "known unknown"} {
+		id := childIdentity("bun:main.test.ts", string(event.KindTest), name, 3, 1)
+		if e := rec.last(t, event.TypeNodeDiscovered, id); e.Location != nil {
+			t.Fatalf("virtual source fabricated a local declaration: %+v", e)
+		}
+		if loc, ok := p.locs[id]; ok {
+			t.Fatalf("virtual source fabricated a source lookup: %+v", loc)
+		}
+		if p.files[id] != "/PROJECT/main.test.ts" {
+			t.Fatalf("virtual source lost its runnable entrypoint: %s -> %q", id, p.files[id])
+		}
+		if e := rec.last(t, event.TypeNodeFinished, id); e.Status != event.StatusPass {
+			t.Fatalf("virtual source lost its result: %+v", e)
+		}
+	}
+	if p.unresolved() || p.running() {
+		t.Fatal("known virtual or unknown source remained pending")
+	}
+}
+
 func TestParserDuplicateOrderWithDelayedScript(t *testing.T) {
 	var rec parserRecorder
 	p := newRunParser("/PROJECT", rec.emit)

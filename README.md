@@ -96,19 +96,27 @@ Install [Bun](https://bun.com/docs/installation) 1.3.5 or newer on PATH, then ru
 `tt` in a project using `bun:test`. No reporter package or npm install is needed.
 Using Bun only as a package manager or to launch Vitest does not enable this adapter.
 Quoted command examples, nested command substitutions, heredoc input (including
-continued logical lines and indented continued headers), commented-out imports,
-and JSX text remain opaque to detection, including JSX tag comments and generic
-components.
-Executable JSX expressions, TypeScript angle assertions, BOM-prefixed imports,
-escaped module specifiers (including legacy CommonJS escapes), quoted namespace
-exports, and dynamic import options are recognized using the source file's lexical
-mode. Template interpolations preserve argument boundaries; regular expressions
-remain distinct from division after conditionals, catch blocks, and member calls.
-Unicode line endings, JSX whitespace, and trailing-comma calls are honored. Parameter
-defaults remain opaque, while genuine command prefixes after them still count.
+ANSI-C-quoted delimiters, continued logical lines, and indented continued headers),
+commented-out imports, and JSX text remain opaque to detection, including JSX tag
+comments and generic components. Backslash-newline continuations can join `&&`
+and `||` command prefixes. ANSI-C delimiter escapes shared by Bash 3.2 and newer
+are decoded; version-dependent Unicode and control-escape forms conservatively
+provide no script evidence.
+Executable JSX expressions, constrained TSX generic arrows, TypeScript angle and
+non-null assertions, BOM-prefixed imports, escaped module specifiers (including
+sloppy CommonJS dynamic imports), quoted namespace exports, and generic dynamic
+import options are recognized using the source file's lexical mode. Only raw,
+standalone strict directives and file-level module declarations enable strict
+string handling; namespace-local exports do not.
+Template interpolations preserve argument boundaries. Regular expressions remain
+distinct from division after ASI declarations, `for await` loops, class static
+blocks, conditionals, catch blocks, and member calls. Unicode line endings, JSX
+whitespace, and trailing-comma calls are honored. Parameter defaults remain opaque,
+while genuine command prefixes after them still count.
 
 Discovery lists test files without executing them and honors the case-sensitive
-`[test].root` keys in `bunfig.toml`, matching Bun's handling of unknown keys.
+`scripts` property in `package.json` and `[test].root` keys in `bunfig.toml`,
+matching Bun's handling of unknown keys.
 Suites and cases populate live during execution, including nested describes,
 skipped tests, and repeated `test.each` cases. Bun's configuration and preloads
 remain in effect.
@@ -121,6 +129,7 @@ duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
 Anonymous describes and nesting beyond the native report's 64-scope ancestry
 window retain their full live hierarchy during reconciliation.
+Ancestry components remain distinct even when suite names contain NUL characters.
 Multiline, control-character, and noncharacter titles retain their original names,
 identities, and available source locations when matched against Bun's XML-encoded
 names. The native XML compatibility handling is reversible; malformed Unicode
@@ -132,8 +141,8 @@ the native entrypoint before its declarations arrive. Imported helpers, includin
 top-level declarations and test-named sources outside the test root, stream live
 under their owning test file while retaining their original source locations.
 Empty names and declarations without source metadata remain in the live tree.
-Unknown declaration locations are not guessed; available user-code failure frames
-still provide jump targets.
+Unknown declaration locations and non-file source URLs are not mapped to local
+files; available user-code failure frames still provide jump targets.
 Project sources, configuration, and preloads are not rewritten.
 `Bun.plugin.clearAll()` still removes project plugins; `tt` restores its passive
 observer after each reset.

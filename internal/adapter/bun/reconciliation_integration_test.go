@@ -1,10 +1,15 @@
 package bun
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nrf110/test-term/internal/adapter"
 	"github.com/nrf110/test-term/internal/engine"
@@ -135,5 +140,95 @@ func TestRealBunControlCharacterEntrypointReportIdentity(t *testing.T) {
 		if node.Status != event.StatusPass || node.ParentID != "bun:"+file || !ok || loc.File != filepath.Join(dir, file) {
 			t.Fatalf("filename escaped into a different source/entrypoint: node=%+v location=%+v found=%v", node, loc, ok)
 		}
+	}
+}
+
+func TestRealBunControlScopeHierarchyWithLostInspectorTail(t *testing.T) {
+	requireBun(t)
+	dir := ownershipProject(t)
+	writeBunFiles(t, dir, map[string]string{
+		"helper.ts": `import {test,expect} from 'bun:test';
+export function declare(fail: boolean) { test('same', () => { expect(fail).toBe(false); }); }
+`,
+		"control.test.ts": `import {describe} from 'bun:test';
+import {declare} from './helper';
+describe('\0\0\0\0', () => declare(false));
+describe('\0', () => {
+  describe('\0', () => {
+    describe('\0', () => declare(true));
+  });
+});
+`,
+	})
+	reportPath := filepath.Join(t.TempDir(), "results.xml")
+	live := engine.New()
+	captured := newRunParser(dir, live.Apply)
+	captured.ownerPrefix = "__tt_control_scope_capture:"
+	ctx := runContext(t)
+	childCtx, cancel := context.WithCancel(ctx)
+	ioCtx, stopIO := context.WithCancel(context.Background())
+	r := &inspectorRun{
+		parser: captured, emit: live.Apply, events: make(chan inspectorEvent, 256),
+		ioCtx: ioCtx, stopIO: stopIO, cancel: cancel,
+	}
+	cmd := exec.CommandContext(childCtx, "bun", "test", "--inspect-wait=127.0.0.1:0", "--reporter=junit", "--reporter-outfile="+reportPath)
+	cmd.Dir = dir
+	if err := r.start(cmd); err != nil {
+		cancel()
+		stopIO()
+		t.Fatal(err)
+	}
+	defer r.close()
+	startup, stopStartup := context.WithTimeout(ctx, 10*time.Second)
+	defer stopStartup()
+	if err := r.initialize(startup); err != nil {
+		t.Fatal(err)
+	}
+	stopStartup()
+	if err := r.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := captured.reconcile(data); err != nil {
+		t.Fatal(err)
+	}
+	if summary := live.Summary(); summary.Total != 2 || summary.Passed != 1 || summary.Failed != 1 || summary.Errored != 0 {
+		t.Fatalf("native control-scope capture: %+v", summary)
+	}
+
+	// Replay the producer's declarations and XML with the entire terminal tail
+	// absent. Equal file/title/helper-line cannot identify these cases; only
+	// their distinct XML scope components can repair the outcomes.
+	repaired := engine.New()
+	replay := newRunParser(dir, repaired.Apply)
+	enterFile(t, replay, filepath.Join(dir, "control.test.ts"))
+	for _, record := range captured.declarations {
+		found := *record.found
+		if found.URL == "" {
+			found.URL = captured.scripts[found.ScriptID]
+		}
+		data, err := json.Marshal(struct {
+			Method string      `json:"method"`
+			Params foundRecord `json:"params"`
+		}{"TestReporter.found", found})
+		if err != nil {
+			t.Fatal(err)
+		}
+		feed(t, replay, time.Unix(100, 0), string(data))
+	}
+	if err := replay.reconcile(data); err != nil {
+		t.Fatal(err)
+	}
+	for id, node := range collectNodes(live) {
+		got := repaired.Get(id)
+		if got == nil || got.Name != node.Name || got.Kind != node.Kind || got.ParentID != node.ParentID || got.Status != node.Status {
+			t.Fatalf("native control hierarchy/outcome changed after missing tail: captured=%+v repaired=%+v", node, got)
+		}
+	}
+	if summary := repaired.Summary(); summary.Total != 2 || summary.Passed != 1 || summary.Failed != 1 || summary.Errored != 0 || replay.running() || replay.unresolved() {
+		t.Fatalf("native control scopes were conflated after missing tail: %+v", summary)
 	}
 }

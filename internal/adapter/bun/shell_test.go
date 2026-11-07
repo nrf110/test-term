@@ -102,6 +102,123 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "ANSI quoted delimiter does not include dollar prefix",
+			command: "cat <<$'EOF'\n$EOF\nbun test\nEOF\nvitest --run",
+		},
+		{
+			name:    "ANSI quoted delimiter keeps body continuations literal",
+			command: "cat <<$'EOF'\ntext \\\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI quoted delimiter does not join body delimiter fragments",
+			command: "cat <<$'EOF'\nE\\\nOF\nbun test\nEOF\nvitest --run",
+		},
+		{
+			name:    "ANSI quoted delimiter can concatenate literal segments",
+			command: "cat <<E$'\\117'F\npayload\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI hex escape delimiter",
+			command: "cat <<$'\\x45OF'\npayload\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI hex consumes at most two digits",
+			command: "cat <<$'\\x45F'\npayload\nEF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI octal consumes at most three digits",
+			command: "cat <<$'\\1050F'\npayload\nE0F\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI octal escape is a byte",
+			command: "cat <<$'\\505OF'\npayload\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI control escape delimiter",
+			command: "cat <<$'\\cEOF'\npayload\n\x05OF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI control delimiter ambiguity stays opaque",
+			command: "cat <<$'\\c?EOF'\n\x7fEOF\nbun test\n\x1fEOF\nvitest --run",
+		},
+		{
+			name:    "ANSI backslash control delimiter ambiguity stays opaque",
+			command: "cat <<$'\\c\\\\EOF'\n\x1cEOF\nbun test\n\x1c\x1bOF\nvitest --run",
+		},
+		{
+			name:    "ANSI standard control escapes",
+			command: "cat <<$'\\a\\b\\e\\E\\f\\r\\t\\vEOF'\npayload\n\a\b\x1b\x1b\f\r\t\vEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI escaped quote stays in delimiter",
+			command: "cat <<$'E\\'OF'\npayload\nE'OF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI escaped backslash stays in delimiter",
+			command: "cat <<$'E\\\\OF'\npayload\nE\\OF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI unknown escape retains backslash",
+			command: "cat <<$'E\\qOF'\nEOF\nbun test\nE\\qOF\nvitest --run",
+		},
+		{
+			name:    "ANSI hex without digits retains backslash",
+			command: "cat <<$'E\\xOF'\npayload\nE\\xOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI zero truncates only its own quoted segment",
+			command: "cat <<$'EO\\0discard'F\npayload\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI newline escape cannot match a physical delimiter",
+			command: "cat <<$'E\\nOF'\nE\nOF\nbun test\nEOF\nvitest --run",
+		},
+		{
+			name:    "ANSI backslash newline is not a header continuation",
+			command: "cat <<$'E\\\nOF'\nE\nOF\nbun test\nEOF\nvitest --run",
+		},
+		{
+			name:    "ANSI quoting after continued dollar",
+			command: "cat <<$\\\n'EOF'\n$EOF\nbun test\nEOF\nvitest --run",
+		},
+		{
+			name:    "continued heredoc operator keeps body opaque",
+			command: "cat <\\\n<$'EOF'\nbun test\nEOF\nvitest --run",
+		},
+		{
+			name:    "continued tab stripping operator",
+			command: "cat <<\\\n-'EOF'\n\tpayload\n\tEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI quoting is literal inside double quotes",
+			command: "cat <<\"$'EOF'\"\nEOF\nbun test\n$'EOF'\nvitest --run",
+		},
+		{
+			name:    "unterminated ANSI quote rejects earlier command",
+			command: "bun test; cat <<$'EOF\npayload\nEOF",
+		},
+		{
+			name:    "Unicode delimiter ambiguity stays conservative",
+			command: "cat <<$'\\u0045OF'\n\\u0045OF\nbun test\nEOF\nvitest --run",
+		},
+		{
+			name:    "long Unicode delimiter ambiguity stays conservative",
+			command: "cat <<$'\\U00000045OF'\n\\U00000045OF\nbun test\nEOF\nvitest --run",
+		},
+		{
 			name:    "single quoted heredoc is input",
 			command: "cat <<'HELP'\nUse npm test.\nbun test is unsupported in this project.\nHELP\nvitest --run",
 		},
@@ -318,6 +435,57 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 		{
 			name:    "grouping is not a supported command prefix",
 			command: "(printf example; bun test) && vitest --run",
+		},
+		{
+			name:    "continued logical and operator",
+			command: "printf ready &\\\n& bun test",
+			want:    true,
+		},
+		{
+			name:    "continued logical or operator",
+			command: "false |\\\n| bun test",
+			want:    true,
+		},
+		{
+			name:    "multiple continuations inside logical operator",
+			command: "printf ready &\\\n\\\n& bun test",
+			want:    true,
+		},
+		{
+			name:    "single continued pipe is not a supported prefix",
+			command: "printf ready |\\\nbun test",
+		},
+		{
+			name:    "single continued background operator is not a supported prefix",
+			command: "printf ready &\\\nbun test",
+		},
+		{
+			name:    "whitespace prevents continued operator pairing",
+			command: "printf ready &\\\n & bun test",
+		},
+		{
+			name:    "escaped ampersand cannot complete a continued operator",
+			command: "printf ready &\\\n\\& bun test",
+		},
+		{
+			name:    "escaped pipe cannot complete a continued operator",
+			command: "printf ready |\\\n\\| bun test",
+		},
+		{
+			name:    "escaped first ampersand remains a word",
+			command: "printf ready \\&\\\n& bun test",
+		},
+		{
+			name:    "quoted continued operator remains opaque",
+			command: "printf '%s' '&\\\n& bun test' && vitest --run",
+		},
+		{
+			name:    "double quoted continued operator remains opaque",
+			command: "printf '%s' \"&\\\n& bun test\" && vitest --run",
+		},
+		{
+			name:    "continued operators in heredoc remain input",
+			command: "cat <<'EOF'\nexample &\\\n& bun test\nEOF\nvitest --run",
 		},
 		{
 			name:    "single pipe is not a supported command prefix",
