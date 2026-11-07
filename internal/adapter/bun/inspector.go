@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -379,7 +380,13 @@ func (r *inspectorRun) run(ctx context.Context) error {
 	var transportErr error
 	for {
 		if r.waitSeen && r.socketClosed {
-			return transportErr
+			// Bun normally exits without a close frame and can drop a partial
+			// final frame. XML can repair those shutdown losses, not protocol
+			// failures or messages rejected by our read limit.
+			if transportErr != nil && !errors.Is(transportErr, io.EOF) && !errors.Is(transportErr, io.ErrUnexpectedEOF) {
+				return fmt.Errorf("Bun inspector connection lost: %w%s", transportErr, r.stderrDetail())
+			}
+			return nil
 		}
 		select {
 		case <-ctx.Done():
@@ -398,20 +405,17 @@ func (r *inspectorRun) run(ctx context.Context) error {
 			if err != nil && e.kind != "socket" {
 				return fmt.Errorf("Bun inspector: %w", err)
 			}
-			// A normal process exit closes the socket without a WebSocket close frame.
-			// Give Wait and final reporter frames time to arrive before diagnosing it.
-			if e.kind == "socket" && !r.waitSeen {
-				transportErr = nil
-				if websocket.CloseStatus(err) != websocket.StatusNormalClosure {
-					transportErr = err
+			// Retain reader failures in either Wait/socket order. Only normal
+			// closure or EOF paired with process exit is expected shutdown.
+			if e.kind == "socket" {
+				transportErr = err
+				if websocket.CloseStatus(err) == websocket.StatusNormalClosure {
+					transportErr = nil
 				}
 			}
 			if (r.waitSeen || r.socketClosed) && timer == nil {
 				timer = time.NewTimer(time.Second)
 				deadline = timer.C
-			}
-			if r.waitSeen && r.socketClosed {
-				return nil
 			}
 		}
 	}

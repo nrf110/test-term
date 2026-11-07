@@ -118,8 +118,14 @@ func importsBunTests(source string) bool {
 		isModule := func(index int) bool {
 			return index < len(tokens) && tokens[index].kind == 's' && tokens[index].text == "bun:test"
 		}
-		if token.text != "export" && j+2 < len(tokens) && tokens[j].text == "(" && isModule(j+1) && tokens[j+2].text == ")" {
-			return true
+		if token.text != "export" && j+2 < len(tokens) && tokens[j].text == "(" && isModule(j+1) {
+			end := j + 2
+			if tokens[end].text == "," {
+				end++
+			}
+			if end < len(tokens) && tokens[end].text == ")" {
+				return true
+			}
 		}
 		if token.text == "require" {
 			continue
@@ -167,13 +173,13 @@ func identifierPart(c byte) bool {
 }
 
 func moduleEvidenceTokens(source string) []evidenceToken {
-	tokens, _ := scanModuleEvidence(source, false)
+	tokens, _, _ := scanModuleEvidence(source, false)
 	return tokens
 }
 
-// Template text is opaque, but ${...} interpolations contain executable code.
-// Separate their tokens from surrounding text so syntax cannot bridge literals.
-func scanModuleEvidence(source string, templateExpression bool) ([]evidenceToken, int) {
+// Template and JSX text are opaque, but their expression containers contain
+// executable code. Separate their tokens so syntax cannot bridge literals.
+func scanModuleEvidence(source string, stopAtBrace bool) ([]evidenceToken, int, bool) {
 	var tokens []evidenceToken
 	var controlParens []bool
 	canStartRegexp := true
@@ -199,6 +205,16 @@ func scanModuleEvidence(source string, templateExpression bool) ([]evidenceToken
 			i += end + 4
 			continue
 		}
+		if c == '<' && canStartRegexp {
+			if expressions, consumed, ok := scanJSXEvidence(source[i:]); ok {
+				tokens = append(tokens, evidenceToken{kind: 'x'})
+				tokens = append(tokens, expressions...)
+				tokens = append(tokens, evidenceToken{kind: 'x'})
+				i += consumed
+				canStartRegexp = false
+				continue
+			}
+		}
 		start := i
 		token := evidenceToken{kind: 'p'}
 		switch {
@@ -212,7 +228,7 @@ func scanModuleEvidence(source string, templateExpression bool) ([]evidenceToken
 					i++
 					break
 				} else if source[i] == '$' && i+1 < len(source) && source[i+1] == '{' {
-					expression, consumed := scanModuleEvidence(source[i+2:], true)
+					expression, consumed, _ := scanModuleEvidence(source[i+2:], true)
 					tokens = append(tokens, expression...)
 					tokens = append(tokens, evidenceToken{kind: 'x'})
 					i += consumed + 2
@@ -273,18 +289,21 @@ func scanModuleEvidence(source string, templateExpression bool) ([]evidenceToken
 			canStartRegexp = false
 		default:
 			i++
-			if templateExpression {
+			if stopAtBrace {
 				if c == '{' {
 					braceDepth++
 				} else if c == '}' {
 					if braceDepth == 0 {
-						return tokens, i
+						return tokens, i, true
 					}
 					braceDepth--
 				}
 			}
 			token.text = source[start:i]
-			if i < len(source) && (token.text == "+" && source[i] == '+' || token.text == "-" && source[i] == '-' || token.text == "?" && source[i] == '.') {
+			if token.text == "." && i+1 < len(source) && source[i] == '.' && source[i+1] == '.' {
+				i += 2
+				token.text = source[start:i]
+			} else if i < len(source) && (token.text == "+" && source[i] == '+' || token.text == "-" && source[i] == '-' || token.text == "?" && source[i] == '.') {
 				i++
 				token.text = source[start:i]
 			}
@@ -313,7 +332,136 @@ func scanModuleEvidence(source string, templateExpression bool) ([]evidenceToken
 		}
 		tokens = append(tokens, token)
 	}
-	return tokens, len(source)
+	return tokens, len(source), false
+}
+
+// Recognize a complete JSX element or fragment before treating any text as
+// opaque. In particular, an opening <T> alone may be TypeScript type syntax.
+// Only expression-container tokens escape this recognizer; tag names, text,
+// and quoted attributes cannot become module-loading evidence.
+func scanJSXEvidence(source string) ([]evidenceToken, int, bool) {
+	i := 1 // opening <
+	name, end := scanJSXName(source, i)
+	i = end
+	if name == "" && (i >= len(source) || source[i] != '>') {
+		return nil, 0, false
+	}
+	var tokens []evidenceToken
+	expression := func() bool {
+		part, consumed, closed := scanModuleEvidence(source[i+1:], true)
+		if !closed {
+			return false
+		}
+		tokens = append(tokens, evidenceToken{kind: 'x'})
+		tokens = append(tokens, part...)
+		tokens = append(tokens, evidenceToken{kind: 'x'})
+		i += consumed + 1
+		return true
+	}
+	if name != "" {
+		for i < len(source) {
+			for i < len(source) && strings.ContainsRune(" \t\r\n", rune(source[i])) {
+				i++
+			}
+			if i >= len(source) {
+				return nil, 0, false
+			}
+			if source[i] == '>' {
+				break
+			}
+			if source[i] == '/' && i+1 < len(source) && source[i+1] == '>' {
+				return tokens, i + 2, true
+			}
+			if source[i] == '{' {
+				if !expression() {
+					return nil, 0, false
+				}
+				continue
+			}
+			attribute, end := scanJSXName(source, i)
+			if attribute == "" {
+				return nil, 0, false
+			}
+			i = end
+			for i < len(source) && strings.ContainsRune(" \t\r\n", rune(source[i])) {
+				i++
+			}
+			if i >= len(source) || source[i] != '=' {
+				// Keep the whitespace for the next boolean attribute.
+				i = end
+				continue
+			}
+			i++
+			for i < len(source) && strings.ContainsRune(" \t\r\n", rune(source[i])) {
+				i++
+			}
+			if i >= len(source) {
+				return nil, 0, false
+			}
+			if source[i] == '{' {
+				if !expression() {
+					return nil, 0, false
+				}
+			} else if source[i] == '\'' || source[i] == '"' {
+				// JSX attribute quotes are not JavaScript strings: backslashes
+				// do not escape a closing quote.
+				quote := source[i]
+				i++
+				for i < len(source) && source[i] != quote {
+					i++
+				}
+				if i >= len(source) {
+					return nil, 0, false
+				}
+				i++
+			} else {
+				return nil, 0, false
+			}
+		}
+	}
+	i++ // opening >
+	for i < len(source) {
+		switch source[i] {
+		case '{':
+			if !expression() {
+				return nil, 0, false
+			}
+		case '<':
+			if i+1 < len(source) && source[i+1] == '/' {
+				closing, end := scanJSXName(source, i+2)
+				if closing != name {
+					return nil, 0, false
+				}
+				for end < len(source) && strings.ContainsRune(" \t\r\n", rune(source[end])) {
+					end++
+				}
+				if end < len(source) && source[end] == '>' {
+					return tokens, end + 1, true
+				}
+				return nil, 0, false
+			}
+			nested, consumed, ok := scanJSXEvidence(source[i:])
+			if !ok {
+				return nil, 0, false
+			}
+			tokens = append(tokens, nested...)
+			i += consumed
+		default:
+			i++
+		}
+	}
+	return nil, 0, false
+}
+
+func scanJSXName(source string, i int) (string, int) {
+	start := i
+	if i < len(source) && identifierStart(source[i]) {
+		i++
+		for i < len(source) && (identifierPart(source[i]) || strings.ContainsRune("-:.", rune(source[i]))) {
+			i++
+		}
+	}
+	return source[start:i], i
 }
 
 func skipEvidenceQuote(source string, i int) int {

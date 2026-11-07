@@ -59,3 +59,64 @@ func TestDetectBunModuleLexicalEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestDetectBunJSXAndTrailingCommaEvidence(t *testing.T) {
+	// Module-loading boundary exception: these source fixtures intentionally
+	// contain dynamic imports. Detect inspects the text without loading modules.
+	cases := []struct {
+		name   string
+		source string
+		ext    string
+		want   bool
+	}{
+		{"JSX text", `const view = <code>require("bun:test")</code>;`, ".tsx", false},
+		{"JSX import text", `const view = <code>import("bun:test",)</code>;`, ".tsx", false},
+		{"JSX double quoted attribute", `const view = <code example="require('bun:test')" />;`, ".tsx", false},
+		{"JSX single quoted attribute", `const view = <code example='import("bun:test",)' />;`, ".tsx", false},
+		{"JSX quoted braces", `const view = <code example="{require('bun:test')}" />;`, ".tsx", false},
+		{"JSX adjacent attributes", `const view = <code first="a"second="b">require("bun:test")</code>;`, ".tsx", false},
+		{"JSX adjacent spread attribute", `const view = <code{...props}>require("bun:test")</code>;`, ".tsx", false},
+		{"nested JSX text and attributes", `const view = <><section><code example='require("bun:test")'>import("bun:test")</code></section></>;`, ".tsx", false},
+		{"JSX string expression", `const view = <code>{"require('bun:test')"}</code>;`, ".tsx", false},
+		{"JSX commented expression", `const view = <code>{/* require('bun:test') */}</code>;`, ".tsx", false},
+		{"JSX regexp expression", `const view = <code>{/require('bun:test')/.source}</code>;`, ".tsx", false},
+		{"JSX template text expression", "const view = <code>{`require('bun:test')`}</code>;", ".tsx", false},
+		{"JSX child expression", `const view = <code>{require("bun:test")}</code>;`, ".tsx", true},
+		{"JSX attribute expression", `const view = <code example={require("bun:test")} />;`, ".tsx", true},
+		{"JSX spread expression", `const view = <code {...require("bun:test")} />;`, ".tsx", true},
+		{"nested JSX import expression", `const view = <><section><code>{await import("bun:test",)}</code></section></>;`, ".tsx", true},
+		{"JSX inside attribute expression", `const view = <Outer child={<Inner>{require("bun:test")}</Inner>} />;`, ".tsx", true},
+		{"JSX nested expression braces", `const view = <code>{({load() { return require("bun:test"); }}).load()}</code>;`, ".tsx", true},
+		{"JSX template interpolation", "const view = <code>{`result: ${require('bun:test')}`}</code>;", ".tsx", true},
+		{"JSX after conditional", `const view = ready && <code>{require("bun:test")}</code>;`, ".tsx", true},
+		{"import after JSX text", `const view = <code>require("vitest")</code>; import {test} from "bun:test";`, ".tsx", true},
+		{"comparison before require", `const smaller = left < right; const tests = require("bun:test");`, ".ts", true},
+		{"comparison with quoted evidence", `const smaller = left < "require('bun:test')";`, ".ts", false},
+		{"generic call", `const tests = identity<unknown>(require("bun:test"));`, ".ts", true},
+		{"object spread module call", `const tests = {...require("bun:test")};`, ".ts", true},
+		{"generic arrow", `const load = <T,>(value: T) => require("bun:test");`, ".tsx", true},
+		{"constrained generic arrow", `const load = <T extends {name: string}>(value: T) => require("bun:test");`, ".ts", true},
+		{"type assertion", `const tests = <TestModule>require("bun:test");`, ".ts", true},
+		{"generic arrow regexp", `const check = <T,>(value: T) => /require('bun:test')/.test(String(value));`, ".tsx", false},
+		{"dynamic import trailing comma", `const {test} = await import("bun:test",);`, ".ts", true},
+		{"dynamic import multiline trailing comma", "const {test} = await import(\n'bun:test',\n);", ".ts", true},
+		{"dynamic import commented trailing comma", `const tests = import(/* module */"bun:test"/* comma */,/* close */);`, ".ts", true},
+		{"require trailing comma", `const {test} = require("bun:test",);`, ".ts", true},
+		{"require multiline trailing comma", "const {test} = require(\n'bun:test',\n);", ".ts", true},
+		{"commented trailing comma call", `/* const tests = import("bun:test",); */`, ".ts", false},
+		{"quoted trailing comma call", `const example = 'import("bun:test",)';`, ".ts", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":             `{"scripts":{"test":"vitest --run"},"devDependencies":{"vitest":"*"}}`,
+				"tests/case.test" + tc.ext: tc.source,
+			})
+			got, ok := New().Detect(filepath.Join(root, "tests"))
+			if ok != tc.want || ok && got.RootDir != root {
+				t.Fatalf("Detect = %+v, %v; want detected=%v at %s", got, ok, tc.want, root)
+			}
+		})
+	}
+}

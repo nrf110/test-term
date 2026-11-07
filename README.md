@@ -95,7 +95,8 @@ If it's missing, `tt` shows a setup-error node explaining how to install it.
 Install [Bun](https://bun.com/docs/installation) 1.3.5 or newer on PATH, then run
 `tt` in a project using `bun:test`. No reporter package or npm install is needed.
 Using Bun only as a package manager or to launch Vitest does not enable this adapter.
-Quoted command examples and commented-out imports are not detection evidence.
+Quoted command examples, commented-out imports, and JSX text are not detection
+evidence. Executable JSX expressions and trailing-comma module calls still count.
 
 Discovery lists test files without executing them and honors `[test].root` in
 `bunfig.toml`. Suites and cases populate live during execution, including nested
@@ -104,12 +105,17 @@ preloads remain in effect.
 
 Results stream through Bun's inspector as tests run. Because Bun can drop final
 inspector events during shutdown, `tt` also reads Bun's native JUnit report to
-repair missing results without reassigning completed concurrent duplicate cases.
+repair missing terminal events when live declarations establish their identities.
+Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
+duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
+guessed results.
 A passive module-resolution observer installed through the inspector identifies
 the native entrypoint before its declarations arrive. Imported helpers, including
 top-level declarations and test-named sources outside the test root, stream live
 under their owning test file while retaining their original source locations.
 Project sources, configuration, and preloads are not rewritten.
+`Bun.plugin.clearAll()` still removes project plugins; `tt` restores its passive
+observer after each reset.
 Selecting a test/suite or rerunning failures executes its entire owning test file,
 not the helper source file or an exact test-name filter. Successful zero-case runs
 remain successful even when Bun writes no report.
@@ -117,6 +123,8 @@ remain successful even when Bun writes no report.
 Missing Bun, incompatible inspector capabilities, and execution/reporting errors
 appear as a **Bun runtime** error node. Concurrent errors without an inspector test
 ID are labeled as shared context rather than attributed to an arbitrary test.
+Unexpected inspector transport failures, including oversized messages, remain
+visible even when Bun exits immediately afterward.
 
 Cancellation stops Bun and bounds output-pipe cleanup, even if a background
 subprocess retains an inherited stream. Tests remain responsible for cleaning up

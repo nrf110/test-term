@@ -16,9 +16,19 @@ const entrypointObserver = `(() => {
   const report = () => {
     if (Bun.main) emit(%q + stringify(Bun.main));
   };
-  Bun.plugin({name: "tt-entrypoints", setup(build) {
+  const plugin = Bun.plugin;
+  const clearAll = plugin.clearAll;
+  const apply = Reflect.apply;
+  const install = () => plugin({name: "tt-entrypoints", setup(build) {
     build.onResolve({filter: /.*/}, report);
   }});
+  // Clear project hooks normally, then restore only our passive observer.
+  plugin.clearAll = function clearAllPlugins() {
+    const result = apply(clearAll, this, arguments);
+    install();
+    return result;
+  };
+  install();
   report();
 })()`
 

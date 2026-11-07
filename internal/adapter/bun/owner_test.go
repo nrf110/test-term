@@ -1,6 +1,7 @@
 package bun
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -124,5 +125,57 @@ plugin({name:'user-fixture',setup(build){
 	}
 	if !strings.Contains(output.String(), "user preload output") || strings.Contains(output.String(), "__tt_bun_owner_") {
 		t.Fatalf("observer changed visible user output:\n%s", output.String())
+	}
+}
+
+func TestRealBunOwnershipObserverSurvivesPluginResets(t *testing.T) {
+	requireBun(t)
+	dir := ownershipProject(t)
+	writeBunFiles(t, dir, map[string]string{
+		"bunfig.toml": "[test]\npreload = ['./setup.ts']\n",
+		"setup.ts": `import {plugin} from 'bun';
+plugin({name:'must-be-cleared',setup(build){
+  build.onResolve({filter:/\.test\.ts$/},()=>{throw new Error('project plugin was not cleared')});
+}});
+globalThis.resetReturn = plugin.clearAll();
+plugin.clearAll();
+`,
+		"a.test.ts": "import {test,expect} from 'bun:test';\ntest('a',()=>{expect(globalThis.resetReturn).toBeUndefined();expect(Bun.plugin.clearAll()).toBeUndefined()});\n",
+		"b.test.ts": "import {test,expect} from 'bun:test';\ntest('b',()=>{expect(globalThis.resetReturn).toBeUndefined();expect(Bun.plugin.clearAll()).toBeUndefined()});\n",
+	})
+	a := New()
+	s := engine.New()
+	ctx := runContext(t)
+	if err := a.Discover(ctx, dir, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	aID, bID := "bun:a.test.ts::test:a@2#1", "bun:b.test.ts::test:b@2#1"
+	for _, selection := range []adapter.Selection{{}, {NodeIDs: []string{aID}}, {NodeIDs: []string{bID}}} {
+		var started []string
+		if err := a.Run(ctx, dir, selection, func(e event.Event) {
+			s.Apply(e)
+			if e.Type == event.TypeNodeStarted {
+				started = append(started, e.NodeID)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(selection.NodeIDs) == 0 {
+			if len(started) != 2 {
+				t.Fatalf("plugin reset lost native tests: %v", started)
+			}
+		} else if len(started) != 1 || started[0] != selection.NodeIDs[0] {
+			t.Fatalf("selected native entrypoint changed after plugin reset: %v", started)
+		}
+		if sum := s.Summary(); sum.Total != 2 || sum.Passed != 2 || sum.Errored != 0 {
+			t.Fatalf("plugin reset duplicated or lost native results: %+v", sum)
+		}
+		for _, name := range []string{"a", "b"} {
+			id := "bun:" + name + ".test.ts::test:" + name + "@2#1"
+			n := s.Get(id)
+			if n == nil || n.ParentID != "bun:"+name+".test.ts" || n.Location == nil || n.Location.File != filepath.Join(dir, name+".test.ts") {
+				t.Fatalf("plugin reset changed entrypoint/source identity: %+v", n)
+			}
+		}
 	}
 }

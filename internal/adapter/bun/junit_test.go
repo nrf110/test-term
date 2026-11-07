@@ -18,12 +18,22 @@ func TestReconcileLostInspectorTail(t *testing.T) {
 	var rec parserRecorder
 	s := engine.New()
 	p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); s.Apply(e) })
+	enterFile(t, p, "/PROJECT/other_test.js")
+	feed(t, p, time.Unix(100, 0),
+		`{"method":"TestReporter.found","params":{"id":10,"name":"waits for release","url":"/PROJECT/other_test.js","line":4}}`)
 	enterFile(t, p, "/PROJECT/math.test.ts")
 	now := time.Unix(100, 0)
 	feed(t, p, now,
 		`{"method":"TestReporter.found","params":{"id":1,"name":"arithmetic","type":"describe","url":"/PROJECT/math.test.ts","line":3}}`,
 		`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"adds","url":"/PROJECT/math.test.ts","line":4}}`,
 		`{"method":"TestReporter.found","params":{"id":3,"parentId":1,"name":"fails intentionally","url":"/PROJECT/math.test.ts","line":5}}`,
+		`{"method":"TestReporter.found","params":{"id":4,"parentId":1,"name":"skipped","url":"/PROJECT/math.test.ts","line":6}}`,
+		`{"method":"TestReporter.found","params":{"id":5,"parentId":1,"name":"future","url":"/PROJECT/math.test.ts","line":7}}`,
+		`{"method":"TestReporter.found","params":{"id":6,"parentId":1,"name":"nested","type":"describe","url":"/PROJECT/math.test.ts","line":8}}`,
+		`{"method":"TestReporter.found","params":{"id":7,"parentId":6,"name":"still adds","url":"/PROJECT/math.test.ts","line":9}}`,
+		`{"method":"TestReporter.found","params":{"id":8,"parentId":1,"name":"same label","url":"/PROJECT/math.test.ts","line":11}}`,
+		`{"method":"TestReporter.found","params":{"id":9,"parentId":1,"name":"same label","url":"/PROJECT/math.test.ts","line":11}}`,
+		`{"method":"TestReporter.end","params":{"id":8,"status":"pass"}}`,
 		`{"method":"TestReporter.start","params":{"id":2}}`)
 	feed(t, p, now.Add(125*time.Millisecond),
 		`{"method":"TestReporter.end","params":{"id":2,"status":"pass"}}`,
@@ -68,21 +78,18 @@ func TestReconcileLostInspectorTail(t *testing.T) {
 	}
 }
 
-func TestReconcileNoInspectorDeclarationsAndFinalRetry(t *testing.T) {
+func TestReconcileMissingDeclarationsAndFinalRetry(t *testing.T) {
 	data, err := os.ReadFile("testdata/results.xml")
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := engine.New()
 	p := newRunParser("/PROJECT", s.Apply)
-	if err := p.reconcile(data); err != nil {
-		t.Fatal(err)
+	if err := p.reconcile(data); err == nil || !strings.Contains(err.Error(), "unresolved Bun JUnit identity") {
+		t.Fatalf("missing identities must not be fabricated: %v", err)
 	}
-	if summary := s.Summary(); summary.Total != 8 || summary.Failed != 2 {
-		t.Fatalf("missing declarations were dropped: %+v", summary)
-	}
-	if path := p.files["bun:math.test.ts::suite:arithmetic@3#1::test:same+label@11#2"]; path != "/PROJECT/math.test.ts" {
-		t.Fatalf("repaired node selection path=%q", path)
+	if summary := s.Summary(); summary.Total != 0 {
+		t.Fatalf("XML created unproven declarations: %+v", summary)
 	}
 	var rec parserRecorder
 	p = newRunParser("/PROJECT", rec.emit)
@@ -116,6 +123,9 @@ func TestReconcileMalformedReport(t *testing.T) {
 	// XML-unescaping must not change the user-visible title or identity delimiters.
 	var rec parserRecorder
 	p = newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/a space::name.test.ts")
+	feed(t, p, time.Unix(100, 0),
+		`{"method":"TestReporter.found","params":{"id":1,"name":"a & b::c","url":"/PROJECT/a space::name.test.ts","line":1}}`)
 	data := `<testsuites><testsuite file="a space::name.test.ts"><testcase name="a &amp; b::c" line="1"><failure message="assertion &lt;detail&gt;"/></testcase></testsuite></testsuites>`
 	if err := p.reconcile([]byte(data)); err != nil {
 		t.Fatal(err)
@@ -253,5 +263,189 @@ func TestReconcileLiveHelperOwnershipAcrossFiles(t *testing.T) {
 	}
 	if summary := session.Summary(); summary.Total != 2 || summary.Passed != 1 || summary.Failed != 1 || p.unresolved() {
 		t.Fatalf("helper ownership created phantom leaves: %+v", summary)
+	}
+}
+
+func TestReconcileDuplicateLostTerminalsRejectsCompletionOrder(t *testing.T) {
+	var rec parserRecorder
+	session := engine.New()
+	p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+	enterFile(t, p, "/PROJECT/a.test.ts")
+	feed(t, p, time.Unix(100, 0),
+		`{"method":"TestReporter.found","params":{"id":1,"name":"same","url":"/PROJECT/a.test.ts","line":3}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"name":"same","url":"/PROJECT/a.test.ts","line":3}}`,
+		`{"method":"TestReporter.found","params":{"id":3,"name":"completed","url":"/PROJECT/a.test.ts","line":4}}`,
+		`{"method":"TestReporter.end","params":{"id":3,"status":"pass"}}`,
+		`{"method":"TestReporter.start","params":{"id":1}}`,
+		`{"method":"TestReporter.start","params":{"id":2}}`)
+	report := `<testsuites><testsuite file="a.test.ts">
+		<testcase name="same" line="3"><failure/></testcase>
+		<testcase name="same" line="3"/>
+		<testcase name="completed" line="4"/>
+	</testsuite></testsuites>`
+	if err := p.reconcile([]byte(report)); err == nil || !strings.Contains(err.Error(), "ambiguous Bun JUnit outcomes") {
+		t.Fatalf("ambiguous concurrent outcomes accepted: %v", err)
+	}
+	for _, id := range []string{"bun:a.test.ts::test:same@3#1", "bun:a.test.ts::test:same@3#2"} {
+		if node := session.Get(id); node == nil || node.Status != event.StatusRunning {
+			t.Fatalf("guessed a concurrent result for %s: %+v", id, node)
+		}
+	}
+	if node := session.Get("bun:a.test.ts::test:completed@4#1"); node == nil || node.Status != event.StatusPass {
+		t.Fatalf("lost completed live outcome: %+v", node)
+	}
+	if len(p.terminal) != 1 || len(p.active) != 2 {
+		t.Fatalf("reconciliation changed unresolved results: terminal=%v active=%v", p.terminal, p.active)
+	}
+}
+
+func TestReconcileDuplicateUnambiguousRemainingOutcomes(t *testing.T) {
+	for _, status := range []event.Status{event.StatusPass, event.StatusFail} {
+		t.Run(string(status), func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/a.test.ts")
+			feed(t, p, time.Unix(100, 0),
+				`{"method":"TestReporter.found","params":{"id":1,"name":"same","url":"/PROJECT/a.test.ts","line":3}}`,
+				`{"method":"TestReporter.found","params":{"id":2,"name":"same","url":"/PROJECT/a.test.ts","line":3}}`,
+				`{"method":"TestReporter.start","params":{"id":1}}`,
+				`{"method":"TestReporter.start","params":{"id":2}}`)
+			detail := ""
+			if status == event.StatusFail {
+				detail = `<failure message="same assertion"/>`
+			}
+			report := `<testsuites><testsuite file="a.test.ts"><testcase name="same" line="3" time="0.001">` + detail +
+				`</testcase><testcase name="same" line="3" time="0.040">` + detail + `</testcase></testsuite></testsuites>`
+			if err := p.reconcile([]byte(report)); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"bun:a.test.ts::test:same@3#1", "bun:a.test.ts::test:same@3#2"} {
+				node := session.Get(id)
+				if node == nil || node.Status != status || node.DurationMs != 0 {
+					t.Fatalf("unambiguous outcome or unknowable duration for %s: %+v", id, node)
+				}
+				if status == event.StatusFail && (node.Failure == nil || node.Failure.Message != "same assertion") {
+					t.Fatalf("lost unambiguous failure detail: %+v", node)
+				}
+			}
+			if p.running() {
+				t.Fatal("unambiguous duplicate results did not complete")
+			}
+		})
+	}
+}
+
+func TestReconcileDuplicateFailureDetailsRemainAmbiguous(t *testing.T) {
+	session := engine.New()
+	p := newRunParser("/PROJECT", session.Apply)
+	enterFile(t, p, "/PROJECT/a.test.ts")
+	feed(t, p, time.Unix(100, 0),
+		`{"method":"TestReporter.found","params":{"id":1,"name":"same","url":"/PROJECT/a.test.ts","line":3}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"name":"same","url":"/PROJECT/a.test.ts","line":3}}`,
+		`{"method":"TestReporter.end","params":{"id":2,"status":"fail"}}`,
+		`{"method":"TestReporter.start","params":{"id":1}}`)
+	report := `<testsuites><testsuite file="a.test.ts">
+		<testcase name="same" line="3"><failure message="one assertion"/></testcase>
+		<testcase name="same" line="3"><failure message="another assertion"/></testcase>
+	</testsuite></testsuites>`
+	if err := p.reconcile([]byte(report)); err == nil || !strings.Contains(err.Error(), "ambiguous Bun JUnit failure detail") {
+		t.Fatalf("assigned another duplicate's assertion: %v", err)
+	}
+	if node := session.Get("bun:a.test.ts::test:same@3#2"); node == nil || node.Status != event.StatusFail || node.Failure.Message != "Bun test failed" {
+		t.Fatalf("completed duplicate changed: %+v", node)
+	}
+	if node := session.Get("bun:a.test.ts::test:same@3#1"); node == nil || node.Status != event.StatusRunning {
+		t.Fatalf("unfinished duplicate received guessed detail: %+v", node)
+	}
+}
+
+func TestReconcileMergedSuitesRequireLiveCaseIdentity(t *testing.T) {
+	for _, missing := range []bool{true, false} {
+		t.Run(map[bool]string{true: "lost-second-case", false: "live-second-case"}[missing], func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/a.test.ts")
+			feed(t, p, time.Unix(100, 0),
+				`{"method":"TestReporter.found","params":{"id":1,"name":"same","type":"describe","url":"/PROJECT/a.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"first","url":"/PROJECT/a.test.ts","line":3}}`,
+				`{"method":"TestReporter.end","params":{"id":2,"status":"pass"}}`,
+				`{"method":"TestReporter.found","params":{"id":3,"name":"same","type":"describe","url":"/PROJECT/a.test.ts","line":4}}`)
+			if !missing {
+				feed(t, p, time.Unix(100, 0),
+					`{"method":"TestReporter.found","params":{"id":4,"parentId":3,"name":"second","url":"/PROJECT/a.test.ts","line":5}}`,
+					`{"method":"TestReporter.start","params":{"id":4}}`)
+			}
+			report := `<testsuites><testsuite file="a.test.ts"><testsuite name="same" line="2">
+				<testcase name="first" line="3"/><testcase name="second" line="5"/>
+			</testsuite></testsuite></testsuites>`
+			err := p.reconcile([]byte(report))
+			if missing {
+				if err == nil || !strings.Contains(err.Error(), "unresolved Bun JUnit identity") {
+					t.Fatalf("merged parent ambiguity accepted: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if node := session.Get("bun:a.test.ts::suite:same@2#1::test:second@5#1"); node != nil {
+				t.Fatalf("invented parent for second case: %+v", node)
+			}
+			first := session.Get("bun:a.test.ts::suite:same@2#1::test:first@3#1")
+			if first == nil || first.Status != event.StatusPass {
+				t.Fatalf("completed first case changed: %+v", first)
+			}
+			second := session.Get("bun:a.test.ts::suite:same@4#1::test:second@5#1")
+			if missing && second != nil {
+				t.Fatalf("invented missing case identity: %+v", second)
+			}
+			if !missing && (second == nil || second.Status != event.StatusPass || p.running()) {
+				t.Fatalf("safe live parent repair failed: %+v", second)
+			}
+		})
+	}
+}
+
+func TestReconcileMissingHelperAndDuplicateIdentities(t *testing.T) {
+	for _, scenario := range []struct {
+		name   string
+		found  []string
+		report string
+	}{
+		{
+			name: "helper-source",
+			found: []string{
+				`{"method":"TestReporter.found","params":{"id":1,"name":"factory","type":"describe","url":"/PROJECT/helper.ts","line":2}}`,
+			},
+			report: `<testsuite name="factory" line="2"><testcase name="case" file="a.test.ts" line="3"/></testsuite>`,
+		},
+		{
+			name: "missing-suite",
+			found: []string{
+				`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"case","url":"/PROJECT/helper.ts","line":3}}`,
+			},
+			report: `<testsuite name="factory" line="2"><testcase name="case" line="3"/></testsuite>`,
+		},
+		{
+			name: "missing-duplicate-occurrence",
+			found: []string{
+				`{"method":"TestReporter.found","params":{"id":1,"name":"same","url":"/PROJECT/a.test.ts","line":3}}`,
+				`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`,
+			},
+			report: `<testcase name="same" line="3"/><testcase name="same" line="3"/>`,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", rec.emit)
+			enterFile(t, p, "/PROJECT/a.test.ts")
+			feed(t, p, time.Unix(100, 0), scenario.found...)
+			before := len(rec.events)
+			report := `<testsuites><testsuite file="a.test.ts">` + scenario.report + `</testsuite></testsuites>`
+			if err := p.reconcile([]byte(report)); err == nil || !strings.Contains(err.Error(), "unresolved Bun JUnit identity") {
+				t.Fatalf("unproven declaration accepted: %v", err)
+			}
+			if len(rec.events) != before {
+				t.Fatalf("unproven declaration emitted events: %+v", rec.events[before:])
+			}
+		})
 	}
 }

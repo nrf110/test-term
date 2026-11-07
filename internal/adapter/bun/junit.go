@@ -32,17 +32,13 @@ type junitFailure struct {
 	Text    string `xml:",chardata"`
 }
 type declarationKey struct {
-	parent, kind, name string
-	line               int
+	file, path, name string
+	line             int
 }
 
 type reportSuite struct {
-	suite  junitSuite
-	parent *reportSuite
-	file   string
-	fileID string
-	path   string
-	id     string
+	file string
+	path string
 }
 type reportCase struct {
 	junitCase
@@ -52,9 +48,9 @@ type reportCase struct {
 	preserve bool
 }
 
-// Bun can lose trailing inspector messages and merge same-named JUnit suites.
-// Match declarations by owning file, suite names and source line, not XML parent
-// identities. XML completion order must never renumber completed duplicate cases.
+// Bun can lose trailing inspector messages, complete duplicate cases out of
+// declaration order, and merge same-named JUnit suites. Only live declarations
+// prove source, occurrence and parent identity; XML can repair their outcomes.
 func (p *runParser) reconcile(data []byte) error {
 	var report struct {
 		XMLName xml.Name     `xml:"testsuites"`
@@ -78,11 +74,11 @@ func (p *runParser) reconcile(data []byte) error {
 		if !filepath.IsAbs(file) {
 			file = filepath.Join(p.root, file)
 		}
-		fileID, abs, err := fileIdentity(p.root, file)
+		_, abs, err := fileIdentity(p.root, file)
 		if err != nil {
 			return err
 		}
-		node := &reportSuite{suite: suite, parent: parent, file: abs, fileID: fileID}
+		node := &reportSuite{file: abs}
 		if parent != nil {
 			node.path = parent.path + "\x00" + suite.Name
 		}
@@ -134,7 +130,7 @@ func (p *runParser) reconcile(data []byte) error {
 	reported := map[declarationKey][]*reportCase{}
 	live := map[declarationKey][]*testRecord{}
 	for _, c := range cases {
-		key := declarationKey{c.parent.file + c.parent.path, "test", c.Name, c.Line}
+		key := declarationKey{c.parent.file, c.parent.path, c.Name, c.Line}
 		reported[key] = append(reported[key], c)
 	}
 	for _, record := range p.declarations {
@@ -142,82 +138,76 @@ func (p *runParser) reconcile(data []byte) error {
 			continue
 		}
 		path := ancestry[record]
-		key := declarationKey{path.root.runnable + path.path, "test", *record.found.Name, record.found.Line}
+		key := declarationKey{path.root.runnable, path.path, *record.found.Name, record.found.Line}
 		live[key] = append(live[key], record)
 	}
 	for key, group := range reported {
 		records := live[key]
-		ambiguous := len(group) > 1 || len(records) > 1
-		matched := map[*testRecord]bool{}
-		if ambiguous {
-			// Consume known outcomes first. The remaining XML results can fill
-			// lost terminals without swapping already-completed declarations.
-			byStatus := map[event.Status][]*reportCase{}
-			for _, c := range group {
-				byStatus[c.status] = append(byStatus[c.status], c)
+		if len(group) != len(records) {
+			// XML uses entrypoint files even for imported declarations, omits
+			// duplicate occurrence IDs, and can merge distinct describe parents.
+			// Creating the absent declarations would invent source or hierarchy.
+			return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: report has %d cases but inspector has %d matching declarations", key.name, key.file, len(group), len(records))
+		}
+		if len(group) == 1 {
+			group[0].record = records[0]
+			continue
+		}
+		byStatus := map[event.Status][]*reportCase{}
+		for _, c := range group {
+			byStatus[c.status] = append(byStatus[c.status], c)
+		}
+		var pending []*testRecord
+		for _, record := range records {
+			previous, finished := p.terminal[record.stableID]
+			if !finished || activeByStable[record.stableID] != nil {
+				pending = append(pending, record)
+				continue
 			}
-			for _, record := range records {
-				previous, finished := p.terminal[record.stableID]
-				queue := byStatus[previous.Status]
-				if finished && activeByStable[record.stableID] == nil && len(queue) > 0 {
-					queue[0].record, queue[0].preserve = record, true
-					byStatus[previous.Status] = queue[1:]
-					matched[record] = true
+			queue := byStatus[previous.Status]
+			if len(queue) == 0 {
+				return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: report conflicts with completed inspector results", key.name, key.file)
+			}
+			queue[0].record, queue[0].preserve = record, true
+			byStatus[previous.Status] = queue[1:]
+		}
+		var remaining []*reportCase
+		for _, c := range group {
+			if c.record == nil {
+				remaining = append(remaining, c)
+			}
+		}
+		if len(remaining) > 0 {
+			target := remaining[0]
+			for _, c := range remaining[1:] {
+				if c.status != target.status {
+					return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: missing inspector terminals cannot be assigned in completion order", key.name, key.file)
+				}
+			}
+			sameStatus := 0
+			for _, c := range group {
+				if c.status != target.status {
+					continue
+				}
+				sameStatus++
+				if !sameJUnitFailure(c.Failure, target.Failure) || !sameJUnitFailure(c.Error, target.Error) {
+					return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
+				}
+			}
+			// Identical outcomes do not identify individual completion times.
+			if sameStatus > 1 {
+				for _, c := range remaining {
+					c.Time = 0
 				}
 			}
 		}
-		next := 0
-		for _, record := range records {
-			if matched[record] {
-				continue
-			}
-			for next < len(group) && group[next].record != nil {
-				next++
-			}
-			if next == len(group) {
-				break
-			}
-			group[next].record = record
-			_, finished := p.terminal[record.stableID]
-			group[next].preserve = ambiguous && finished && activeByStable[record.stableID] == nil
-			next++
+		for i, record := range pending {
+			remaining[i].record = record
 		}
 	}
 
-	occurrences := map[declarationKey]int{}
-	var ensureSuite func(*reportSuite) string
-	ensureSuite = func(suite *reportSuite) string {
-		if suite.id != "" {
-			return suite.id
-		}
-		if suite.parent == nil {
-			suite.id = suite.fileID
-			p.ensure(suite.id, "", strings.TrimPrefix(suite.id, "bun:"), event.KindFile, event.Location{File: suite.file})
-		} else {
-			parent := ensureSuite(suite.parent)
-			key := declarationKey{parent, "suite", suite.suite.Name, suite.suite.Line}
-			occurrences[key]++
-			suite.id = childIdentity(parent, "suite", suite.suite.Name, suite.suite.Line, occurrences[key])
-			p.ensure(suite.id, parent, suite.suite.Name, event.KindSuite, event.Location{File: suite.file, Line: suite.suite.Line})
-		}
-		return suite.id
-	}
 	for _, c := range cases {
-		id := ""
-		if c.record != nil {
-			id = c.record.stableID
-		} else {
-			parent := ensureSuite(c.parent)
-			key := declarationKey{parent, "test", c.Name, c.Line}
-			for {
-				occurrences[key]++
-				id = childIdentity(parent, "test", c.Name, c.Line, occurrences[key])
-				if !p.discovered[id] {
-					break
-				}
-			}
-			p.ensure(id, parent, c.Name, event.KindTest, event.Location{File: c.parent.file, Line: c.Line})
-		}
+		id := c.record.stableID
 		active := activeByStable[id]
 		if protocolID, ok := activeIDs[id]; ok {
 			delete(p.active, protocolID)
@@ -257,6 +247,13 @@ func (p *runParser) reconcile(data []byte) error {
 		p.emit(result)
 	}
 	return nil
+}
+
+func sameJUnitFailure(a, b *junitFailure) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // declarationAncestry ignores suite source lines: native JUnit can collapse
