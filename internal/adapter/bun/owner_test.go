@@ -1,0 +1,128 @@
+package bun
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nrf110/test-term/internal/adapter"
+	"github.com/nrf110/test-term/internal/engine"
+	"github.com/nrf110/test-term/internal/event"
+)
+
+func enterFile(t *testing.T, p *runParser, file string) {
+	t.Helper()
+	if err := p.beginFile(file); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestParserNativeOwnershipSurvivesDelayedSources(t *testing.T) {
+	s := engine.New()
+	p := newRunParser("/PROJECT", s.Apply)
+	p.ownerPrefix = "OWNER:"
+	feed(t, p, time.Unix(100, 0),
+		`{"method":"Console.messageAdded","params":{"message":{"text":"OWNER:\"/PROJECT/a.test.ts\""}}}`,
+		`{"method":"TestReporter.found","params":{"id":1,"name":"helper","line":2,"scriptId":"late"}}`,
+		`{"method":"TestReporter.start","params":{"id":1}}`,
+		`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`,
+		`{"method":"Console.messageAdded","params":{"message":{"text":"OWNER:\"/PROJECT/b.test.ts\""}}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"name":"helper","line":2,"url":"/PROJECT/support.test.ts"}}`,
+		`{"method":"TestReporter.end","params":{"id":2,"status":"fail"}}`,
+		`{"method":"Debugger.scriptParsed","params":{"scriptId":"late","url":"/PROJECT/support.ts"}}`)
+	for file, source := range map[string]string{"a.test.ts": "support.ts", "b.test.ts": "support.test.ts"} {
+		id := "bun:" + file + "::test:helper@2#1"
+		n := s.Get(id)
+		want := event.StatusPass
+		if file == "b.test.ts" {
+			want = event.StatusFail
+		}
+		if n == nil || n.Status != want || n.ParentID != "bun:"+file || n.Location.File != "/PROJECT/"+source || p.files[id] != "/PROJECT/"+file {
+			t.Fatalf("entrypoint/source/result changed while resolution was delayed: %+v", n)
+		}
+	}
+	if sum := s.Summary(); sum.Total != 2 || sum.Passed != 1 || sum.Failed != 1 || p.unresolved() {
+		t.Fatalf("helper declarations duplicated or lost: %+v", sum)
+	}
+}
+
+func TestParserDoesNotGuessOwnershipFromSource(t *testing.T) {
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	feed(t, p, time.Now(), `{"method":"TestReporter.found","params":{"id":1,"name":"helper","url":"/PROJECT/support.test.ts","line":2}}`)
+	if !p.unresolved() || len(rec.events) != 0 {
+		t.Fatal("declaration source was guessed to be a runnable entrypoint")
+	}
+}
+
+func TestOwnershipControlRecordsPreserveOrdinaryOutput(t *testing.T) {
+	const prefix = "__tt_bun_owner_nonce:"
+	text := "progress:" + prefix + `"/project/a.test.ts"` + "\ndone\npartial __tt_bun_"
+	for split := 0; split <= len(text); split++ {
+		var stdout, stderr strings.Builder
+		p := newRunParser("/PROJECT", func(event.Event) {})
+		p.ownerPrefix = prefix
+		r := inspectorRun{parser: p, emit: func(e event.Event) {
+			if e.Stream == event.StreamStdout {
+				stdout.WriteString(e.Text)
+			} else {
+				stderr.WriteString(e.Text)
+			}
+		}}
+		r.output(event.StreamStdout, text[:split])
+		r.output(event.StreamStdout, text[split:])
+		r.output(event.StreamStderr, "stderr "+prefix)
+		r.flushOutput()
+		if stdout.String() != "progress:done\npartial __tt_bun_" || stderr.String() != "stderr "+prefix {
+			t.Fatalf("split %d changed user output: stdout=%q stderr=%q", split, stdout.String(), stderr.String())
+		}
+	}
+	var output strings.Builder
+	p := newRunParser("/PROJECT", func(event.Event) {})
+	p.ownerPrefix = prefix
+	r := inspectorRun{parser: p, emit: func(e event.Event) { output.WriteString(e.Text) }}
+	r.output(event.StreamStdout, "unterminated progress")
+	if output.String() != "unterminated progress" {
+		t.Fatal("ordinary partial-line output was deferred")
+	}
+}
+
+func TestRealBunOwnershipObserverPreservesPreloadPlugins(t *testing.T) {
+	requireBun(t)
+	dir := ownershipProject(t)
+	writeBunFiles(t, dir, map[string]string{
+		"bunfig.toml": "[test]\npreload = ['./setup.ts']\n",
+		"setup.ts": `import {plugin} from 'bun';
+import {readFileSync} from 'node:fs';
+globalThis.preloadCount = (globalThis.preloadCount ?? 0) + 1;
+console.log('user preload output');
+plugin({name:'user-fixture',setup(build){
+  build.onResolve({filter:/\.test\.ts$/},()=>{globalThis.userResolvedMain = Bun.main;});
+  build.onLoad({filter:/\.test\.ts$/},args=>({contents:readFileSync(args.path,'utf8').replaceAll('PLUGIN_VALUE','42'),loader:'ts'}));
+}});
+`,
+		"a.test.ts": "import {test,expect} from 'bun:test';\ntest('a',()=>{expect(PLUGIN_VALUE).toBe(42);expect(globalThis.preloadCount).toBe(1);expect(globalThis.userResolvedMain).toBe(Bun.main)});\n",
+		"b.test.ts": "import {test,expect} from 'bun:test';\ntest('b',()=>{expect(PLUGIN_VALUE).toBe(42);expect(globalThis.preloadCount).toBe(1);expect(globalThis.userResolvedMain).toBe(Bun.main)});\n",
+	})
+	a := New()
+	s := engine.New()
+	ctx := runContext(t)
+	if err := a.Discover(ctx, dir, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	if err := a.Run(ctx, dir, adapter.Selection{}, func(e event.Event) {
+		s.Apply(e)
+		if e.Type == event.TypeOutput {
+			output.WriteString(e.Text)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sum := s.Summary(); sum.Total != 2 || sum.Passed != 2 || sum.Errored != 0 {
+		t.Fatalf("observer interfered with native preloads/plugins: %+v\n%s", sum, output.String())
+	}
+	if !strings.Contains(output.String(), "user preload output") || strings.Contains(output.String(), "__tt_bun_owner_") {
+		t.Fatalf("observer changed visible user output:\n%s", output.String())
+	}
+}

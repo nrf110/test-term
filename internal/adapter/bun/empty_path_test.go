@@ -40,6 +40,7 @@ func TestBunMissingReportAllowance(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newRunParser(t.TempDir(), func(event.Event) {})
+			enterFile(t, p, filepath.Join(p.root, "empty.test.ts"))
 			for _, message := range tc.messages {
 				if err := p.handle([]byte(message), time.Now()); err != nil {
 					t.Fatal(err)

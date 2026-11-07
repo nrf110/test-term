@@ -2,6 +2,7 @@ package bun
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,6 +58,7 @@ type inspectorRun struct {
 	waitErr      error
 	socketClosed bool
 	stderr       string
+	stdout       string
 	line         string
 	endpoint     string
 }
@@ -65,6 +67,7 @@ type inspectorRun struct {
 // containing files, matching Vitest; no exact test-name filtering is claimed.
 func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, emit adapter.Emit) error {
 	p := newRunParser(dir, emit)
+	p.ownerPrefix = "__tt_bun_owner_" + rand.Text() + ":"
 	a.mu.RLock()
 	hadDiagnostic := a.diagnostic
 	a.mu.RUnlock()
@@ -238,7 +241,7 @@ func (r *inspectorRun) consume(e inspectorEvent) error {
 		return r.parser.handle(e.data, time.Now())
 	case "output":
 		text := string(e.data)
-		r.emit(event.Output("", e.stream, text))
+		r.output(e.stream, text)
 		if e.stream == event.StreamStderr {
 			r.stderr += text
 			if len(r.stderr) > 64<<10 {
@@ -309,6 +312,8 @@ func (r *inspectorRun) initialize(ctx context.Context) error {
 		{"Debugger.setPauseOnDebuggerStatements", map[string]bool{"enabled": false}},
 		{"Debugger.setPauseOnExceptions", map[string]string{"state": "none"}},
 		{"LifecycleReporter.enable", nil}, {"TestReporter.enable", nil},
+		{"Console.enable", nil},
+		{"Runtime.evaluate", map[string]any{"expression": fmt.Sprintf(entrypointObserver, r.parser.ownerPrefix)}},
 		{"Inspector.initialized", nil},
 	}
 	for i, c := range commands {
@@ -328,8 +333,14 @@ func (r *inspectorRun) initialize(ctx context.Context) error {
 			case e := <-r.events:
 				if e.kind == "message" {
 					var reply struct {
-						ID    int             `json:"id"`
-						Error json.RawMessage `json:"error"`
+						ID     int             `json:"id"`
+						Error  json.RawMessage `json:"error"`
+						Result struct {
+							WasThrown bool `json:"wasThrown"`
+							Result    struct {
+								Description string `json:"description"`
+							} `json:"result"`
+						} `json:"result"`
 					}
 					if err := json.Unmarshal(e.data, &reply); err != nil {
 						return err
@@ -338,6 +349,9 @@ func (r *inspectorRun) initialize(ctx context.Context) error {
 						return fmt.Errorf("%s: %s", c.method, reply.Error)
 					}
 					if reply.ID == i+1 {
+						if reply.Result.WasThrown {
+							return fmt.Errorf("%s: %s", c.method, reply.Result.Result.Description)
+						}
 						replied = true
 						continue
 					}
@@ -416,6 +430,7 @@ func (r *inspectorRun) close() {
 			_ = r.consume(e)
 		}
 	}
+	r.flushOutput()
 	r.stopIO()
 	r.readers.Wait()
 }

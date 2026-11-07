@@ -95,6 +95,7 @@ If it's missing, `tt` shows a setup-error node explaining how to install it.
 Install [Bun](https://bun.com/docs/installation) 1.3.5 or newer on PATH, then run
 `tt` in a project using `bun:test`. No reporter package or npm install is needed.
 Using Bun only as a package manager or to launch Vitest does not enable this adapter.
+Quoted command examples and commented-out imports are not detection evidence.
 
 Discovery lists test files without executing them and honors `[test].root` in
 `bunfig.toml`. Suites and cases populate live during execution, including nested
@@ -104,9 +105,11 @@ preloads remain in effect.
 Results stream through Bun's inspector as tests run. Because Bun can drop final
 inspector events during shutdown, `tt` also reads Bun's native JUnit report to
 repair missing results without reassigning completed concurrent duplicate cases.
-Source locations remain at their declarations, including imported helpers.
-Top-level helper declarations wait for the final report to identify their owning
-test file; ordinary declarations and helpers inside known suites stream live.
+A passive module-resolution observer installed through the inspector identifies
+the native entrypoint before its declarations arrive. Imported helpers, including
+top-level declarations and test-named sources outside the test root, stream live
+under their owning test file while retaining their original source locations.
+Project sources, configuration, and preloads are not rewritten.
 Selecting a test/suite or rerunning failures executes its entire owning test file,
 not the helper source file or an exact test-name filter. Successful zero-case runs
 remain successful even when Bun writes no report.

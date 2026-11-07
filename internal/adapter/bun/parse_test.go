@@ -44,6 +44,7 @@ func TestParserRealBunEvents(t *testing.T) {
 	for _, renumber := range []bool{false, true} {
 		var rec parserRecorder
 		p := newRunParser("/PROJECT", rec.emit)
+		enterFile(t, p, "/PROJECT/probe.test.ts")
 		for index, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 			if renumber {
 				var message map[string]any
@@ -126,6 +127,7 @@ func TestParserRealBunEvents(t *testing.T) {
 func TestParserLiveDurationAndDuplicateDeclarations(t *testing.T) {
 	var rec parserRecorder
 	p := newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/a space::name.test.ts")
 	now := time.Unix(100, 0)
 	feed(t, p, now,
 		`{"method":"TestReporter.found","params":{"id":1,"name":"case::same","line":8,"url":"file:///PROJECT/a%20space::name.test.ts"}}`,
@@ -152,6 +154,7 @@ func TestParserLiveDurationAndDuplicateDeclarations(t *testing.T) {
 func TestParserDurationRoundingAndLabelSkip(t *testing.T) {
 	var rec parserRecorder
 	p := newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/a.test.ts")
 	now := time.Unix(100, 0)
 	feed(t, p, now,
 		`{"method":"TestReporter.found","params":{"id":1,"name":"rounded","line":1,"url":"/PROJECT/a.test.ts"}}`,
@@ -171,6 +174,7 @@ func TestParserDurationRoundingAndLabelSkip(t *testing.T) {
 func TestParserBuffersScriptParentAndTransitions(t *testing.T) {
 	var rec parserRecorder
 	p := newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/buffer.test.ts")
 	now := time.Unix(100, 0)
 	feed(t, p, now,
 		`{"method":"TestReporter.start","params":{"id":3}}`,
@@ -202,6 +206,7 @@ func TestParserBuffersScriptParentAndTransitions(t *testing.T) {
 func TestParserDuplicateOrderWithDelayedScript(t *testing.T) {
 	var rec parserRecorder
 	p := newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/dup.test.ts")
 	feed(t, p, time.Now(),
 		`{"method":"TestReporter.found","params":{"id":8,"name":"same","line":2,"scriptId":"late"}}`,
 		`{"method":"TestReporter.found","params":{"id":3,"name":"same","line":2,"url":"/PROJECT/dup.test.ts"}}`,
@@ -218,6 +223,7 @@ func TestParserDuplicateOrderWithDelayedScript(t *testing.T) {
 func TestParserErrorFramesAndExpectedFailure(t *testing.T) {
 	var rec parserRecorder
 	p := newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/found.test.ts")
 	now := time.Now()
 	feed(t, p, now,
 		`{"method":"TestReporter.found","params":{"id":1,"name":"expected failure","line":4,"url":"/PROJECT/found.test.ts","scriptId":"other"}}`,
@@ -252,6 +258,7 @@ func TestParserErrorFramesAndExpectedFailure(t *testing.T) {
 func TestParserConcurrentErrorContextAndRetryReset(t *testing.T) {
 	var rec parserRecorder
 	p := newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/a.test.ts")
 	now := time.Now()
 	feed(t, p, now,
 		`{"method":"TestReporter.found","params":{"id":1,"name":"one","line":1,"url":"/PROJECT/a.test.ts"}}`,
@@ -294,6 +301,7 @@ func TestParserDiagnosticsAndFinish(t *testing.T) {
 		t.Run(string(status), func(t *testing.T) {
 			var rec parserRecorder
 			p := newRunParser("/PROJECT", rec.emit)
+			enterFile(t, p, "/PROJECT/a.test.ts")
 			feed(t, p, time.Now(),
 				`{"method":"TestReporter.found","params":{"id":1,"name":"done","url":"/PROJECT/a.test.ts"}}`,
 				`{"method":"TestReporter.found","params":{"id":2,"name":"running","url":"/PROJECT/a.test.ts"}}`,
@@ -356,6 +364,7 @@ func TestParserProtocolErrorsAndUnrelatedMessages(t *testing.T) {
 		t.Run(message, func(t *testing.T) {
 			var rec parserRecorder
 			p := newRunParser("/PROJECT", rec.emit)
+			enterFile(t, p, "/PROJECT/a.test.ts")
 			if err := p.handle([]byte(message), time.Now()); err == nil {
 				t.Fatalf("malformed recognized message accepted: %s", message)
 			}
@@ -363,6 +372,7 @@ func TestParserProtocolErrorsAndUnrelatedMessages(t *testing.T) {
 	}
 	var rec parserRecorder
 	p := newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/a.test.ts")
 	feed(t, p, time.Now(), `{"id":1,"result":{}}`, `{"method":"Runtime.consoleAPICalled","params":["unrelated"]}`,
 		`{"method":"TestReporter.found","params":{"id":1,"name":"unresolved","scriptId":"missing"}}`)
 	if !p.unresolved() || len(rec.events) != 0 {

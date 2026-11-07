@@ -26,7 +26,7 @@ type testRecord struct {
 	found    *foundRecord
 	stableID string
 	kind     event.Kind
-	runnable string // Set on top-level declarations; distinct from their source.
+	runnable string // Native entrypoint, independent of the declaration source.
 	pending  []transition
 }
 
@@ -53,6 +53,9 @@ type runParser struct {
 	hadDiagnostic bool
 	diagnostics   []string
 	scripts       map[string]string
+	fileIDs       map[string]string
+	currentFile   string
+	ownerPrefix   string
 	records       map[int]*testRecord
 	declarations  []*testRecord
 	active        map[int]*execution
@@ -65,7 +68,8 @@ func newRunParser(root string, emit adapter.Emit) *runParser {
 		root: root, emit: emit,
 		locs: make(map[string]event.Location), files: make(map[string]string),
 		scripts: make(map[string]string), records: make(map[int]*testRecord),
-		active: make(map[int]*execution), discovered: make(map[string]bool),
+		fileIDs: make(map[string]string),
+		active:  make(map[int]*execution), discovered: make(map[string]bool),
 		terminal: make(map[string]event.Event),
 	}
 }
@@ -83,6 +87,23 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 		return fmt.Errorf("Bun inspector error: %s", envelope.Error)
 	}
 	switch envelope.Method {
+	case "Console.messageAdded":
+		var params struct {
+			Message struct {
+				Text string `json:"text"`
+			} `json:"message"`
+		}
+		if err := decodeParams(envelope.Params, &params); err != nil {
+			return fmt.Errorf("Console.messageAdded: %w", err)
+		}
+		if p.ownerPrefix == "" || !strings.HasPrefix(params.Message.Text, p.ownerPrefix) {
+			return nil
+		}
+		var file string
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(params.Message.Text, p.ownerPrefix)), &file); err != nil {
+			return fmt.Errorf("Bun entrypoint metadata: %w", err)
+		}
+		return p.beginFile(file)
 	case "Debugger.scriptParsed":
 		var script struct {
 			ID  string `json:"scriptId"`
@@ -109,6 +130,7 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 			return fmt.Errorf("TestReporter.found: duplicate id %d", found.ID)
 		}
 		record.found = &found
+		record.runnable = p.currentFile
 		record.kind = event.KindTest
 		if found.Type == "describe" {
 			record.kind = event.KindSuite
@@ -194,6 +216,21 @@ func (p *runParser) recordFile(record *testRecord) (string, string, error) {
 	return fileIdentity(p.root, path)
 }
 
+// beginFile is delivered on the inspector socket before declarations from that
+// entrypoint. Capture ownership at found-time, even if its script/parent is late.
+func (p *runParser) beginFile(file string) error {
+	if !filepath.IsAbs(file) {
+		return fmt.Errorf("Bun entrypoint is not an absolute path: %q", file)
+	}
+	id, abs, err := fileIdentity(p.root, file)
+	if err != nil {
+		return err
+	}
+	p.fileIDs[abs] = id
+	p.currentFile = abs
+	return nil
+}
+
 func (p *runParser) resolve() error {
 	for changed := true; changed; {
 		changed = false
@@ -211,17 +248,9 @@ func (p *runParser) resolve() error {
 			}
 			parentID := fileID
 			if found.ParentID == 0 {
-				if record.runnable == "" {
-					if !testFileRe.MatchString(filepath.Base(abs)) {
-						// The inspector supplies declaration sources, not entrypoints.
-						// Native JUnit supplies ownership for top-level helpers.
-						continue
-					}
-					record.runnable = abs
-				}
-				fileID, _, err = fileIdentity(p.root, record.runnable)
-				if err != nil {
-					return err
+				fileID = p.fileIDs[record.runnable]
+				if fileID == "" {
+					continue
 				}
 				parentID = fileID
 			} else {
@@ -243,25 +272,11 @@ func (p *runParser) resolve() error {
 					continue
 				}
 				if found.ParentID == 0 {
-					otherFile := ""
-					_, source, err := p.recordFile(previous)
-					if err != nil {
-						return err
-					}
-					if previous.runnable == "" && testFileRe.MatchString(filepath.Base(source)) {
-						previous.runnable = source
-					}
-					if previous.runnable != "" {
-						otherFile, _, err = fileIdentity(p.root, previous.runnable)
-						if err != nil {
-							return err
-						}
-					}
-					if otherFile == "" {
+					if previous.runnable == "" {
 						blocked = true
 						break
 					}
-					if otherFile != fileID {
+					if previous.runnable != record.runnable {
 						continue
 					}
 				}

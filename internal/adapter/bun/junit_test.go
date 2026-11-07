@@ -18,6 +18,7 @@ func TestReconcileLostInspectorTail(t *testing.T) {
 	var rec parserRecorder
 	s := engine.New()
 	p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); s.Apply(e) })
+	enterFile(t, p, "/PROJECT/math.test.ts")
 	now := time.Unix(100, 0)
 	feed(t, p, now,
 		`{"method":"TestReporter.found","params":{"id":1,"name":"arithmetic","type":"describe","url":"/PROJECT/math.test.ts","line":3}}`,
@@ -85,6 +86,7 @@ func TestReconcileNoInspectorDeclarationsAndFinalRetry(t *testing.T) {
 	}
 	var rec parserRecorder
 	p = newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/a.test.ts")
 	feed(t, p, time.Now(),
 		`{"method":"TestReporter.found","params":{"id":1,"name":"retry","url":"/PROJECT/a.test.ts","line":2}}`,
 		`{"method":"TestReporter.start","params":{"id":1}}`,
@@ -127,6 +129,7 @@ func TestReconcileMalformedReport(t *testing.T) {
 func TestReconcileMissingTimeoutTerminal(t *testing.T) {
 	var rec parserRecorder
 	p := newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/timeout.test.ts")
 	feed(t, p, time.Now(),
 		`{"method":"TestReporter.found","params":{"id":1,"name":"times out","url":"/PROJECT/timeout.test.ts","line":3}}`,
 		`{"method":"TestReporter.start","params":{"id":1}}`)
@@ -146,6 +149,7 @@ func TestReconcileActiveRepeatWithSameFinalStatus(t *testing.T) {
 		t.Run(string(status), func(t *testing.T) {
 			session := engine.New()
 			parser := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, parser, "/PROJECT/a.test.ts")
 			now := time.Unix(100, 0)
 			feed(t, parser, now,
 				`{"method":"TestReporter.found","params":{"id":1,"name":"repeated","url":"/PROJECT/a.test.ts","line":2}}`,
@@ -187,6 +191,7 @@ func TestReconcileDuplicateCompletionOrderWithLostTerminal(t *testing.T) {
 		t.Run(map[bool]string{false: "complete", true: "lost-first-terminal"}[missing], func(t *testing.T) {
 			session := engine.New()
 			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/a.test.ts")
 			now := time.Unix(100, 0)
 			feed(t, p, now,
 				`{"method":"TestReporter.found","params":{"id":1,"name":"same","url":"/PROJECT/a.test.ts","line":3}}`,
@@ -216,13 +221,16 @@ func TestReconcileDuplicateCompletionOrderWithLostTerminal(t *testing.T) {
 	}
 }
 
-func TestReconcileDeferredHelperOwnershipAcrossFiles(t *testing.T) {
+func TestReconcileLiveHelperOwnershipAcrossFiles(t *testing.T) {
 	session := engine.New()
 	p := newRunParser("/PROJECT", session.Apply)
+	enterFile(t, p, "/PROJECT/a.test.ts")
 	feed(t, p, time.Unix(100, 0),
 		`{"method":"TestReporter.found","params":{"id":1,"name":"factory","type":"describe","url":"/PROJECT/helper.ts","line":2}}`,
 		`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"case","url":"/PROJECT/helper.ts","line":3}}`,
-		`{"method":"TestReporter.end","params":{"id":2,"status":"pass"}}`,
+		`{"method":"TestReporter.end","params":{"id":2,"status":"pass"}}`)
+	enterFile(t, p, "/PROJECT/b.test.ts")
+	feed(t, p, time.Unix(100, 0),
 		`{"method":"TestReporter.found","params":{"id":3,"name":"factory","type":"describe","url":"/PROJECT/helper.ts","line":2}}`,
 		`{"method":"TestReporter.found","params":{"id":4,"parentId":3,"name":"case","url":"/PROJECT/helper.ts","line":3}}`,
 		`{"method":"TestReporter.end","params":{"id":4,"status":"fail"}}`)

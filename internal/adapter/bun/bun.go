@@ -39,10 +39,7 @@ func (a *Adapter) Name() string { return "bun" }
 
 var (
 	testFileRe = regexp.MustCompile(`(?:\.test|_test|\.spec|_spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)$`)
-	// Deliberately recognize commands, not arbitrary mentions of Bun in scripts.
-	bunTestCommandRe = regexp.MustCompile(`(?:^|;|&&|\|\|)\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]*)\s+)*(?:env\s+(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]*)\s+)*)?bun\s+test(?:\s|$|;|&&|\|\|)`)
-	bunTestImportRe  = regexp.MustCompile(`\b(?:import|export)\b\s*(?:type\s+)?(?:\*\s*(?:as\s+[\w$]+\s*)?|\{[^}]*\}\s*|[\w$]+\s*(?:,\s*(?:\*\s+as\s+[\w$]+\s*|\{[^}]*\}\s*))?)from\s*["']bun:test["']|\bimport\s*["']bun:test["']|\b(?:import|require)\s*\(\s*["']bun:test["']\s*\)`)
-	skipDirs         = map[string]bool{
+	skipDirs   = map[string]bool{
 		"node_modules": true, "vendor": true, "testdata": true,
 		"dist": true, "build": true, "coverage": true,
 	}
@@ -75,7 +72,7 @@ func (a *Adapter) Detect(dir string) (adapter.Detection, bool) {
 	found := false
 	_ = walkTestFiles(context.Background(), root, func(path string) error {
 		contents, err := os.ReadFile(path)
-		if err == nil && bunTestImportRe.Match(contents) {
+		if err == nil && importsBunTests(string(contents)) {
 			found = true
 			return fs.SkipAll
 		}
@@ -104,7 +101,7 @@ func packageRunsBunTests(root string) bool {
 		return false
 	}
 	for _, command := range pkg.Scripts {
-		if bunTestCommandRe.MatchString(command) {
+		if runsBunTests(command) {
 			return true
 		}
 	}

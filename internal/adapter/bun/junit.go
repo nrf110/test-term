@@ -64,7 +64,6 @@ func (p *runParser) reconcile(data []byte) error {
 		return err
 	}
 	var cases []*reportCase
-	var suites []*reportSuite
 	var walk func(junitSuite, *reportSuite) error
 	walk = func(suite junitSuite, parent *reportSuite) error {
 		file := suite.File
@@ -86,7 +85,6 @@ func (p *runParser) reconcile(data []byte) error {
 		node := &reportSuite{suite: suite, parent: parent, file: abs, fileID: fileID}
 		if parent != nil {
 			node.path = parent.path + "\x00" + suite.Name
-			suites = append(suites, node)
 		}
 		for _, c := range suite.Cases {
 			if c.Time < 0 || math.IsNaN(c.Time) || math.IsInf(c.Time, 0) {
@@ -107,52 +105,19 @@ func (p *runParser) reconcile(data []byte) error {
 		}
 	}
 
-	// Top-level helper declarations have a source but no inspector entrypoint.
-	// Assign their root ownership before resolving any queued transitions, so
-	// duplicate occurrences still follow declaration order rather than XML order.
+	// Live declarations already carry native entrypoint ownership. The final
+	// report repairs missing results, never guesses ownership from merged suites.
 	type lineage struct {
 		root *testRecord
 		path string
 	}
 	ancestry := map[*testRecord]lineage{}
-	declarations := map[declarationKey][]*testRecord{}
 	for _, record := range p.declarations {
 		root, path := p.declarationAncestry(record)
 		if root == nil {
 			continue
 		}
 		ancestry[record] = lineage{root, path}
-		key := declarationKey{path, string(record.kind), *record.found.Name, record.found.Line}
-		declarations[key] = append(declarations[key], record)
-	}
-	claimed := map[*testRecord]bool{}
-	claim := func(key declarationKey, file string) {
-		candidates := declarations[key]
-		var match *testRecord
-		for _, record := range candidates {
-			if !claimed[record] && ancestry[record].root.runnable == file {
-				match = record
-				break
-			}
-		}
-		if match == nil {
-			for _, record := range candidates {
-				if !claimed[record] && ancestry[record].root.runnable == "" {
-					match = record
-					break
-				}
-			}
-		}
-		if match != nil {
-			ancestry[match].root.runnable = file
-			claimed[match] = true
-		}
-	}
-	for _, suite := range suites {
-		claim(declarationKey{suite.parent.path, "suite", suite.suite.Name, suite.suite.Line}, suite.file)
-	}
-	for _, c := range cases {
-		claim(declarationKey{c.parent.path, "test", c.Name, c.Line}, c.parent.file)
 	}
 	if err := p.resolve(); err != nil {
 		return err
