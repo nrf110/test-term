@@ -176,6 +176,9 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 			return err
 		}
 		if len(p.active) == 0 {
+			if failure.Message == "" {
+				failure.Message = "Bun error outside a running test"
+			}
 			p.diagnostic(failure.Message)
 			return nil
 		}
@@ -382,8 +385,8 @@ func resultStatus(status string) (event.Status, error) {
 
 func (p *runParser) errorDetail(params json.RawMessage) (event.Failure, error) {
 	var detail struct {
-		Name        string   `json:"name"`
-		Message     string   `json:"message"`
+		Name        *string  `json:"name"`
+		Message     *string  `json:"message"`
 		URLs        []string `json:"urls"`
 		LineColumns []int    `json:"lineColumns"`
 		SourceLines []string `json:"sourceLines"`
@@ -391,15 +394,20 @@ func (p *runParser) errorDetail(params json.RawMessage) (event.Failure, error) {
 	if err := decodeParams(params, &detail); err != nil {
 		return event.Failure{}, fmt.Errorf("LifecycleReporter.error: %w", err)
 	}
-	if (strings.TrimSpace(detail.Name) == "" && strings.TrimSpace(detail.Message) == "") || len(detail.LineColumns) != 2*len(detail.URLs) {
+	if (detail.Name == nil && detail.Message == nil) || len(detail.LineColumns) != 2*len(detail.URLs) {
 		return event.Failure{}, fmt.Errorf("LifecycleReporter.error: invalid error detail")
 	}
-	failure := event.Failure{Message: strings.TrimSpace(detail.Name)}
-	if message := strings.TrimSpace(detail.Message); message != "" {
-		if failure.Message != "" {
-			failure.Message += ": "
+	var failure event.Failure
+	if detail.Name != nil {
+		failure.Message = strings.TrimSpace(*detail.Name)
+	}
+	if detail.Message != nil {
+		if message := strings.TrimSpace(*detail.Message); message != "" {
+			if failure.Message != "" {
+				failure.Message += ": "
+			}
+			failure.Message += message
 		}
-		failure.Message += message
 	}
 	for _, source := range detail.SourceLines {
 		if strings.TrimSpace(source) != "" {

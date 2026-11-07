@@ -255,6 +255,47 @@ func TestParserErrorFramesAndExpectedFailure(t *testing.T) {
 	}
 }
 
+func TestParserEmptyNativeErrors(t *testing.T) {
+	for _, source := range []string{`["throw \"\""]`, `[]`} {
+		t.Run(source, func(t *testing.T) {
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", rec.emit)
+			enterFile(t, p, "/PROJECT/empty.test.ts")
+			now := time.Now()
+			feed(t, p, now,
+				`{"method":"TestReporter.found","params":{"id":1,"name":"empty exception","url":"/PROJECT/empty.test.ts","line":2}}`,
+				`{"method":"TestReporter.start","params":{"id":1}}`,
+				`{"method":"LifecycleReporter.error","params":{"name":"","message":"","urls":["/PROJECT/empty.test.ts"],"lineColumns":[7,9],"sourceLines":`+source+`}}`,
+				`{"method":"TestReporter.end","params":{"id":1,"status":"fail"}}`)
+			id := "bun:empty.test.ts::test:empty+exception@2#1"
+			e := rec.last(t, event.TypeNodeFinished, id)
+			wantFrames := []event.Frame{{File: "/PROJECT/empty.test.ts", Line: 7, Col: 9}}
+			if e.Status != event.StatusFail || e.Failure == nil || !reflect.DeepEqual(e.Failure.Frames, wantFrames) || p.hadDiagnostic {
+				t.Fatalf("empty exception lost its ordinary failure/source: %+v", e)
+			}
+			if source != `[]` && !strings.Contains(e.Failure.Message, `throw ""`) {
+				t.Fatalf("empty exception lost source preview: %+v", e.Failure)
+			}
+			if source == `[]` && e.Failure.Message != "Bun test failed" {
+				t.Fatalf("empty exception suppressed ordinary failure fallback: %+v", e.Failure)
+			}
+			feed(t, p, now,
+				`{"method":"TestReporter.start","params":{"id":1}}`,
+				`{"method":"LifecycleReporter.error","params":{"name":"","message":""}}`,
+				`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`)
+			if e := rec.last(t, event.TypeNodeFinished, id); e.Status != event.StatusPass || e.Failure != nil || p.hadDiagnostic {
+				t.Fatalf("expected empty exception became a reporting failure: %+v", e)
+			}
+		})
+	}
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	feed(t, p, time.Now(), `{"method":"LifecycleReporter.error","params":{"name":"","message":""}}`)
+	if e := rec.last(t, event.TypeNodeFinished, runtimeID); e.Status != event.StatusError || !p.hadDiagnostic {
+		t.Fatalf("empty exception outside a test was dropped: %+v", e)
+	}
+}
+
 func TestParserConcurrentErrorContextAndRetryReset(t *testing.T) {
 	var rec parserRecorder
 	p := newRunParser("/PROJECT", rec.emit)

@@ -1,6 +1,8 @@
 package bun
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -445,6 +447,115 @@ func TestReconcileMissingHelperAndDuplicateIdentities(t *testing.T) {
 			}
 			if len(rec.events) != before {
 				t.Fatalf("unproven declaration emitted events: %+v", rec.events[before:])
+			}
+		})
+	}
+}
+
+func TestReconcileNativeControlWhitespaceTitles(t *testing.T) {
+	// Attribute bytes follow Bun 1.3.5 escapeXml, including its duplicated
+	// controls. Keep entity-looking strings and whitespace-distinct neighbors
+	// together at identical source lines to expose lossy title matching.
+	titles := []struct {
+		name string
+		attr string
+	}{
+		{"a\nb", "&#10;a\nb"},
+		{"\na\nb", "&#10;&#10;\na\nb"},
+		{"a\tb", "&#9;a\tb"},
+		{"a\rb", "&#13;a\rb"},
+		{"a\r\nb", "&#13;&#10;a\r\nb"},
+		{"a\n\tb", "&#10;&#9;a\n\tb"},
+		{"a\r\n\tb\nc", "&#13;&#10;&#9;&#10;a\r\n\tb\nc"},
+		{"x\n&\ty\r\"z", "&#10;x\n&amp;&#9;&#13;\ty\r&quot;z"},
+		{"a b", "a b"},
+		{"ab", "ab"},
+		{`a\nb`, `a\nb`},
+		{"a&#10;b", "a&amp;#10;b"},
+		{"&#10;", "&amp;#10;"},
+		{"quotes\"'<>", "quotes&quot;&apos;&lt;&gt;"},
+	}
+	for _, complete := range []bool{false, true} {
+		t.Run(map[bool]string{false: "lost-terminals", true: "completed-live-results"}[complete], func(t *testing.T) {
+			session := engine.New()
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+			enterFile(t, p, "/PROJECT/titles.test.ts")
+			now := time.Unix(100, 0)
+			found := func(id, parent, line int, name, kind string) {
+				data, err := json.Marshal(map[string]any{
+					"method": "TestReporter.found",
+					"params": map[string]any{"id": id, "parentId": parent, "line": line, "name": name, "type": kind, "url": "/PROJECT/titles.test.ts"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				feed(t, p, now, string(data))
+			}
+			status := event.StatusPass
+			failureXML := ""
+			if complete {
+				status = event.StatusFail
+				failureXML = `<failure message="less detailed XML"/>`
+			}
+			var report strings.Builder
+			report.WriteString(`<testsuites><testsuite file="titles.test.ts">`)
+			want := map[string]string{}
+			for i, title := range titles {
+				base := i*5 + 1
+				found(base, 0, 2, title.name, "describe")
+				found(base+1, base, 3, "inner\r\n\t&\"suite", "describe")
+				found(base+2, base+1, 4, title.name, "test")
+				found(base+3, base+1, 4, "same", "test")
+				found(base+4, 0, 4, title.name, "test")
+				parent := childIdentity("bun:titles.test.ts", "suite", title.name, 2, 1)
+				parent = childIdentity(parent, "suite", "inner\r\n\t&\"suite", 3, 1)
+				want[childIdentity(parent, "test", title.name, 4, 1)] = title.name
+				want[childIdentity(parent, "test", "same", 4, 1)] = "same"
+				want[childIdentity("bun:titles.test.ts", "test", title.name, 4, 1)] = title.name
+				for _, id := range []int{base + 2, base + 3, base + 4} {
+					feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, id))
+					if complete {
+						feed(t, p, now,
+							`{"method":"LifecycleReporter.error","params":{"message":"original live detail"}}`)
+						feed(t, p, now.Add(125*time.Millisecond),
+							fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":"fail"}}`, id))
+					}
+				}
+				fmt.Fprintf(&report, `<testsuite name="%s"><testsuite name="%s"><testcase name="%s" line="4" time="0.250">%s</testcase><testcase name="same" line="4" time="0.250">%s</testcase></testsuite></testsuite><testcase name="%s" line="4" time="0.250">%s</testcase>`,
+					title.attr, "&#13;&#10;&#9;inner\r\n\t&amp;&quot;suite", title.attr, failureXML, failureXML, title.attr, failureXML)
+			}
+			report.WriteString(`</testsuite></testsuites>`)
+			if err := p.reconcile([]byte(report.String())); err != nil {
+				t.Fatal(err)
+			}
+			for id, name := range want {
+				node := session.Get(id)
+				if node == nil || node.Name != name || node.Status != status || node.Location.File != "/PROJECT/titles.test.ts" || node.Location.Line != 4 {
+					t.Fatalf("title identity, outcome or source changed for %q: %+v", name, node)
+				}
+				duration := int64(250)
+				if complete {
+					duration = 125
+					if node.Failure == nil || node.Failure.Message != "original live detail" {
+						t.Fatalf("replaced completed failure for %q: %+v", name, node.Failure)
+					}
+				}
+				if node.DurationMs != duration {
+					t.Fatalf("duration for %q = %d, want %d", name, node.DurationMs, duration)
+				}
+				finishes := 0
+				for _, e := range rec.events {
+					if e.Type == event.TypeNodeFinished && e.NodeID == id {
+						finishes++
+					}
+				}
+				if finishes != 1 {
+					t.Fatalf("title %q emitted %d terminal events", name, finishes)
+				}
+			}
+			if p.running() || p.unresolved() || p.hadDiagnostic {
+				t.Fatalf("title repair left invalid state: running=%v unresolved=%v diagnostic=%v", p.running(), p.unresolved(), p.hadDiagnostic)
 			}
 		})
 	}

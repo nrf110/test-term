@@ -1,102 +1,10 @@
 package bun
 
-import "strings"
-
-// runsBunTests recognizes simple shell commands, not mentions inside arguments.
-// Quotes and escapes are kept in words so only literal bun/test command names
-// match, while assignment values may contain arbitrary quoted text.
-func runsBunTests(source string) bool {
-	var words []string
-	matches := func() bool {
-		i := 0
-		for i < len(words) && shellAssignment(words[i]) {
-			i++
-		}
-		if i < len(words) && words[i] == "env" {
-			i++
-			for i < len(words) && shellAssignment(words[i]) {
-				i++
-			}
-		}
-		return i+1 < len(words) && words[i] == "bun" && words[i+1] == "test"
-	}
-	for i := 0; i < len(source); {
-		c := source[i]
-		if c == '\\' && i+1 < len(source) && source[i+1] == '\n' {
-			i += 2
-			continue
-		}
-		if c == ' ' || c == '\t' || c == '\r' {
-			i++
-			continue
-		}
-		if c == '#' {
-			for i < len(source) && source[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if c == ';' || c == '\n' || i+1 < len(source) && (source[i:i+2] == "&&" || source[i:i+2] == "||") {
-			if matches() {
-				return true
-			}
-			words = words[:0]
-			if c == '&' || c == '|' {
-				i++
-			}
-			i++
-			continue
-		}
-		// Single pipes, redirects, and grouping are outside the supported command
-		// prefix grammar. Keep them as words, rather than inventing a boundary.
-		if strings.ContainsRune("|&()<>", rune(c)) {
-			words = append(words, source[i:i+1])
-			i++
-			continue
-		}
-		var word strings.Builder
-		var quote byte
-		for i < len(source) {
-			c = source[i]
-			if quote == 0 && strings.ContainsRune(" \t\r\n;&|()<>", rune(c)) {
-				break
-			}
-			if c == '\\' && quote != '\'' && i+1 < len(source) {
-				if source[i+1] != '\n' {
-					word.WriteString(source[i : i+2])
-				}
-				i += 2
-				continue
-			}
-			if c == '\'' || c == '"' {
-				if quote == 0 {
-					quote = c
-				} else if quote == c {
-					quote = 0
-				}
-			}
-			word.WriteByte(c)
-			i++
-		}
-		if quote != 0 {
-			return false
-		}
-		words = append(words, word.String())
-	}
-	return matches()
-}
-
-func shellAssignment(word string) bool {
-	for i := range len(word) {
-		if word[i] == '=' {
-			return i > 0
-		}
-		if !(word[i] >= 'a' && word[i] <= 'z' || word[i] >= 'A' && word[i] <= 'Z' || word[i] == '_' || i > 0 && word[i] >= '0' && word[i] <= '9') {
-			return false
-		}
-	}
-	return false
-}
+import (
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+)
 
 type evidenceToken struct {
 	kind byte // identifier, string, punctuation, or opaque literal
@@ -105,8 +13,12 @@ type evidenceToken struct {
 
 // importsBunTests works on lexical tokens, so comments can separate tokens but
 // strings, templates, and regular expressions cannot supply executable syntax.
-func importsBunTests(source string) bool {
-	tokens := moduleEvidenceTokens(source)
+func importsBunTests(source, filename string) bool {
+	// Bun's default JSX loaders apply to .js/.jsx and .tsx, but not
+	// .mjs/.cjs or TypeScript's non-JSX extensions.
+	ext := filepath.Ext(filename)
+	jsx := ext == ".js" || ext == ".jsx" || ext == ".tsx"
+	tokens, _, _ := scanModuleEvidence(source, jsx, false)
 	for i, token := range tokens {
 		if token.kind != 'i' || token.text != "import" && token.text != "export" && token.text != "require" {
 			continue
@@ -118,12 +30,8 @@ func importsBunTests(source string) bool {
 		isModule := func(index int) bool {
 			return index < len(tokens) && tokens[index].kind == 's' && tokens[index].text == "bun:test"
 		}
-		if token.text != "export" && j+2 < len(tokens) && tokens[j].text == "(" && isModule(j+1) {
-			end := j + 2
-			if tokens[end].text == "," {
-				end++
-			}
-			if end < len(tokens) && tokens[end].text == ")" {
+		if token.text != "export" && j+2 < len(tokens) && tokens[j].kind == 'p' && tokens[j].text == "(" && isModule(j+1) {
+			if moduleCallEnds(tokens, j+2, token.text == "import") {
 				return true
 			}
 		}
@@ -164,6 +72,81 @@ func importsBunTests(source string) bool {
 	return false
 }
 
+// import() accepts an optional options expression; require() accepts only the
+// literal module argument. Both permit a trailing comma.
+func moduleCallEnds(tokens []evidenceToken, i int, options bool) bool {
+	if tokens[i].kind != 'p' {
+		return false
+	}
+	if tokens[i].text == ")" {
+		return true
+	}
+	if tokens[i].text != "," {
+		return false
+	}
+	i++
+	if i < len(tokens) && tokens[i].kind == 'p' && tokens[i].text == ")" {
+		return true
+	}
+	if !options || i >= len(tokens) || tokens[i].text == "..." {
+		return false
+	}
+	var stack [8]byte
+	closing := stack[:0]
+	start := i
+	for ; i < len(tokens); i++ {
+		if tokens[i].kind != 'p' {
+			continue
+		}
+		text := tokens[i].text
+		switch text {
+		case "(", "[", "{":
+			close := byte(')')
+			if text == "[" {
+				close = ']'
+			} else if text == "{" {
+				close = '}'
+			}
+			closing = append(closing, close)
+		case ")", "]", "}":
+			if len(closing) == 0 {
+				return text == ")" && i > start
+			}
+			if closing[len(closing)-1] != text[0] {
+				return false
+			}
+			closing = closing[:len(closing)-1]
+		case ",":
+			if len(closing) == 0 {
+				return i > start && i+1 < len(tokens) && tokens[i+1].kind == 'p' && tokens[i+1].text == ")"
+			}
+		case ";":
+			return false
+		}
+	}
+	return false
+}
+
+// Return a byte width, rather than trimming the source, so expression-container
+// offsets remain relative to their original source, including a UTF-8 BOM.
+func evidenceWhitespace(source string) int {
+	switch source[0] {
+	case ' ', '\t', '\r', '\n', '\v', '\f':
+		return 1
+	}
+	if source[0] < utf8.RuneSelf {
+		return 0
+	}
+	r, width := utf8.DecodeRuneInString(source)
+	switch r {
+	case '\u00a0', '\u1680', '\u2000', '\u2001', '\u2002', '\u2003',
+		'\u2004', '\u2005', '\u2006', '\u2007', '\u2008', '\u2009',
+		'\u200a', '\u2028', '\u2029', '\u202f', '\u205f', '\u3000', '\ufeff':
+		return width
+	}
+	return 0
+}
+
 func identifierStart(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$' || c >= 128
 }
@@ -172,22 +155,17 @@ func identifierPart(c byte) bool {
 	return identifierStart(c) || c >= '0' && c <= '9'
 }
 
-func moduleEvidenceTokens(source string) []evidenceToken {
-	tokens, _, _ := scanModuleEvidence(source, false)
-	return tokens
-}
-
 // Template and JSX text are opaque, but their expression containers contain
 // executable code. Separate their tokens so syntax cannot bridge literals.
-func scanModuleEvidence(source string, stopAtBrace bool) ([]evidenceToken, int, bool) {
+func scanModuleEvidence(source string, jsx, stopAtBrace bool) ([]evidenceToken, int, bool) {
 	var tokens []evidenceToken
 	var controlParens []bool
 	canStartRegexp := true
 	braceDepth := 0
 	for i := 0; i < len(source); {
 		c := source[i]
-		if strings.ContainsRune(" \t\r\n\v\f", rune(c)) {
-			i++
+		if n := evidenceWhitespace(source[i:]); n > 0 {
+			i += n
 			continue
 		}
 		if c == '/' && i+1 < len(source) && source[i+1] == '/' {
@@ -205,7 +183,7 @@ func scanModuleEvidence(source string, stopAtBrace bool) ([]evidenceToken, int, 
 			i += end + 4
 			continue
 		}
-		if c == '<' && canStartRegexp {
+		if jsx && c == '<' && canStartRegexp {
 			if expressions, consumed, ok := scanJSXEvidence(source[i:]); ok {
 				tokens = append(tokens, evidenceToken{kind: 'x'})
 				tokens = append(tokens, expressions...)
@@ -228,7 +206,7 @@ func scanModuleEvidence(source string, stopAtBrace bool) ([]evidenceToken, int, 
 					i++
 					break
 				} else if source[i] == '$' && i+1 < len(source) && source[i+1] == '{' {
-					expression, consumed, _ := scanModuleEvidence(source[i+2:], true)
+					expression, consumed, _ := scanModuleEvidence(source[i+2:], jsx, true)
 					tokens = append(tokens, expression...)
 					tokens = append(tokens, evidenceToken{kind: 'x'})
 					i += consumed + 2
@@ -242,8 +220,10 @@ func scanModuleEvidence(source string, stopAtBrace bool) ([]evidenceToken, int, 
 			i = skipEvidenceQuote(source, i)
 			token.kind = 'x'
 			if i > start+1 && source[i-1] == c {
-				token.kind = 's'
-				token.text = source[start+1 : i-1]
+				if value, valid := evidenceStringValue(source[start+1 : i-1]); valid {
+					token.kind = 's'
+					token.text = value
+				}
 			}
 			canStartRegexp = false
 		case c == '/' && canStartRegexp:
@@ -262,14 +242,14 @@ func scanModuleEvidence(source string, stopAtBrace bool) ([]evidenceToken, int, 
 					break
 				}
 			}
-			for i < len(source) && identifierPart(source[i]) {
+			for i < len(source) && evidenceWhitespace(source[i:]) == 0 && identifierPart(source[i]) {
 				i++
 			}
 			token.kind = 'x'
 			canStartRegexp = false
 		case identifierStart(c):
 			i++
-			for i < len(source) && identifierPart(source[i]) {
+			for i < len(source) && evidenceWhitespace(source[i:]) == 0 && identifierPart(source[i]) {
 				i++
 			}
 			token.kind = 'i'
@@ -282,7 +262,7 @@ func scanModuleEvidence(source string, stopAtBrace bool) ([]evidenceToken, int, 
 			}
 		case c >= '0' && c <= '9':
 			i++
-			for i < len(source) && (identifierPart(source[i]) || source[i] == '.') {
+			for i < len(source) && evidenceWhitespace(source[i:]) == 0 && (identifierPart(source[i]) || source[i] == '.') {
 				i++
 			}
 			token.kind = 'x'
@@ -343,12 +323,19 @@ func scanJSXEvidence(source string) ([]evidenceToken, int, bool) {
 	i := 1 // opening <
 	name, end := scanJSXName(source, i)
 	i = end
+	if i < len(source) && source[i] == '<' {
+		var ok bool
+		i, ok = scanJSXTypeArguments(source, i)
+		if !ok {
+			return nil, 0, false
+		}
+	}
 	if name == "" && (i >= len(source) || source[i] != '>') {
 		return nil, 0, false
 	}
 	var tokens []evidenceToken
 	expression := func() bool {
-		part, consumed, closed := scanModuleEvidence(source[i+1:], true)
+		part, consumed, closed := scanModuleEvidence(source[i+1:], true, true)
 		if !closed {
 			return false
 		}
@@ -453,6 +440,50 @@ func scanJSXEvidence(source string) ([]evidenceToken, int, bool) {
 	return nil, 0, false
 }
 
+// JSX component type arguments are TypeScript, not JSX children. Balance
+// nested generics while keeping quoted types and comments opaque.
+func scanJSXTypeArguments(source string, i int) (int, bool) {
+	depth := 0
+	for i < len(source) {
+		switch source[i] {
+		case '\'', '"', '`':
+			end := skipEvidenceQuote(source, i)
+			if end <= i+1 || source[end-1] != source[i] {
+				return 0, false
+			}
+			i = end
+			continue
+		case '/':
+			if i+1 < len(source) && source[i+1] == '*' {
+				end := strings.Index(source[i+2:], "*/")
+				if end < 0 {
+					return 0, false
+				}
+				i += end + 4
+				continue
+			}
+			if i+1 < len(source) && source[i+1] == '/' {
+				for i < len(source) && source[i] != '\n' && source[i] != '\r' {
+					i++
+				}
+				continue
+			}
+		case '<':
+			depth++
+		case '>':
+			if i > 0 && source[i-1] == '=' {
+				break // function type =>
+			}
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+		}
+		i++
+	}
+	return 0, false
+}
+
 func scanJSXName(source string, i int) (string, int) {
 	start := i
 	if i < len(source) && identifierStart(source[i]) {
@@ -474,4 +505,112 @@ func skipEvidenceQuote(source string, i int) int {
 		}
 	}
 	return len(source)
+}
+
+// Unescaped strings retain a slice of the source. Decode escapes only when
+// needed, using JavaScript (not Go) string rules for module specifiers.
+func evidenceStringValue(source string) (string, bool) {
+	first := strings.IndexAny(source, "\\\r\n")
+	if first < 0 {
+		return source, true
+	}
+	if source[first] != '\\' {
+		return "", false
+	}
+	var value strings.Builder
+	value.Grow(len(source))
+	value.WriteString(source[:first])
+	for i := first; i < len(source); i++ {
+		c := source[i]
+		if c == '\r' || c == '\n' {
+			return "", false
+		}
+		if c != '\\' {
+			value.WriteByte(c)
+			continue
+		}
+		i++
+		if i >= len(source) {
+			return "", false
+		}
+		switch c = source[i]; c {
+		case '\n':
+			continue
+		case '\r':
+			if i+1 < len(source) && source[i+1] == '\n' {
+				i++
+			}
+			continue
+		case 'b':
+			value.WriteByte('\b')
+		case 'f':
+			value.WriteByte('\f')
+		case 'n':
+			value.WriteByte('\n')
+		case 'r':
+			value.WriteByte('\r')
+		case 't':
+			value.WriteByte('\t')
+		case 'v':
+			value.WriteByte('\v')
+		case '0':
+			if i+1 < len(source) && source[i+1] >= '0' && source[i+1] <= '9' {
+				return "", false
+			}
+			value.WriteByte(0)
+		case '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			return "", false // legacy numeric escapes are not module syntax
+		case 'x', 'u':
+			digits := 2
+			if c == 'u' {
+				digits = 4
+			}
+			start := i + 1
+			end := start + digits
+			braced := c == 'u' && start < len(source) && source[start] == '{'
+			if braced {
+				start++
+				end = start
+				for end < len(source) && source[end] != '}' {
+					end++
+				}
+				if end >= len(source) {
+					return "", false
+				}
+			}
+			if end > len(source) || end == start {
+				return "", false
+			}
+			var decoded rune
+			for j := start; j < end; j++ {
+				var digit byte
+				switch h := source[j]; {
+				case h >= '0' && h <= '9':
+					digit = h - '0'
+				case h >= 'a' && h <= 'f':
+					digit = h - 'a' + 10
+				case h >= 'A' && h <= 'F':
+					digit = h - 'A' + 10
+				default:
+					return "", false
+				}
+				decoded = decoded*16 + rune(digit)
+				if decoded > utf8.MaxRune {
+					return "", false
+				}
+			}
+			value.WriteRune(decoded)
+			i = end - 1
+			if braced {
+				i++
+			}
+		default:
+			if strings.HasPrefix(source[i:], "\u2028") || strings.HasPrefix(source[i:], "\u2029") {
+				i += 2 // UTF-8 line continuation
+				continue
+			}
+			value.WriteByte(c) // quote, backslash, or a JS identity escape
+		}
+	}
+	return value.String(), true
 }

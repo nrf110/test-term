@@ -138,7 +138,7 @@ func (p *runParser) reconcile(data []byte) error {
 			continue
 		}
 		path := ancestry[record]
-		key := declarationKey{path.root.runnable, path.path, *record.found.Name, record.found.Line}
+		key := declarationKey{path.root.runnable, path.path, nativeJUnitName(*record.found.Name), record.found.Line}
 		live[key] = append(live[key], record)
 	}
 	for key, group := range reported {
@@ -256,6 +256,58 @@ func sameJUnitFailure(a, b *junitFailure) bool {
 	return *a == *b
 }
 
+// nativeJUnitName models the decoded attribute written by Bun 1.3.5's escapeXml:
+// https://github.com/oven-sh/bun/blob/bun-v1.3.5/src/cli/test_command.zig
+// Its control-character branch writes a numeric entity without advancing the
+// pending literal slice. Controls therefore appear both before and inside that
+// slice; XML decoding normalizes CR/CRLF only in the literal copy, not entities.
+// Transform known live names rather than stripping XML prefixes, which could
+// confuse distinct titles or literal entity-looking text.
+func nativeJUnitName(name string) string {
+	controls := 0
+	for i := range len(name) {
+		if name[i] < 0x20 {
+			controls++
+		}
+	}
+	if controls == 0 {
+		return name
+	}
+	var decoded strings.Builder
+	decoded.Grow(len(name) + controls)
+	last := 0
+	for i := range len(name) {
+		switch name[i] {
+		case '&', '<', '>', '"', '\'':
+			writeJUnitLiteral(&decoded, name[last:i])
+			decoded.WriteByte(name[i])
+			last = i + 1
+		default:
+			if name[i] < 0x20 {
+				decoded.WriteByte(name[i])
+			}
+		}
+	}
+	writeJUnitLiteral(&decoded, name[last:])
+	return decoded.String()
+}
+
+func writeJUnitLiteral(decoded *strings.Builder, literal string) {
+	for {
+		i := strings.IndexByte(literal, '\r')
+		if i < 0 {
+			decoded.WriteString(literal)
+			return
+		}
+		decoded.WriteString(literal[:i])
+		decoded.WriteByte('\n')
+		literal = literal[i+1:]
+		if strings.HasPrefix(literal, "\n") {
+			literal = literal[1:]
+		}
+	}
+}
+
 // declarationAncestry ignores suite source lines: native JUnit can collapse
 // same-named siblings, but the inspector retains each case's actual parent.
 func (p *runParser) declarationAncestry(record *testRecord) (*testRecord, string) {
@@ -271,7 +323,7 @@ func (p *runParser) declarationAncestry(record *testRecord) (*testRecord, string
 	var path strings.Builder
 	for i := len(names) - 1; i >= 0; i-- {
 		path.WriteByte(0)
-		path.WriteString(names[i])
+		path.WriteString(nativeJUnitName(names[i]))
 	}
 	return root, path.String()
 }

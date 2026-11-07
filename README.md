@@ -95,8 +95,11 @@ If it's missing, `tt` shows a setup-error node explaining how to install it.
 Install [Bun](https://bun.com/docs/installation) 1.3.5 or newer on PATH, then run
 `tt` in a project using `bun:test`. No reporter package or npm install is needed.
 Using Bun only as a package manager or to launch Vitest does not enable this adapter.
-Quoted command examples, commented-out imports, and JSX text are not detection
-evidence. Executable JSX expressions and trailing-comma module calls still count.
+Quoted command examples, nested command substitutions, heredoc input, commented-out
+imports, and JSX text (including generic components) are not detection evidence.
+Executable JSX expressions, TypeScript angle assertions, BOM-prefixed imports,
+escaped module specifiers, and dynamic import options are recognized using the
+source file's lexical mode. Trailing-comma module calls still count.
 
 Discovery lists test files without executing them and honors `[test].root` in
 `bunfig.toml`. Suites and cases populate live during execution, including nested
@@ -109,6 +112,8 @@ repair missing terminal events when live declarations establish their identities
 Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
 duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
+Multiline and control-whitespace titles retain their original names, identities,
+and source locations when matched against Bun's XML-encoded names.
 A passive module-resolution observer installed through the inspector identifies
 the native entrypoint before its declarations arrive. Imported helpers, including
 top-level declarations and test-named sources outside the test root, stream live
@@ -123,6 +128,8 @@ remain successful even when Bun writes no report.
 Missing Bun, incompatible inspector capabilities, and execution/reporting errors
 appear as a **Bun runtime** error node. Concurrent errors without an inspector test
 ID are labeled as shared context rather than attributed to an arbitrary test.
+Empty exception names/messages are accepted as native error details; active tests
+retain ordinary or expected-failure outcomes instead of becoming protocol errors.
 Unexpected inspector transport failures, including oversized messages, remain
 visible even when Bun exits immediately afterward.
 

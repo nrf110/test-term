@@ -72,7 +72,7 @@ func (a *Adapter) Detect(dir string) (adapter.Detection, bool) {
 	found := false
 	_ = walkTestFiles(context.Background(), root, func(path string) error {
 		contents, err := os.ReadFile(path)
-		if err == nil && importsBunTests(string(contents)) {
+		if err == nil && importsBunTests(string(contents), path) {
 			found = true
 			return fs.SkipAll
 		}
