@@ -700,12 +700,13 @@ func TestReconcileOmitsEmptySuiteNamesOnlyFromReportAncestry(t *testing.T) {
 func TestReconcileAnonymousAndExplicitUnnamedParents(t *testing.T) {
 	for _, scenario := range []struct {
 		name, first, second, wantError string
-		complete                       bool
+		completed                      int
 	}{
 		{name: "identical-passing-outcomes"},
 		{name: "ambiguous-outcomes", second: "<failure/>", wantError: "ambiguous Bun JUnit outcomes"},
 		{name: "ambiguous-failure-ownership", first: `<failure message="one"/>`, second: `<failure message="two"/>`, wantError: "ambiguous Bun JUnit failure detail"},
-		{name: "completed-outcomes-prove-ownership", second: "<failure/>", complete: true},
+		{name: "completed-outcomes-prove-ownership", second: "<failure/>", completed: 2},
+		{name: "completed-failure-proves-remaining-pass", second: "<failure/>", completed: 1},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			session := engine.New()
@@ -717,9 +718,17 @@ func TestReconcileAnonymousAndExplicitUnnamedParents(t *testing.T) {
 				`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"same","url":"/PROJECT/anonymous.test.ts","line":5}}`,
 				`{"method":"TestReporter.found","params":{"id":3,"name":"(unnamed)","type":"describe","url":"/PROJECT/anonymous.test.ts","line":3}}`,
 				`{"method":"TestReporter.found","params":{"id":4,"parentId":3,"name":"same","url":"/PROJECT/anonymous.test.ts","line":5}}`)
-			if scenario.complete {
+			if scenario.completed > 0 {
 				feed(t, p, now,
-					`{"method":"TestReporter.end","params":{"id":2,"status":"fail"}}`,
+					`{"method":"TestReporter.start","params":{"id":2}}`,
+					`{"method":"LifecycleReporter.error","params":{"message":"original live detail"}}`)
+				feed(t, p, now.Add(125*time.Millisecond),
+					`{"method":"TestReporter.end","params":{"id":2,"status":"fail"}}`)
+			}
+			if scenario.completed > 1 {
+				feed(t, p, now,
+					`{"method":"TestReporter.start","params":{"id":4}}`)
+				feed(t, p, now.Add(250*time.Millisecond),
 					`{"method":"TestReporter.end","params":{"id":4,"status":"pass"}}`)
 			}
 			report := `<testsuites><testsuite file="anonymous.test.ts"><testcase name="same" line="5">` + scenario.first +
@@ -743,12 +752,84 @@ func TestReconcileAnonymousAndExplicitUnnamedParents(t *testing.T) {
 				parent := childIdentity("bun:anonymous.test.ts", "suite", "(unnamed)", line, 1)
 				id := childIdentity(parent, "test", "same", 5, 1)
 				want := event.StatusPass
-				if scenario.complete && i == 0 {
+				if scenario.completed > 0 && i == 0 {
 					want = event.StatusFail
 				}
-				if node := session.Get(id); node == nil || node.ParentID != parent || node.Status != want {
+				node := session.Get(id)
+				if node == nil || node.ParentID != parent || node.Status != want {
 					t.Fatalf("anonymous/explicit parent identity changed: %+v", node)
 				}
+				duration := int64(0)
+				if i < scenario.completed {
+					duration = int64(125 * (i + 1))
+				}
+				if node.DurationMs != duration {
+					t.Fatalf("anonymous/explicit duration=%d, want %d", node.DurationMs, duration)
+				}
+				if want == event.StatusFail && (node.Failure == nil || node.Failure.Message != "original live detail") {
+					t.Fatalf("replaced completed failure detail: %+v", node.Failure)
+				}
+			}
+		})
+	}
+}
+
+func TestReconcileEquivalentAncestriesAtNativeScale(t *testing.T) {
+	for _, complete := range []bool{false, true} {
+		t.Run(fmt.Sprintf("complete=%v", complete), func(t *testing.T) {
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", rec.emit)
+			enterFile(t, p, "/PROJECT/equivalent.test.ts")
+			now := time.Unix(100, 0)
+			const count = 2400
+			for n := range count {
+				suiteID, testID := n*2+1, n*2+2
+				feed(t, p, now,
+					fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/equivalent.test.ts","line":2}}`, suiteID),
+					fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"same","url":"/PROJECT/equivalent.test.ts","line":5}}`, testID, suiteID),
+					fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, testID))
+				if complete {
+					feed(t, p, now.Add(125*time.Millisecond),
+						fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":"pass"}}`, testID))
+				}
+			}
+			// Anonymous and explicitly named "(unnamed)" suites have the same
+			// inspector ancestry but split into two paths in the native report.
+			var report strings.Builder
+			report.WriteString(`<testsuites><testsuite file="equivalent.test.ts">`)
+			for n := range count {
+				if n == count/2 {
+					report.WriteString(`<testsuite name="(unnamed)">`)
+				}
+				report.WriteString(`<testcase name="same" line="5" time="0.900"/>`)
+			}
+			report.WriteString(`</testsuite></testsuite></testsuites>`)
+			if err := p.reconcile([]byte(report.String())); err != nil {
+				t.Fatal(err)
+			}
+			finished := make(map[string]int, count)
+			for _, e := range rec.events {
+				if e.Type == event.TypeNodeFinished {
+					finished[e.NodeID]++
+				}
+			}
+			for n := range count {
+				parent := childIdentity("bun:equivalent.test.ts", "suite", "(unnamed)", 2, n+1)
+				id := childIdentity(parent, "test", "same", 5, 1)
+				result, ok := p.terminal[id]
+				duration := int64(0)
+				if complete {
+					duration = 125
+				}
+				if !ok || result.Status != event.StatusPass || result.DurationMs != duration || result.Failure != nil {
+					t.Fatalf("wrong equivalent declaration outcome for %s: %+v", id, result)
+				}
+				if finished[id] != 1 {
+					t.Fatalf("equivalent declaration %s emitted %d terminal events", id, finished[id])
+				}
+			}
+			if p.running() || p.unresolved() {
+				t.Fatal("equivalent ancestry repair left unfinished declarations")
 			}
 		})
 	}
@@ -848,30 +929,49 @@ func TestReconcileNativeControlFileAttributes(t *testing.T) {
 }
 
 func TestReconcileUnnamedScopesRespectDistinctParentConstraints(t *testing.T) {
-	session := engine.New()
-	p := newRunParser("/PROJECT", session.Apply)
-	enterFile(t, p, "/PROJECT/parents.test.ts")
-	feed(t, p, time.Unix(100, 0),
-		`{"method":"TestReporter.found","params":{"id":1,"name":"(unnamed)","type":"describe","url":"/PROJECT/parents.test.ts","line":2}}`,
-		`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"same","url":"/PROJECT/parents.test.ts","line":8}}`,
-		`{"method":"TestReporter.found","params":{"id":3,"parentId":1,"name":"(unnamed)","type":"describe","url":"/PROJECT/parents.test.ts","line":3}}`,
-		`{"method":"TestReporter.found","params":{"id":4,"parentId":3,"name":"same","url":"/PROJECT/parents.test.ts","line":8}}`)
-	report := `<testsuites><testsuite file="parents.test.ts"><testsuite name="(unnamed)">
-		<testcase name="same" line="8"><failure message="outer failure"/></testcase>
-		<testsuite name="(unnamed)"><testcase name="same" line="8"/></testsuite>
-	</testsuite></testsuite></testsuites>`
-	if err := p.reconcile([]byte(report)); err != nil {
-		t.Fatal(err)
-	}
-	outer := childIdentity("bun:parents.test.ts", "suite", "(unnamed)", 2, 1)
-	inner := childIdentity(outer, "suite", "(unnamed)", 3, 1)
-	failed := session.Get(childIdentity(outer, "test", "same", 8, 1))
-	passed := session.Get(childIdentity(inner, "test", "same", 8, 1))
-	if failed == nil || failed.Status != event.StatusFail || failed.Failure == nil || failed.Failure.Message != "outer failure" {
-		t.Fatalf("explicit outer parent lost proven failure ownership: %+v", failed)
-	}
-	if passed == nil || passed.Status != event.StatusPass || passed.ParentID != inner {
-		t.Fatalf("nested explicit parent received another parent's failure: %+v", passed)
+	for _, failOuter := range []bool{true, false} {
+		t.Run(fmt.Sprintf("fail-outer=%v", failOuter), func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/parents.test.ts")
+			feed(t, p, time.Unix(100, 0),
+				`{"method":"TestReporter.found","params":{"id":1,"name":"(unnamed)","type":"describe","url":"/PROJECT/parents.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"same","url":"/PROJECT/parents.test.ts","line":8}}`,
+				`{"method":"TestReporter.found","params":{"id":3,"parentId":1,"name":"(unnamed)","type":"describe","url":"/PROJECT/parents.test.ts","line":3}}`,
+				`{"method":"TestReporter.found","params":{"id":4,"parentId":3,"name":"same","url":"/PROJECT/parents.test.ts","line":8}}`)
+			outerDetail, innerDetail := "", ""
+			if failOuter {
+				outerDetail = `<failure message="outer failure"/>`
+			} else {
+				innerDetail = `<failure message="inner failure"/>`
+			}
+			report := `<testsuites><testsuite file="parents.test.ts"><testsuite name="(unnamed)">
+				<testcase name="same" line="8" time="0.125">` + outerDetail + `</testcase>
+				<testsuite name="(unnamed)"><testcase name="same" line="8" time="0.250">` + innerDetail + `</testcase></testsuite>
+			</testsuite></testsuite></testsuites>`
+			if err := p.reconcile([]byte(report)); err != nil {
+				t.Fatal(err)
+			}
+			outer := childIdentity("bun:parents.test.ts", "suite", "(unnamed)", 2, 1)
+			inner := childIdentity(outer, "suite", "(unnamed)", 3, 1)
+			for i, parent := range []string{outer, inner} {
+				want := event.StatusPass
+				message := "inner failure"
+				if i == 0 {
+					message = "outer failure"
+				}
+				if (i == 0) == failOuter {
+					want = event.StatusFail
+				}
+				node := session.Get(childIdentity(parent, "test", "same", 8, 1))
+				if node == nil || node.Status != want || node.ParentID != parent || node.DurationMs != int64(125*(i+1)) {
+					t.Fatalf("distinct parent lost proven outcome: %+v", node)
+				}
+				if want == event.StatusFail && (node.Failure == nil || node.Failure.Message != message) {
+					t.Fatalf("distinct parent lost proven failure detail: %+v", node.Failure)
+				}
+			}
+		})
 	}
 }
 

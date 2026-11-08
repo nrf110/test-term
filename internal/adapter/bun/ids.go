@@ -8,7 +8,8 @@ import (
 	"strings"
 )
 
-const runtimeID = "bun:<bun>"
+// File identities use relative paths, which can never start with a slash.
+const runtimeID = "bun:/runtime"
 
 // fileIdentity normalizes file URLs and path aliases before computing the stable
 // project-relative identity. Existing symlinks are resolved for both operands so

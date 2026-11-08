@@ -100,6 +100,9 @@ func TestDetectBunScriptPropertyCase(t *testing.T) {
 		{"uppercase before lowercase", `{"SCRIPTS":{"example":"bun test"},"scripts":{"test":"vitest --run"}}`, false},
 		{"unrelated uppercase type", `{"scripts":{"test":"bun test"},"SCRIPTS":42}`, true},
 		{"lowercase remains independent", `{"SCRIPTS":{"test":"vitest --run"},"scripts":{"test":"bun test"}}`, true},
+		{"unrelated numeric script", `{"scripts":{"test":"bun test","build":42}}`, true},
+		{"unrelated object script", `{"scripts":{"test":"bun test","build":{"command":"vite"}}}`, true},
+		{"non-string scripts are not evidence", `{"scripts":{"test":42,"build":["bun test"]}}`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -369,6 +372,20 @@ func TestDiscoverBunErrorsAndEmpty(t *testing.T) {
 	writeBunFiles(t, root, map[string]string{"bunfig.toml": "[test]\nroot = 'missing'\n"})
 	if err := New().Discover(context.Background(), root, func(event.Event) {}); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing configured root error = %v", err)
+	}
+}
+
+func TestDiscoverBunDanglingConfiguredRoot(t *testing.T) {
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{"bunfig.toml": "[test]\nroot = 'missing-link'\n"})
+	if err := os.Symlink(filepath.Join(root, "not-created"), filepath.Join(root, "missing-link")); err != nil {
+		t.Fatal(err)
+	}
+	err := New().Discover(context.Background(), root, func(event.Event) {
+		t.Error("invalid configured root emitted a node")
+	})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dangling configured root error = %v", err)
 	}
 }
 

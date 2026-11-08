@@ -169,6 +169,58 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "parameter shaped heredoc delimiter remains literal",
+			command: "cat <<''${x:-END HELP}\n${x:-END\nbun test\n${x:-END HELP}\nvitest --run",
+		},
+		{
+			name:    "literal command after parameter shaped heredoc delimiter",
+			command: "cat <<''${x:-END HELP}\n${x:-END\nbun test\n${x:-END HELP}\nbun test",
+			want:    true,
+		},
+		{
+			name:    "nested parameter shaped heredoc delimiter remains literal",
+			command: "cat <<''${x:-${y:-END HELP}}\n${x:-${y:-END\nbun test\n${x:-${y:-END HELP}}\nvitest --run",
+		},
+		{
+			name:    "literal command after nested parameter shaped delimiter",
+			command: "cat <<''${x:-${y:-END HELP}}\npayload\n${x:-${y:-END HELP}}\nbun test",
+			want:    true,
+		},
+		{
+			name:    "continued dollar preserves parameter shaped delimiter",
+			command: "cat <<''$\\\n{x:-END HELP}\n${x:-END\nbun test\n${x:-END HELP}\nvitest --run",
+		},
+		{
+			name:    "literal command after continued parameter shaped delimiter",
+			command: "cat <<''$\\\n{x:-END HELP}\npayload\n${x:-END HELP}\nprintf ready &\\\n& bun test",
+			want:    true,
+		},
+		{
+			name:    "single quoted parameter shaped delimiter remains literal",
+			command: "cat <<'${x:-END HELP}'\n${x:-END\nbun test\n${x:-END HELP}\nvitest --run",
+		},
+		{
+			name:    "literal command after double quoted parameter shaped delimiter",
+			command: "cat <<\"${x:-END HELP}\"\npayload\n${x:-END HELP}\nbun test",
+			want:    true,
+		},
+		{
+			name:    "parameter shaped delimiter with nested quotes stays opaque",
+			command: "cat <<''${x:-\"END HELP\"}\n${x:-END\nbun test\n${x:-\"END HELP\"}\nvitest --run",
+		},
+		{
+			name:    "parameter shaped delimiter with escaped close stays opaque",
+			command: "cat <<''${x:-END\\} HELP}\n${x:-END}\nbun test\n${x:-END\\} HELP}\nvitest --run",
+		},
+		{
+			name:    "parameter shaped delimiter with unsupported nested command stays opaque",
+			command: "cat <<''${x:-$(cat <<INNER)}\n${x:-$\nbun test\n${x:-$(cat <<INNER)}\nvitest --run",
+		},
+		{
+			name:    "unterminated parameter shaped delimiter stays opaque",
+			command: "cat <<''${x:-END HELP\n${x:-END\nbun test\nvitest --run",
+		},
+		{
 			name:    "ANSI quoted delimiter does not include dollar prefix",
 			command: "cat <<$'EOF'\n$EOF\nbun test\nEOF\nvitest --run",
 		},

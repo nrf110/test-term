@@ -133,14 +133,15 @@ type junitLineage struct {
 }
 
 type junitCaseGroup struct {
-	cases   []*reportCase
-	records []*testRecord
-	paths   int
+	cases      []*reportCase
+	records    []*testRecord
+	paths      int
+	equivalent bool
 }
 
 // Only declarations admitting multiple report paths connect ancestry buckets.
 // Named A/B duplicates stay independent even when their file/name/line coincide;
-// optional unnamed interpretations keep their full overlapping assignment graph.
+// equivalent candidate sets need no graph even when several paths overlap.
 func partitionJUnitCases(group []*reportCase, records []*testRecord, ancestry map[*testRecord]junitLineage, index *junitAncestryIndex) []junitCaseGroup {
 	paths := make(map[int]int)
 	for _, c := range group {
@@ -149,7 +150,7 @@ func partitionJUnitCases(group []*reportCase, records []*testRecord, ancestry ma
 		}
 	}
 	if len(paths) == 1 {
-		return []junitCaseGroup{{cases: group, records: records, paths: 1}}
+		return []junitCaseGroup{{cases: group, records: records, paths: 1, equivalent: true}}
 	}
 	parents := make([]int, len(paths))
 	for i := range parents {
@@ -162,7 +163,7 @@ func partitionJUnitCases(group []*reportCase, records []*testRecord, ancestry ma
 		}
 		return i
 	}
-	recordPaths := make([]int, len(records))
+	recordPaths := make([]struct{ first, count int }, len(records))
 	for i, record := range records {
 		first := -1
 		for _, path := range index.matching(ancestry[record].path) {
@@ -170,25 +171,31 @@ func partitionJUnitCases(group []*reportCase, records []*testRecord, ancestry ma
 			if !ok {
 				continue
 			}
+			recordPaths[i].count++
 			if first < 0 {
 				first = bucket
 			} else {
 				parents[root(bucket)] = root(first)
 			}
 		}
-		recordPaths[i] = first
+		recordPaths[i].first = first
 	}
 	groups := make([]junitCaseGroup, len(paths))
 	for _, bucket := range paths {
-		groups[root(bucket)].paths++
+		part := &groups[root(bucket)]
+		part.paths++
+		part.equivalent = true
 	}
 	for _, c := range group {
 		part := &groups[root(paths[c.parent.ancestry])]
 		part.cases = append(part.cases, c)
 	}
 	for i, record := range records {
-		part := &groups[root(recordPaths[i])]
+		part := &groups[root(recordPaths[i].first)]
 		part.records = append(part.records, record)
+		if recordPaths[i].count != part.paths {
+			part.equivalent = false
+		}
 	}
 	return groups
 }
@@ -331,8 +338,8 @@ func (p *runParser) reconcile(data []byte) error {
 				group[0].record = records[0]
 				continue
 			}
-			if partition.paths == 1 {
-				if err := assignSamePathJUnitCases(key, group, records, p.terminal, activeByStable); err != nil {
+			if partition.equivalent {
+				if err := assignEquivalentJUnitCases(key, group, records, p.terminal, activeByStable); err != nil {
 					return err
 				}
 				continue
@@ -645,10 +652,10 @@ func (c junitCase) status() event.Status {
 	return event.StatusPass
 }
 
-// Ordinary test.each duplicates all share a report ancestry. Every admitted
-// declaration can own any row, so status queues prove outcomes in linear space
-// and time; an assignment graph would add no identity information.
-func assignSamePathJUnitCases(key declarationKey, group []*reportCase, records []*testRecord, terminal map[string]event.Event, active map[string]*execution) error {
+// When every declaration admits every report path, status queues prove outcomes
+// in linear space and time. This includes ordinary test.each duplicates and
+// equivalent optional-unnamed ancestries; a graph adds no identity information.
+func assignEquivalentJUnitCases(key declarationKey, group []*reportCase, records []*testRecord, terminal map[string]event.Event, active map[string]*execution) error {
 	byStatus := make(map[event.Status][]*reportCase)
 	for _, c := range group {
 		byStatus[c.status] = append(byStatus[c.status], c)

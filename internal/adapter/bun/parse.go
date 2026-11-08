@@ -447,7 +447,9 @@ func (p *runParser) errorDetail(params json.RawMessage) (event.Failure, error) {
 			failure.Message += message
 		}
 	}
-	for _, source := range detail.SourceLines {
+	// Bun sends the failing line first, followed by its preceding source lines.
+	for i := len(detail.SourceLines) - 1; i >= 0; i-- {
+		source := detail.SourceLines[i]
 		if strings.TrimSpace(source) != "" {
 			failure.Message += "\n" + source
 		}

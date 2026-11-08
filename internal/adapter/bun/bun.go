@@ -98,12 +98,13 @@ func packageRunsBunTests(root string) bool {
 	if json.Unmarshal(contents, &pkg) != nil {
 		return false
 	}
-	var scripts map[string]string
+	var scripts map[string]json.RawMessage
 	if json.Unmarshal(pkg["scripts"], &scripts) != nil {
 		return false
 	}
-	for _, command := range scripts {
-		if runsBunTests(command) {
+	for _, value := range scripts {
+		var command string
+		if json.Unmarshal(value, &command) == nil && runsBunTests(command) {
 			return true
 		}
 	}
@@ -152,9 +153,11 @@ func walkTestFiles(ctx context.Context, root string, visit func(string) error) e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if canonical, err := filepath.EvalSymlinks(root); err == nil {
-		root = canonical
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return err
 	}
+	root = canonical
 	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()

@@ -350,6 +350,29 @@ func TestParserErrorFramesAndExpectedFailure(t *testing.T) {
 	}
 }
 
+func TestParserSourcePreviewInSourceOrder(t *testing.T) {
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/preview.test.ts")
+	feed(t, p, time.Now(),
+		`{"method":"TestReporter.found","params":{"id":1,"name":"preview","line":1,"url":"/PROJECT/preview.test.ts"}}`,
+		`{"method":"TestReporter.start","params":{"id":1}}`,
+		`{"method":"LifecycleReporter.error","params":{"name":"Error","message":"preview failure","sourceLines":[" throw Error('preview failure');"," const value = 1;","test('preview',()=>{"]}}`,
+		`{"method":"TestReporter.end","params":{"id":1,"status":"fail"}}`)
+	failure := rec.last(t, event.TypeNodeFinished, "bun:preview.test.ts::test:preview@1#1").Failure
+	if failure == nil {
+		t.Fatal("missing failure preview")
+	}
+	previous := -1
+	for _, line := range []string{"test('preview',()=>{", " const value = 1;", " throw Error('preview failure');"} {
+		position := strings.Index(failure.Message, line)
+		if position <= previous {
+			t.Fatalf("source preview is missing or reversed at %q: %s", line, failure.Message)
+		}
+		previous = position
+	}
+}
+
 func TestParserEmptyNativeErrors(t *testing.T) {
 	for _, source := range []string{`["throw \"\""]`, `[]`} {
 		t.Run(source, func(t *testing.T) {

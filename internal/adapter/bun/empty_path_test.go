@@ -153,3 +153,34 @@ func TestRealBunRawFilePrefixedFilename(t *testing.T) {
 		selection.NodeIDs = []string{n.ID}
 	}
 }
+
+func TestRealBunRuntimeDiagnosticKeepsSymlinkedFile(t *testing.T) {
+	requireBun(t)
+	dir := t.TempDir()
+	writeBunFiles(t, dir, map[string]string{
+		"<bun>": `import {test} from "bun:test"; test("example",()=>{}); throw Error("setup failure");`,
+	})
+	if err := os.Symlink(filepath.Join(dir, "<bun>"), filepath.Join(dir, "entry.test.ts")); err != nil {
+		t.Fatal(err)
+	}
+	a := New()
+	s := engine.New()
+	ctx := runContext(t)
+	if err := a.Discover(ctx, dir, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Run(ctx, dir, adapter.Selection{}, s.Apply); err == nil {
+		t.Fatal("setup failure was not returned")
+	}
+	file := s.Get("bun:<bun>")
+	diagnostic := s.Get(runtimeID)
+	if file == nil || file.Kind != event.KindFile || len(file.Children) != 1 || file.Children[0].Name != "example" {
+		t.Fatalf("setup diagnostic replaced the runnable file: %+v", file)
+	}
+	if diagnostic == nil || diagnostic.Kind != event.KindTest || diagnostic.ParentID != "" || diagnostic.Status != event.StatusError || len(diagnostic.Children) != 0 {
+		t.Fatalf("runtime error lost its independent node: %+v", diagnostic)
+	}
+	if summary := s.Summary(); summary.Errored != 1 {
+		t.Fatalf("runtime error disappeared from summary: %+v", summary)
+	}
+}

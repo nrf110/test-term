@@ -103,23 +103,27 @@ components. Backslash-newline continuations can join `&&` and `||` command
 prefixes. ANSI-C delimiter escapes shared by Bash 3.2 and newer are decoded;
 locale-translated delimiters and version-dependent Unicode or control-escape forms
 conservatively provide no script evidence.
-Executable JSX expressions, constrained TSX generic arrows, TypeScript angle and
-non-null assertions, optional and generic `require` calls, BOM-prefixed imports,
+Executable JSX expressions, constrained TSX generic arrows, TypeScript angle,
+non-null and compound type assertions, optional and generic `require` calls
+(including nested type-parameter defaults and mapped types), BOM-prefixed imports,
 escaped module specifiers, quoted namespace exports, and generic dynamic import
 options are recognized using the source file's lexical mode. Bun-accepted legacy
 escapes are recognized in strict and module sources as well as CommonJS.
 JSX and template expression containers preserve argument boundaries. Type-argument
 lookahead is shared across call matching instead of repeatedly scanning comparison
 suffixes. Regular expressions remain distinct from division after ASI declarations,
-TypeScript interface/enum declarations, `for await` loops, class static blocks,
-conditionals, catch blocks, and member calls. Unicode line endings, JSX whitespace,
-and trailing-comma calls are honored. Parameter defaults remain opaque, while
-genuine command prefixes after them still count.
+TypeScript aliases, generic interface/class declarations, typed function declarations,
+restricted statements, `for await` loops, class static blocks, conditionals, catch
+blocks, and member calls, including private members. Unicode line endings, JSX
+whitespace, and trailing-comma calls are honored. Parameter defaults remain opaque,
+while genuine command prefixes after them still count.
 
 Discovery lists test files without executing them and honors the case-sensitive
 `scripts` property in `package.json` and `[test].root` keys in `bunfig.toml`,
-matching Bun's handling of unknown keys. Relative `test.root` values resolve from
-the physical project directory, including projects opened through symlinks.
+matching Bun's handling of unknown keys. Non-string script entries do not suppress
+valid native-test commands in other entries. Relative `test.root` values resolve
+from the physical project directory, including projects opened through symlinks;
+missing or dangling configured roots produce discovery errors.
 Suites and cases populate live during execution, including nested describes,
 skipped tests, and repeated `test.each` cases. Bun's configuration and preloads
 remain in effect.
@@ -130,8 +134,9 @@ repair missing terminal events when live declarations establish their identities
 Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
 duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
-Duplicates under disjoint report ancestries reconcile independently; only
-overlapping ancestry interpretations require cross-parent assignment.
+Duplicates under disjoint report ancestries reconcile independently. Equivalent
+candidate sets use status queues even across overlapping ancestry interpretations;
+only genuinely constrained overlaps require cross-parent assignment.
 Anonymous describes and nesting beyond the native report's 64-scope ancestry
 window retain their full live hierarchy during reconciliation.
 Ancestry components remain distinct even when suite names contain NUL characters.
@@ -156,8 +161,9 @@ not the helper source file or an exact test-name filter. Successful zero-case ru
 remain successful even when Bun writes no report.
 
 Missing Bun, incompatible inspector capabilities, and execution/reporting errors
-appear as a **Bun runtime** error node. Concurrent errors without an inspector test
-ID are labeled as shared context rather than attributed to an arbitrary test.
+appear as a **Bun runtime** error node, independently of real runnable filenames.
+Concurrent errors without an inspector test ID are labeled as shared context rather
+than attributed to an arbitrary test. Source previews are shown in source order.
 Ambiguous frame locations stay in labeled context text, not editor jump targets.
 Only uniquely attributed user frames override declaration source locations.
 Empty exception names/messages are accepted as native error details; active tests

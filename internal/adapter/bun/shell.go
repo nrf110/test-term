@@ -292,13 +292,17 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 				// where its body ends from the untranslated source spelling.
 				return doc, start, false
 			}
-			if start < len(source) && source[start] == '(' {
-				end, ok := shellOpaque(source, start+1, ')')
+			if start < len(source) && (source[start] == '(' || source[start] == '{') {
+				close := byte(')')
+				if source[start] == '{' {
+					close = '}'
+				}
+				end, ok := shellOpaque(source, start+1, close)
 				if !ok || strings.ContainsAny(source[start:end], "'\"`\\") {
 					return doc, end, false
 				}
-				// Heredoc delimiters do not perform command substitution.
-				// Keep this entire token, including its spaces and parentheses.
+				// Heredoc delimiters do not perform command or parameter expansion.
+				// Keep this entire token, including spaces and nested delimiters.
 				// More complex quoting is rejected rather than guessed.
 				delimiter.WriteByte('$')
 				delimiter.WriteString(source[start:end])
