@@ -391,6 +391,37 @@ func TestParserEmptyNativeErrors(t *testing.T) {
 	}
 }
 
+func TestParserConcurrentFramesDoNotChooseAnotherTestsSource(t *testing.T) {
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/concurrent.test.ts")
+	feed(t, p, time.Now(),
+		`{"method":"TestReporter.found","params":{"id":1,"name":"one","line":2,"url":"/PROJECT/concurrent.test.ts"}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"name":"two","line":6,"url":"/PROJECT/concurrent.test.ts"}}`,
+		`{"method":"TestReporter.start","params":{"id":1}}`,
+		`{"method":"TestReporter.start","params":{"id":2}}`,
+		`{"method":"LifecycleReporter.error","params":{"message":"one failed","urls":["/PROJECT/concurrent.test.ts"],"lineColumns":[4,8]}}`,
+		`{"method":"TestReporter.end","params":{"id":1,"status":"fail"}}`,
+		`{"method":"LifecycleReporter.error","params":{"message":"two failed","urls":["/PROJECT/concurrent.test.ts"],"lineColumns":[8,8]}}`,
+		`{"method":"TestReporter.end","params":{"id":2,"status":"fail"}}`)
+	one := "bun:concurrent.test.ts::test:one@2#1"
+	two := "bun:concurrent.test.ts::test:two@6#1"
+	if loc := p.locs[one]; loc.Line != 2 {
+		t.Fatalf("shared context replaced declaration location: %+v", loc)
+	}
+	if loc := p.locs[two]; loc.Line != 8 || loc.Col != 8 {
+		t.Fatalf("shared context overrode uniquely attributed assertion: %+v", loc)
+	}
+	if failure := rec.last(t, event.TypeNodeFinished, one).Failure; failure == nil || len(failure.Frames) != 0 {
+		t.Fatalf("shared frames became authoritative editor targets: %+v", failure)
+	}
+	failure := rec.last(t, event.TypeNodeFinished, two).Failure
+	want := []event.Frame{{File: "/PROJECT/concurrent.test.ts", Line: 8, Col: 8}}
+	if failure == nil || !reflect.DeepEqual(failure.Frames, want) || !strings.Contains(failure.Message, "Concurrent Bun error context") || !strings.Contains(failure.Message, "/PROJECT/concurrent.test.ts:4:8") || !strings.Contains(failure.Message, "two failed") {
+		t.Fatalf("source attribution lost labeled shared context: %+v", failure)
+	}
+}
+
 func TestParserConcurrentErrorContextAndRetryReset(t *testing.T) {
 	var rec parserRecorder
 	p := newRunParser("/PROJECT", rec.emit)

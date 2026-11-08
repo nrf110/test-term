@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/nrf110/test-term/internal/event"
@@ -37,9 +38,10 @@ type declarationKey struct {
 }
 
 type reportSuite struct {
-	file   string
-	name   string
-	parent *reportSuite
+	file     string
+	name     string
+	parent   *reportSuite
+	ancestry int
 }
 type reportCase struct {
 	junitCase
@@ -47,6 +49,148 @@ type reportCase struct {
 	status   event.Status
 	record   *testRecord
 	preserve bool
+}
+
+// Intern complete paths as parent/name pairs, not joined strings: native titles
+// can contain every delimiter, including NUL. Repeated declarations and merged
+// report suites then share one ancestry lookup.
+type junitAncestryComponent struct {
+	parent int
+	name   string
+}
+
+type junitAncestryNode struct {
+	junitAncestryComponent
+	optional bool
+}
+
+type junitAncestryIndex struct {
+	components map[junitAncestryComponent]int
+	nodes      []junitAncestryNode
+	matches    map[int][]int
+}
+
+func newJUnitAncestryIndex() *junitAncestryIndex {
+	return &junitAncestryIndex{
+		components: make(map[junitAncestryComponent]int),
+		nodes:      []junitAncestryNode{{}},
+		matches:    make(map[int][]int),
+	}
+}
+
+func (index *junitAncestryIndex) intern(parent int, name string) int {
+	component := junitAncestryComponent{parent, name}
+	if id, ok := index.components[component]; ok {
+		return id
+	}
+	id := len(index.nodes)
+	index.components[component] = id
+	index.nodes = append(index.nodes, junitAncestryNode{
+		junitAncestryComponent: component,
+		optional:               name == "(unnamed)" || index.nodes[parent].optional,
+	})
+	return id
+}
+
+func (index *junitAncestryIndex) matching(path int) []int {
+	if matches, ok := index.matches[path]; ok {
+		return matches
+	}
+	if !index.nodes[path].optional {
+		index.matches[path] = []int{path}
+		return index.matches[path]
+	}
+	var names []string
+	for current := path; current != 0; current = index.nodes[current].parent {
+		names = append(names, index.nodes[current].name)
+	}
+	slices.Reverse(names)
+	// An inspector "(unnamed)" scope may be present or omitted in XML.
+	// Traverse only interned paths, coalescing equivalent interpretations.
+	states := []int{0}
+	for _, name := range names {
+		next := make(map[int]struct{}, len(states))
+		for _, parent := range states {
+			if name == "(unnamed)" {
+				next[parent] = struct{}{}
+			}
+			if child, ok := index.components[junitAncestryComponent{parent, name}]; ok {
+				next[child] = struct{}{}
+			}
+		}
+		states = states[:0]
+		for child := range next {
+			states = append(states, child)
+		}
+	}
+	index.matches[path] = states
+	return states
+}
+
+type junitLineage struct {
+	root *testRecord
+	path int
+}
+
+type junitCaseGroup struct {
+	cases   []*reportCase
+	records []*testRecord
+	paths   int
+}
+
+// Only declarations admitting multiple report paths connect ancestry buckets.
+// Named A/B duplicates stay independent even when their file/name/line coincide;
+// optional unnamed interpretations keep their full overlapping assignment graph.
+func partitionJUnitCases(group []*reportCase, records []*testRecord, ancestry map[*testRecord]junitLineage, index *junitAncestryIndex) []junitCaseGroup {
+	paths := make(map[int]int)
+	for _, c := range group {
+		if _, ok := paths[c.parent.ancestry]; !ok {
+			paths[c.parent.ancestry] = len(paths)
+		}
+	}
+	if len(paths) == 1 {
+		return []junitCaseGroup{{cases: group, records: records, paths: 1}}
+	}
+	parents := make([]int, len(paths))
+	for i := range parents {
+		parents[i] = i
+	}
+	root := func(i int) int {
+		for parents[i] != i {
+			parents[i] = parents[parents[i]]
+			i = parents[i]
+		}
+		return i
+	}
+	recordPaths := make([]int, len(records))
+	for i, record := range records {
+		first := -1
+		for _, path := range index.matching(ancestry[record].path) {
+			bucket, ok := paths[path]
+			if !ok {
+				continue
+			}
+			if first < 0 {
+				first = bucket
+			} else {
+				parents[root(bucket)] = root(first)
+			}
+		}
+		recordPaths[i] = first
+	}
+	groups := make([]junitCaseGroup, len(paths))
+	for _, bucket := range paths {
+		groups[root(bucket)].paths++
+	}
+	for _, c := range group {
+		part := &groups[root(paths[c.parent.ancestry])]
+		part.cases = append(part.cases, c)
+	}
+	for i, record := range records {
+		part := &groups[root(recordPaths[i])]
+		part.records = append(part.records, record)
+	}
+	return groups
 }
 
 // Bun can lose trailing inspector messages, complete duplicate cases out of
@@ -66,6 +210,7 @@ func (p *runParser) reconcile(data []byte) error {
 			restoreJUnitSuite(&report.Suites[i])
 		}
 	}
+	index := newJUnitAncestryIndex()
 	var cases []*reportCase
 	var walk func(junitSuite, *reportSuite) error
 	walk = func(suite junitSuite, parent *reportSuite) error {
@@ -82,6 +227,9 @@ func (p *runParser) reconcile(data []byte) error {
 			return err
 		}
 		node := &reportSuite{file: abs, name: suite.Name, parent: parent}
+		if parent != nil {
+			node.ancestry = index.intern(parent.ancestry, node.name)
+		}
 		for _, c := range suite.Cases {
 			if c.Time < 0 || math.IsNaN(c.Time) || math.IsInf(c.Time, 0) {
 				return fmt.Errorf("invalid duration for Bun test %q", c.Name)
@@ -103,17 +251,19 @@ func (p *runParser) reconcile(data []byte) error {
 
 	// Live declarations already carry native entrypoint ownership. The final
 	// report repairs missing results, never guesses ownership from merged suites.
-	type lineage struct {
-		root  *testRecord
-		names []string
-	}
-	ancestry := map[*testRecord]lineage{}
+	ancestry := map[*testRecord]junitLineage{}
 	for _, record := range p.declarations {
 		root, names := p.declarationAncestry(record)
 		if root == nil {
 			continue
 		}
-		ancestry[record] = lineage{root, names}
+		path := 0
+		for _, name := range names {
+			if name != "" {
+				path = index.intern(path, name)
+			}
+		}
+		ancestry[record] = junitLineage{root, path}
 	}
 	if err := p.resolve(); err != nil {
 		return err
@@ -128,10 +278,15 @@ func (p *runParser) reconcile(data []byte) error {
 		}
 	}
 	reported := map[declarationKey][]*reportCase{}
+	reportPaths := map[declarationKey]map[int]bool{}
 	live := map[declarationKey][]*testRecord{}
 	for _, c := range cases {
 		key := declarationKey{file: c.parent.file, name: c.Name, line: c.Line}
 		reported[key] = append(reported[key], c)
+		if reportPaths[key] == nil {
+			reportPaths[key] = make(map[int]bool)
+		}
+		reportPaths[key][c.parent.ancestry] = true
 	}
 	reportFiles := make(map[string]string)
 	for _, record := range p.declarations {
@@ -152,98 +307,102 @@ func (p *runParser) reconcile(data []byte) error {
 			reportFiles[lineage.root.runnable] = file
 		}
 		key := declarationKey{file: file, name: nativeJUnitName(record.found.Name), line: record.found.Line}
-		for _, c := range reported[key] {
-			if matchesJUnitAncestry(lineage.names, c.parent) {
+		for _, path := range index.matching(lineage.path) {
+			if reportPaths[key][path] {
 				live[key] = append(live[key], record)
 				break
 			}
 		}
 	}
-	for key, group := range reported {
-		records := live[key]
-		if len(group) != len(records) {
-			return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: report has %d cases but inspector has %d matching declarations", key.name, key.file, len(group), len(records))
+	for key, allCases := range reported {
+		allRecords := live[key]
+		if len(allCases) != len(allRecords) {
+			return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: report has %d cases but inspector has %d matching declarations", key.name, key.file, len(allCases), len(allRecords))
 		}
-		if len(group) == 1 {
-			group[0].record = records[0]
-			continue
-		}
-		samePath := true
-		for _, c := range group[1:] {
-			if !sameJUnitAncestry(c.parent, group[0].parent) {
-				samePath = false
-				break
+		for _, partition := range partitionJUnitCases(allCases, allRecords, ancestry, index) {
+			group, records := partition.cases, partition.records
+			if len(group) != len(records) {
+				return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: distinct live parents cannot own the reported cases", key.name, key.file)
 			}
-		}
-		if samePath {
-			if err := assignSamePathJUnitCases(key, group, records, p.terminal, activeByStable); err != nil {
-				return err
+			if len(group) == 0 {
+				continue
 			}
-			continue
-		}
-		candidates := make([][]int, len(group))
-		for i, c := range group {
+			if len(group) == 1 {
+				group[0].record = records[0]
+				continue
+			}
+			if partition.paths == 1 {
+				if err := assignSamePathJUnitCases(key, group, records, p.terminal, activeByStable); err != nil {
+					return err
+				}
+				continue
+			}
+			candidates := make([][]int, len(group))
+			byPath := make(map[int][]int)
 			for j, record := range records {
-				if matchesJUnitAncestry(ancestry[record].names, c.parent) {
-					candidates[i] = append(candidates[i], j)
+				for _, path := range index.matching(ancestry[record].path) {
+					byPath[path] = append(byPath[path], j)
 				}
 			}
-		}
-		degrees := make([]int, len(records))
-		for _, list := range candidates {
-			for _, j := range list {
-				degrees[j]++
+			for i, c := range group {
+				candidates[i] = append([]int(nil), byPath[c.parent.ancestry]...)
 			}
-		}
-		if _, ok := matchJUnitCases(candidates, len(records)); !ok {
-			return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: distinct live parents cannot own the reported cases", key.name, key.file)
-		}
-		for i, c := range group {
-			compatible := candidates[i][:0]
-			for _, j := range candidates[i] {
-				previous, finished := p.terminal[records[j].stableID]
-				if (degrees[j] == 1 && len(candidates[i]) == 1) || !finished || activeByStable[records[j].stableID] != nil || previous.Status == c.status {
-					compatible = append(compatible, j)
+			degrees := make([]int, len(records))
+			for _, list := range candidates {
+				for _, j := range list {
+					degrees[j]++
 				}
 			}
-			candidates[i] = compatible
-		}
-		owners, ok := matchJUnitCases(candidates, len(records))
-		if !ok {
-			return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: report conflicts with completed inspector results", key.name, key.file)
-		}
-		components := junitAssignmentComponents(candidates, owners)
-		for j, record := range records {
-			chosen := owners[j]
-			target := group[chosen]
-			previous, finished := p.terminal[record.stableID]
-			preserve := finished && activeByStable[record.stableID] == nil && !(degrees[j] == 1 && len(candidates[chosen]) == 1)
-			if !preserve {
-				alternatives := 0
-				for i, list := range candidates {
-					if components[i] != components[chosen] {
-						continue
+			if _, ok := matchJUnitCases(candidates, len(records)); !ok {
+				return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: distinct live parents cannot own the reported cases", key.name, key.file)
+			}
+			for i, c := range group {
+				compatible := candidates[i][:0]
+				for _, j := range candidates[i] {
+					previous, finished := p.terminal[records[j].stableID]
+					if (degrees[j] == 1 && len(candidates[i]) == 1) || !finished || activeByStable[records[j].stableID] != nil || previous.Status == c.status {
+						compatible = append(compatible, j)
 					}
-					for _, candidate := range list {
-						if candidate != j {
+				}
+				candidates[i] = compatible
+			}
+			owners, ok := matchJUnitCases(candidates, len(records))
+			if !ok {
+				return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: report conflicts with completed inspector results", key.name, key.file)
+			}
+			components := junitAssignmentComponents(candidates, owners)
+			for j, record := range records {
+				chosen := owners[j]
+				target := group[chosen]
+				previous, finished := p.terminal[record.stableID]
+				preserve := finished && activeByStable[record.stableID] == nil && !(degrees[j] == 1 && len(candidates[chosen]) == 1)
+				if !preserve {
+					alternatives := 0
+					for i, list := range candidates {
+						if components[i] != components[chosen] {
 							continue
 						}
-						alternatives++
-						if group[i].status != target.status {
-							return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: missing inspector terminals cannot identify the owning parent", key.name, key.file)
-						}
-						if !sameJUnitFailure(group[i].Failure, target.Failure) || !sameJUnitFailure(group[i].Error, target.Error) {
-							return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
+						for _, candidate := range list {
+							if candidate != j {
+								continue
+							}
+							alternatives++
+							if group[i].status != target.status {
+								return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: missing inspector terminals cannot identify the owning parent", key.name, key.file)
+							}
+							if !sameJUnitFailure(group[i].Failure, target.Failure) || !sameJUnitFailure(group[i].Error, target.Error) {
+								return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
+							}
 						}
 					}
+					if alternatives > 1 {
+						target.Time = 0
+					}
+				} else if previous.Status != target.status {
+					return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s", key.name, key.file)
 				}
-				if alternatives > 1 {
-					target.Time = 0
-				}
-			} else if previous.Status != target.status {
-				return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s", key.name, key.file)
+				target.record, target.preserve = record, preserve
 			}
-			target.record, target.preserve = record, preserve
 		}
 	}
 
@@ -279,8 +438,8 @@ func (p *runParser) reconcile(data []byte) error {
 			}
 			failure = executionFailure(active, fallback)
 			if len(failure.Frames) > 0 {
-				f := failure.Frames[0]
-				p.locs[id] = event.Location{File: f.File, Line: f.Line, Col: f.Col}
+				frame := failure.Frames[0]
+				p.locs[id] = event.Location{File: frame.File, Line: frame.Line, Col: frame.Col}
 			}
 		}
 		result := event.NodeFinished(id, c.status, int64(math.Round(c.Time*1000)), failure)
@@ -369,64 +528,6 @@ func (p *runParser) declarationAncestry(record *testRecord) (*testRecord, []stri
 		names[i], names[j] = names[j], names[i]
 	}
 	return root, names
-}
-
-// Report scopes share their parent lineage. Compare whole names: decoded native
-// titles can contain every separator byte, including NUL.
-func sameJUnitAncestry(a, b *reportSuite) bool {
-	for a != b {
-		if a.parent == nil || b.parent == nil {
-			return a.parent == nil && b.parent == nil
-		}
-		if a.name != b.name {
-			return false
-		}
-		a, b = a.parent, b.parent
-	}
-	return true
-}
-
-func matchesJUnitAncestry(names []string, parent *reportSuite) bool {
-	type position struct {
-		scope  int
-		parent *reportSuite
-	}
-	var memo map[position]uint8
-	var match func(int, *reportSuite) bool
-	match = func(scope int, parent *reportSuite) bool {
-		for scope >= 0 {
-			name := names[scope]
-			if name == "" {
-				scope--
-				continue
-			}
-			if name == "(unnamed)" {
-				key := position{scope, parent}
-				if cached := memo[key]; cached != 0 {
-					return cached == 2
-				}
-				ok := match(scope-1, parent)
-				if !ok && parent.parent != nil && parent.name == name {
-					ok = match(scope-1, parent.parent)
-				}
-				if memo == nil {
-					memo = make(map[position]uint8)
-				}
-				memo[key] = 1
-				if ok {
-					memo[key] = 2
-				}
-				return ok
-			}
-			if parent.parent == nil || parent.name != name {
-				return false
-			}
-			parent = parent.parent
-			scope--
-		}
-		return parent.parent == nil
-	}
-	return match(len(names)-1, parent)
 }
 
 // Compare the producer's serialized path, not a guessed inverse of escapeXml.

@@ -95,28 +95,31 @@ If it's missing, `tt` shows a setup-error node explaining how to install it.
 Install [Bun](https://bun.com/docs/installation) 1.3.5 or newer on PATH, then run
 `tt` in a project using `bun:test`. No reporter package or npm install is needed.
 Using Bun only as a package manager or to launch Vitest does not enable this adapter.
-Quoted command examples, nested command substitutions, heredoc input (including
-ANSI-C-quoted delimiters, continued logical lines, and indented continued headers),
-commented-out imports, and JSX text remain opaque to detection, including JSX tag
-comments and generic components. Backslash-newline continuations can join `&&`
-and `||` command prefixes. ANSI-C delimiter escapes shared by Bash 3.2 and newer
-are decoded; version-dependent Unicode and control-escape forms conservatively
-provide no script evidence.
+Quoted command examples (including ANSI-C strings), nested command substitutions,
+heredoc input (including ANSI-C quoting, literal substitution-shaped delimiters,
+continued logical lines, and indented continued headers), commented-out imports,
+and JSX text remain opaque to detection, including JSX tag comments and generic
+components. Backslash-newline continuations can join `&&` and `||` command
+prefixes. ANSI-C delimiter escapes shared by Bash 3.2 and newer are decoded;
+locale-translated delimiters and version-dependent Unicode or control-escape forms
+conservatively provide no script evidence.
 Executable JSX expressions, constrained TSX generic arrows, TypeScript angle and
-non-null assertions, BOM-prefixed imports, escaped module specifiers (including
-sloppy CommonJS dynamic imports), quoted namespace exports, and generic dynamic
-import options are recognized using the source file's lexical mode. Only raw,
-standalone strict directives and file-level module declarations enable strict
-string handling; namespace-local exports do not.
-Template interpolations preserve argument boundaries. Regular expressions remain
-distinct from division after ASI declarations, `for await` loops, class static
-blocks, conditionals, catch blocks, and member calls. Unicode line endings, JSX
-whitespace, and trailing-comma calls are honored. Parameter defaults remain opaque,
-while genuine command prefixes after them still count.
+non-null assertions, optional and generic `require` calls, BOM-prefixed imports,
+escaped module specifiers, quoted namespace exports, and generic dynamic import
+options are recognized using the source file's lexical mode. Bun-accepted legacy
+escapes are recognized in strict and module sources as well as CommonJS.
+JSX and template expression containers preserve argument boundaries. Type-argument
+lookahead is shared across call matching instead of repeatedly scanning comparison
+suffixes. Regular expressions remain distinct from division after ASI declarations,
+TypeScript interface/enum declarations, `for await` loops, class static blocks,
+conditionals, catch blocks, and member calls. Unicode line endings, JSX whitespace,
+and trailing-comma calls are honored. Parameter defaults remain opaque, while
+genuine command prefixes after them still count.
 
 Discovery lists test files without executing them and honors the case-sensitive
 `scripts` property in `package.json` and `[test].root` keys in `bunfig.toml`,
-matching Bun's handling of unknown keys.
+matching Bun's handling of unknown keys. Relative `test.root` values resolve from
+the physical project directory, including projects opened through symlinks.
 Suites and cases populate live during execution, including nested describes,
 skipped tests, and repeated `test.each` cases. Bun's configuration and preloads
 remain in effect.
@@ -127,6 +130,8 @@ repair missing terminal events when live declarations establish their identities
 Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
 duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
+Duplicates under disjoint report ancestries reconcile independently; only
+overlapping ancestry interpretations require cross-parent assignment.
 Anonymous describes and nesting beyond the native report's 64-scope ancestry
 window retain their full live hierarchy during reconciliation.
 Ancestry components remain distinct even when suite names contain NUL characters.
@@ -153,6 +158,8 @@ remain successful even when Bun writes no report.
 Missing Bun, incompatible inspector capabilities, and execution/reporting errors
 appear as a **Bun runtime** error node. Concurrent errors without an inspector test
 ID are labeled as shared context rather than attributed to an arbitrary test.
+Ambiguous frame locations stay in labeled context text, not editor jump targets.
+Only uniquely attributed user frames override declaration source locations.
 Empty exception names/messages are accepted as native error details; active tests
 retain ordinary or expected-failure outcomes instead of becoming protocol errors.
 Unexpected inspector transport failures, including oversized messages, remain

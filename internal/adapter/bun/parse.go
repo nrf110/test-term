@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -183,7 +184,28 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 			return nil
 		}
 		if len(p.active) > 1 {
-			failure.Message = "Concurrent Bun error context (the inspector does not identify the owning test):\n" + failure.Message
+			const prefix = "Concurrent Bun error context (the inspector does not identify the owning test):\n"
+			var context strings.Builder
+			size := len(prefix) + len(failure.Message)
+			for _, frame := range failure.Frames {
+				size += len(frame.File) + 48 // Frame punctuation and two decimal coordinates.
+			}
+			context.Grow(size)
+			context.WriteString(prefix)
+			context.WriteString(failure.Message)
+			var digits [20]byte
+			for _, frame := range failure.Frames {
+				context.WriteString("\n  at ")
+				context.WriteString(frame.File)
+				context.WriteByte(':')
+				context.Write(strconv.AppendInt(digits[:0], int64(frame.Line), 10))
+				context.WriteByte(':')
+				context.Write(strconv.AppendInt(digits[:0], int64(frame.Col), 10))
+			}
+			failure.Message = context.String()
+			// Frames drive both editor navigation and Locate. Ambiguous frames
+			// remain labeled text context, never authoritative source targets.
+			failure.Frames = nil
 		}
 		for _, active := range p.active {
 			active.details = append(active.details, failure)

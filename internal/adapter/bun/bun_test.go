@@ -449,6 +449,37 @@ func TestBunSymlinkRootIdentity(t *testing.T) {
 	}
 }
 
+func TestBunSymlinkConfiguredSiblingRoot(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "physical", "project")
+	writeBunFiles(t, root, map[string]string{"bunfig.toml": "[test]\nroot = '../tests'\n"})
+	target := filepath.Join(base, "physical", "tests", "sibling.test.ts")
+	writeBunFiles(t, filepath.Dir(target), map[string]string{filepath.Base(target): ""})
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	a := New()
+	if detected, ok := a.Detect(alias); !ok || detected.RootDir != alias {
+		t.Fatalf("configured symlink detection = %+v, %v", detected, ok)
+	}
+	var got []event.Event
+	if err := a.Discover(context.Background(), alias, func(e event.Event) { got = append(got, e) }); err != nil {
+		t.Fatal(err)
+	}
+	physical, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "bun:../tests/sibling.test.ts"
+	if len(got) != 1 || got[0].NodeID != id || got[0].Location == nil || got[0].Location.File != physical {
+		t.Fatalf("configured sibling discovery = %+v; want %s at %s", got, id, physical)
+	}
+	if loc, ok := a.Locate(id); !ok || loc.File != physical {
+		t.Fatalf("configured sibling lookup = %+v, %v", loc, ok)
+	}
+}
+
 func TestBunChildIdentityEscapingAndOccurrence(t *testing.T) {
 	parent := "bun:name::with space.test.ts"
 	first := childIdentity(parent, "test", "title::a b+@#", 12, 1)

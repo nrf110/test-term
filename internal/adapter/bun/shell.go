@@ -130,6 +130,19 @@ func shellWord(source string, i int) (string, int, bool) {
 		if quote == 0 && strings.ContainsRune(" \t\r\n;&|()<>", rune(c)) {
 			break
 		}
+		if quote == 0 && c == '$' {
+			start := shellContinuationEnd(source, i+1)
+			if start < len(source) && source[start] == '\'' {
+				end, ok := shellANSIQuote(source, start+1, nil)
+				if !ok {
+					return "", end, false
+				}
+				// Keep the quoted spelling opaque, even if it decodes to bun.
+				word.WriteString(source[i:end])
+				i = end
+				continue
+			}
+		}
 		if c == '\\' && quote != '\'' {
 			if i+1 == len(source) {
 				return "", i, false
@@ -177,6 +190,17 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 	var quote byte
 	for i < len(source) {
 		c := source[i]
+		if quote == 0 && c == '$' {
+			start := shellContinuationEnd(source, i+1)
+			if start < len(source) && source[start] == '\'' {
+				end, ok := shellANSIQuote(source, start+1, nil)
+				if !ok {
+					return end, false
+				}
+				i = end
+				continue
+			}
+		}
 		if c == '\\' && quote != '\'' {
 			if i+1 == len(source) {
 				return i, false
@@ -263,6 +287,25 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 		}
 		if quote == 0 && c == '$' {
 			start := shellContinuationEnd(source, i+1)
+			if start < len(source) && source[start] == '"' {
+				// Locale translation can change the delimiter. Do not guess
+				// where its body ends from the untranslated source spelling.
+				return doc, start, false
+			}
+			if start < len(source) && source[start] == '(' {
+				end, ok := shellOpaque(source, start+1, ')')
+				if !ok || strings.ContainsAny(source[start:end], "'\"`\\") {
+					return doc, end, false
+				}
+				// Heredoc delimiters do not perform command substitution.
+				// Keep this entire token, including its spaces and parentheses.
+				// More complex quoting is rejected rather than guessed.
+				delimiter.WriteByte('$')
+				delimiter.WriteString(source[start:end])
+				hasDelimiter = true
+				i = end
+				continue
+			}
 			if start < len(source) && source[start] == '\'' {
 				end, ok := shellANSIQuote(source, start+1, &delimiter)
 				if !ok {
@@ -311,8 +354,9 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 	return doc, i, hasDelimiter && quote == 0
 }
 
-// shellANSIQuote decodes Bash 3.2's $'...' delimiter quoting, not expansions.
-// Locate the closing quote first: escape decoding cannot consume shell syntax.
+// shellANSIQuote locates Bash $'...' quoting without interpreting shell syntax.
+// A non-nil delimiter also decodes shared Bash escapes for heredoc matching;
+// ordinary words retain their opaque spelling and need only the closing quote.
 func shellANSIQuote(source string, start int, delimiter *strings.Builder) (int, bool) {
 	end := start
 	for end < len(source) && source[end] != '\'' {
@@ -323,6 +367,9 @@ func shellANSIQuote(source string, start int, delimiter *strings.Builder) (int, 
 	}
 	if end >= len(source) {
 		return len(source), false
+	}
+	if delimiter == nil {
+		return end + 1, true
 	}
 	for i := start; i < end; {
 		c := source[i]

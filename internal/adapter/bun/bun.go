@@ -192,11 +192,15 @@ func (a *Adapter) Discover(ctx context.Context, dir string, emit adapter.Emit) e
 	if err != nil {
 		return err
 	}
-	walkRoot := root
+	walkRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return err
+	}
 	if config.Test != nil && config.Test.Root != "" {
-		walkRoot = config.Test.Root
-		if !filepath.IsAbs(walkRoot) {
-			walkRoot = filepath.Join(root, walkRoot)
+		if filepath.IsAbs(config.Test.Root) {
+			walkRoot = config.Test.Root
+		} else {
+			walkRoot = filepath.Join(walkRoot, config.Test.Root)
 		}
 	}
 	return walkTestFiles(ctx, walkRoot, func(path string) error {

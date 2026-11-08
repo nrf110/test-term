@@ -102,6 +102,73 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "ordinary ANSI word keeps escaped apostrophe opaque",
+			command: `printf '%s\n' $'example\'; bun test; # text'`,
+		},
+		{
+			name:    "literal command after ordinary ANSI word",
+			command: `printf '%s\n' $'example\'; bun test; # text'; bun test`,
+			want:    true,
+		},
+		{
+			name:    "continued dollar starts ordinary ANSI word",
+			command: "printf '%s\\n' $\\\n'example\\'; bun test; # text'",
+		},
+		{
+			name:    "literal command after continued ordinary ANSI word",
+			command: "printf '%s\\n' $\\\n'example\\'; bun test; # text' &\\\n& bun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI command spelling is not decoded as evidence",
+			command: `$'\x62un' test`,
+		},
+		{
+			name:    "ANSI argument spelling is not decoded as evidence",
+			command: `bun $'\x74est'`,
+		},
+		{
+			name:    "ordinary ANSI Unicode needs no version dependent decoding",
+			command: `printf '%s\n' $'\u0045\c?'; bun test`,
+			want:    true,
+		},
+		{
+			name:    "ANSI word cannot close enclosing substitution",
+			command: `printf '%s\n' "$(printf '%s\n' $'example\'); bun test; # text')"`,
+		},
+		{
+			name:    "literal command after substitution containing ANSI word",
+			command: `printf '%s\n' "$(printf '%s\n' $'example\'); bun test; # text')"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "locale quoted heredoc cannot expose untranslated body",
+			command: "cat <<$\"EOF\"\n$EOF\nbun test\nEOF\nprintf done",
+		},
+		{
+			name:    "unambiguous quoted heredoc still allows following command",
+			command: "cat <<\"EOF\"\n$EOF\nbun test\nEOF\nprintf done; bun test",
+			want:    true,
+		},
+		{
+			name:    "substitution shaped heredoc delimiter remains literal",
+			command: "cat <<$(printf EOF)\n$\nbun test\n$(printf EOF)\nprintf done",
+		},
+		{
+			name:    "literal command after substitution shaped heredoc delimiter",
+			command: "cat <<$(printf EOF)\n$\nbun test\n$(printf EOF)\nprintf done; bun test",
+			want:    true,
+		},
+		{
+			name:    "continued dollar preserves substitution shaped delimiter",
+			command: "cat <<$\\\n(printf EOF)\n$\nbun test\n$(printf EOF)\nprintf done",
+		},
+		{
+			name:    "literal command after continued substitution shaped delimiter",
+			command: "cat <<$\\\n(printf EOF)\n$\nbun test\n$(printf EOF)\nbun test",
+			want:    true,
+		},
+		{
 			name:    "ANSI quoted delimiter does not include dollar prefix",
 			command: "cat <<$'EOF'\n$EOF\nbun test\nEOF\nvitest --run",
 		},

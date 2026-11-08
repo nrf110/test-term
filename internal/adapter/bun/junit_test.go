@@ -80,6 +80,54 @@ func TestReconcileLostInspectorTail(t *testing.T) {
 	}
 }
 
+func TestReconcileConcurrentSourceAttribution(t *testing.T) {
+	for _, unique := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unique-frame-%v", unique), func(t *testing.T) {
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", rec.emit)
+			enterFile(t, p, "/PROJECT/concurrent.test.ts")
+			now := time.Unix(100, 0)
+			feed(t, p, now,
+				`{"method":"TestReporter.found","params":{"id":1,"name":"one","line":2,"url":"/PROJECT/concurrent.test.ts"}}`,
+				`{"method":"TestReporter.found","params":{"id":2,"name":"two","line":6,"url":"/PROJECT/concurrent.test.ts"}}`,
+				`{"method":"TestReporter.start","params":{"id":1}}`,
+				`{"method":"TestReporter.start","params":{"id":2}}`,
+				`{"method":"LifecycleReporter.error","params":{"message":"shared assertion","urls":["/PROJECT/concurrent.test.ts"],"lineColumns":[4,8]}}`,
+				`{"method":"TestReporter.end","params":{"id":1,"status":"fail"}}`)
+			if unique {
+				feed(t, p, now,
+					`{"method":"LifecycleReporter.error","params":{"message":"two failed","urls":["/PROJECT/concurrent.test.ts"],"lineColumns":[8,8]}}`)
+			}
+			report := `<testsuites><testsuite file="concurrent.test.ts">` +
+				`<testcase name="one" line="2"><failure message="one failed"/></testcase>` +
+				`<testcase name="two" line="6"><failure message="two failed"/></testcase>` +
+				`</testsuite></testsuites>`
+			if err := p.reconcile([]byte(report)); err != nil {
+				t.Fatal(err)
+			}
+			id := "bun:concurrent.test.ts::test:two@6#1"
+			line := 6
+			if unique {
+				line = 8
+			}
+			if loc := p.locs[id]; loc.Line != line {
+				t.Fatalf("report repair selected shared source: %+v; want line %d", loc, line)
+			}
+			result := rec.last(t, event.TypeNodeFinished, id)
+			if result.Status != event.StatusFail || result.Failure == nil || !strings.Contains(result.Failure.Message, "Concurrent Bun error context") || !strings.Contains(result.Failure.Message, "/PROJECT/concurrent.test.ts:4:8") {
+				t.Fatalf("report repair lost shared failure context: %+v", result)
+			}
+			frames := result.Failure.Frames
+			if unique && (len(frames) != 1 || frames[0].Line != 8) || !unique && len(frames) != 0 {
+				t.Fatalf("report repair exposed an ambiguous editor target: %+v", frames)
+			}
+			if p.running() || p.unresolved() {
+				t.Fatal("report repair left an unfinished test")
+			}
+		})
+	}
+}
+
 func TestReconcileControlSuiteBoundariesWithLostTerminals(t *testing.T) {
 	session := engine.New()
 	p := newRunParser("/PROJECT", session.Apply)
@@ -824,5 +872,170 @@ func TestReconcileUnnamedScopesRespectDistinctParentConstraints(t *testing.T) {
 	}
 	if passed == nil || passed.Status != event.StatusPass || passed.ParentID != inner {
 		t.Fatalf("nested explicit parent received another parent's failure: %+v", passed)
+	}
+}
+
+func TestReconcileDisjointDuplicateAncestries(t *testing.T) {
+	for _, complete := range []bool{false, true} {
+		t.Run(fmt.Sprintf("complete=%v", complete), func(t *testing.T) {
+			var rec parserRecorder
+			session := engine.New()
+			p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+			enterFile(t, p, "/PROJECT/duplicates.test.ts")
+			now := time.Unix(100, 0)
+			const count = 16
+			for n := range count * 2 {
+				name := "A"
+				if n%2 != 0 {
+					name = "B"
+				}
+				suiteID, testID := n*2+1, n*2+2
+				feed(t, p, now,
+					fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":%q,"type":"describe","url":"/PROJECT/duplicates.test.ts","line":2}}`, suiteID, name),
+					fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"same","url":"/PROJECT/duplicates.test.ts","line":3}}`, testID, suiteID),
+					fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, testID))
+				if n < 2 || complete {
+					status := "fail"
+					if n == 0 {
+						status = "pass"
+					} else if n%2 != 0 && n > 1 {
+						status = "skip"
+					}
+					feed(t, p, now.Add(time.Duration(25+n)*time.Millisecond),
+						fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":%q}}`, testID, status))
+				}
+			}
+			var report strings.Builder
+			report.WriteString(`<testsuites><testsuite file="duplicates.test.ts"><testsuite name="A">`)
+			report.WriteString(`<testcase name="same" line="3" time="0.900"/>`)
+			for n := 1; n < count; n++ {
+				report.WriteString(`<testcase name="same" line="3" time="0.900"><failure message="A assertion"/></testcase>`)
+			}
+			report.WriteString(`</testsuite><testsuite name="B">`)
+			report.WriteString(`<testcase name="same" line="3" time="0.900"><failure message="B assertion"/></testcase>`)
+			for n := 1; n < count; n++ {
+				report.WriteString(`<testcase name="same" line="3" time="0.900"><skipped/></testcase>`)
+			}
+			report.WriteString(`</testsuite></testsuite></testsuites>`)
+			if err := p.reconcile([]byte(report.String())); err != nil {
+				t.Fatal(err)
+			}
+			for n := range count * 2 {
+				name, want := "A", event.StatusFail
+				if n == 0 {
+					want = event.StatusPass
+				} else if n%2 != 0 {
+					name = "B"
+					if n > 1 {
+						want = event.StatusSkip
+					}
+				}
+				parent := childIdentity("bun:duplicates.test.ts", "suite", name, 2, n/2+1)
+				id := childIdentity(parent, "test", "same", 3, 1)
+				node := session.Get(id)
+				if node == nil || node.ParentID != parent || node.Status != want {
+					t.Fatalf("wrong outcome for duplicate %d: %+v", n, node)
+				}
+				wantDuration := int64(0)
+				if n < 2 || complete {
+					wantDuration = int64(25 + n)
+				}
+				if node.DurationMs != wantDuration {
+					t.Fatalf("duplicate %d duration=%d, want %d", n, node.DurationMs, wantDuration)
+				}
+				if n >= 2 && !complete && name == "A" && (node.Failure == nil || node.Failure.Message != "A assertion") {
+					t.Fatalf("lost ancestry-specific failure: %+v", node)
+				}
+				terminals := 0
+				for _, e := range rec.events {
+					if e.Type == event.TypeNodeFinished && e.NodeID == id {
+						terminals++
+					}
+				}
+				if terminals != 1 {
+					t.Fatalf("duplicate %d emitted %d terminal events", n, terminals)
+				}
+			}
+			if p.running() {
+				t.Fatal("missing terminals were not repaired")
+			}
+		})
+	}
+}
+
+func TestReconcileDisjointDuplicatesKeepUnnamedOverlap(t *testing.T) {
+	for _, scenario := range []struct {
+		name     string
+		complete bool
+		failure  bool
+	}{
+		{name: "identical-missing-outcomes"},
+		{name: "ambiguous-missing-outcomes", failure: true},
+		{name: "completed-outcomes", complete: true, failure: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/overlap.test.ts")
+			now := time.Unix(100, 0)
+			feed(t, p, now,
+				`{"method":"TestReporter.found","params":{"id":1,"name":"A","type":"describe","url":"/PROJECT/overlap.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"(unnamed)","type":"describe","url":"/PROJECT/overlap.test.ts","line":3}}`,
+				`{"method":"TestReporter.found","params":{"id":3,"parentId":2,"name":"same","url":"/PROJECT/overlap.test.ts","line":8}}`,
+				`{"method":"TestReporter.found","params":{"id":4,"parentId":1,"name":"(unnamed)","type":"describe","url":"/PROJECT/overlap.test.ts","line":4}}`,
+				`{"method":"TestReporter.found","params":{"id":5,"parentId":4,"name":"same","url":"/PROJECT/overlap.test.ts","line":8}}`,
+				`{"method":"TestReporter.found","params":{"id":6,"name":"B","type":"describe","url":"/PROJECT/overlap.test.ts","line":5}}`,
+				`{"method":"TestReporter.found","params":{"id":7,"parentId":6,"name":"same","url":"/PROJECT/overlap.test.ts","line":8}}`,
+				`{"method":"TestReporter.found","params":{"id":8,"parentId":6,"name":"same","url":"/PROJECT/overlap.test.ts","line":8}}`)
+			if scenario.complete {
+				feed(t, p, now,
+					`{"method":"TestReporter.end","params":{"id":3,"status":"fail"}}`,
+					`{"method":"TestReporter.end","params":{"id":5,"status":"pass"}}`)
+			}
+			detail := ""
+			if scenario.failure {
+				detail = `<failure message="ambiguous A assertion"/>`
+			}
+			report := `<testsuites><testsuite file="overlap.test.ts"><testsuite name="A">
+				<testcase name="same" line="8"/>
+				<testsuite name="(unnamed)"><testcase name="same" line="8">` + detail + `</testcase></testsuite>
+				</testsuite><testsuite name="B">
+				<testcase name="same" line="8"><skipped/></testcase>
+				<testcase name="same" line="8"><skipped/></testcase>
+				</testsuite></testsuite></testsuites>`
+			err := p.reconcile([]byte(report))
+			if scenario.failure && !scenario.complete {
+				if err == nil || !strings.Contains(err.Error(), "ambiguous Bun JUnit outcomes") {
+					t.Fatalf("unnamed overlap was partitioned into guessed owners: %v", err)
+				}
+				for _, node := range collectNodes(session) {
+					if node.Kind == event.KindTest && node.Status != event.StatusPending {
+						t.Fatalf("rejected reconciliation emitted an outcome: %+v", node)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			parentA := childIdentity("bun:overlap.test.ts", "suite", "A", 2, 1)
+			for i, line := range []int{3, 4} {
+				parent := childIdentity(parentA, "suite", "(unnamed)", line, 1)
+				want := event.StatusPass
+				if scenario.complete && i == 0 {
+					want = event.StatusFail
+				}
+				if node := session.Get(childIdentity(parent, "test", "same", 8, 1)); node == nil || node.ParentID != parent || node.Status != want {
+					t.Fatalf("overlapping anonymous identity changed: %+v", node)
+				}
+			}
+			parentB := childIdentity("bun:overlap.test.ts", "suite", "B", 5, 1)
+			for occurrence := 1; occurrence <= 2; occurrence++ {
+				id := childIdentity(parentB, "test", "same", 8, occurrence)
+				if node := session.Get(id); node == nil || node.ParentID != parentB || node.Status != event.StatusSkip {
+					t.Fatalf("disjoint named duplicate changed: %+v", node)
+				}
+			}
+		})
 	}
 }

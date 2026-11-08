@@ -1,6 +1,10 @@
 package bun
 
-import "testing"
+import (
+	"strconv"
+	"strings"
+	"testing"
+)
 
 func TestDetectBunModuleLexicalEvidence(t *testing.T) {
 	// Module-loading boundary exception: these source fixtures intentionally
@@ -240,6 +244,16 @@ func TestDetectBunJSXAndTrailingCommaEvidence(t *testing.T) {
 		{"TSX constrained generic arrow closing tag string", `const load=<T extends unknown>(v:T)=>require('bun:test');const close='</T>';const {test}=load(0);test('native',()=>{});`, ".tsx", true},
 		{"TSX constrained generic arrow regexp", `const check=<T extends unknown>(v:T)=>/require('bun:test')/.test(String(v));const close='</T>';`, ".tsx", false},
 		{"TS non-null assertion before division", `const ratio=[8][0]! /2;const {test}=require('bun:test');test('native',()=>{});`, ".ts", true},
+		{"TS generic as assertion before division", `type Id<T>=T;const ratio=8 as Id<number> /2;const {test}=require("bun:test");test("native",()=>{});`, ".ts", true},
+		{"TS nested generic assertion before division", `type Id<T>=T;const ratio=8 as Id<Id<number>> /2;require("bun:test");`, ".ts", true},
+		{"TS satisfies generic before division", `type Id<T>=T;const ratio=8 satisfies Id<number> /2;require("bun:test");`, ".ts", true},
+		{"TS interface before regexp", `interface X {} /require("bun:test")/.test("");`, ".ts", false},
+		{"TS enum before regexp", `enum X{A} /require("bun:test")/.test("");`, ".ts", false},
+		{"TS ASI interface before regexp", "const n=1\ninterface X {}\n/require('bun:test')/.test('');", ".ts", false},
+		{"TS nested enum before regexp", `function check(){enum X{A} /require("bun:test")/.test("");}`, ".ts", false},
+		{"TS interface regexp then real require", `interface X {} /require("vitest")/.test("");require("bun:test");`, ".ts", true},
+		{"TS interface member before division", `const ratio=({interface:()=>8}).interface()/2;require("bun:test");`, ".ts", true},
+		{"TS enum member before division", `const ratio=({enum:()=>8}).enum()/2;require("bun:test");`, ".ts", true},
 		{"TSX non-null assertion in expression container", `const view=<Code>{[8][0]! /2}</Code>;require('bun:test');`, ".tsx", true},
 		{"JS prefix negation before regexp", `const value=!/require('bun:test')/.test('');`, ".js", false},
 		{"TS prefix negation before regexp", `const value=!/require('bun:test')/.test('');`, ".ts", false},
@@ -256,42 +270,48 @@ func TestDetectBunJSXAndTrailingCommaEvidence(t *testing.T) {
 		{"TS CommonJS legacy octal require module", `const {test}=require("\142un:test");`, ".ts", true},
 		{"CJS legacy octal is not hex", `require("\162un:test");`, ".cjs", false},
 		{"CJS two digit octal", `require("bun\72test");`, ".cjs", true},
-		{"strict CJS rejects legacy octal", `"use strict";const {test}=require("\142un:test");`, ".cjs", false},
-		{"later strict directive rejects legacy octal", `"other directive";"use strict";require("\142un:test");`, ".cjs", false},
-		{"non directive strict string allows legacy octal", `;"use strict";require("\142un:test");`, ".cjs", true},
-		{"concatenated strict string allows legacy octal", `"use strict"+"example";require("\142un:test");`, ".cjs", true},
-		{"escaped strict string is not directive", `"use\x20strict";const {test}=require("\142un:test");test('native',()=>{});`, ".cjs", true},
-		{"continued strict string is not directive", "\"use\\\n strict\";require(\"\\142un:test\");", ".cjs", true},
-		{"strict string in expression is not directive", `"use strict" in {};const {test}=require("\142un:test");test('native',()=>{});`, ".cjs", true},
-		{"strict string continued in expression across newline", "\"use strict\"\nin {};require(\"\\142un:test\");", ".cjs", true},
-		{"strict string continued by template", "\"use strict\"\n`tag`;require(\"\\142un:test\");", ".cjs", true},
-		{"ASI strict directive rejects legacy octal", "\"use strict\"\nrequire(\"\\142un:test\");", ".cjs", false},
-		{"multiple ASI directives reject legacy octal", "\"other directive\"\n\"use strict\"\nrequire(\"\\142un:test\");", ".cjs", false},
-		{"module named properties allow legacy octal", `const loader={import:0,export:0};require("\142un:test");`, ".cjs", true},
-		{"MJS rejects legacy octal require", `require("\142un:test");`, ".mjs", false},
-		{"MTS rejects legacy octal require", `require("\142un:test");`, ".mts", false},
-		{"ESM syntax rejects legacy octal require", `export {};require("\142un:test");`, ".js", false},
-		{"namespace local export preserves CommonJS strings", `namespace N{export const x=1;}const {test}=require("\142un:test");test('native',()=>{});`, ".cts", true},
-		{"nested namespace export preserves CommonJS strings", `namespace N{export namespace Inner{export const x=1;}}require("\142un:test");`, ".ts", true},
-		{"external namespace export sets module strictness", `export namespace N{export const x=1;}require("\142un:test");`, ".ts", false},
-		{"external import sets module strictness", `import {value} from './other';require("\142un:test");`, ".ts", false},
-		{"static import rejects legacy octal", `import {test} from "\142un:test";`, ".cjs", false},
-		{"sloppy dynamic import permits legacy string", `import("\142un:test").then(({test})=>test('native',()=>{}));`, ".cjs", true},
-		{"strict dynamic import rejects legacy string", `"use strict";import("\142un:test").then(()=>{});`, ".cjs", false},
-		{"ESM dynamic import rejects legacy string", `export {};import("\142un:test").then(()=>{});`, ".cjs", false},
-		{"MJS dynamic import rejects legacy string", `import("\142un:test").then(()=>{});`, ".mjs", false},
-		{"namespace export rejects legacy octal", `export * as tests from "\142un:test";`, ".cjs", false},
+		{"strict CJS native escaped dynamic import", `"use strict";const {test}=await import("\142un:test");test("native",()=>{});`, ".cjs", true},
+		{"MJS native escaped require", `const {test}=require("\142un:test");test("native",()=>{});`, ".mjs", true},
+		{"CJS native escaped static import", `import {test} from "\142un:test";test("native",()=>{});`, ".cjs", true},
 		{"generic arrow regexp", `const check = <T,>(value: T) => /require('bun:test')/.test(String(value));`, ".tsx", false},
 		{"dynamic import trailing comma", `const {test} = await import("bun:test",);`, ".ts", true},
 		{"dynamic import multiline trailing comma", "const {test} = await import(\n'bun:test',\n);", ".ts", true},
 		{"dynamic import commented trailing comma", `const tests = import(/* module */"bun:test"/* comma */,/* close */);`, ".ts", true},
 		{"require trailing comma", `const {test} = require("bun:test",);`, ".ts", true},
 		{"require multiline trailing comma", "const {test} = require(\n'bun:test',\n);", ".ts", true},
+		{"optional bare require", `const {test}=require?.("bun:test");test("native",()=>{});`, ".cjs", true},
+		{"optional require trailing comma", `require?.("bun:test",);`, ".cjs", true},
+		{"optional require extra argument", `require?.("bun:test",{});`, ".cjs", false},
+		{"generic bare require", `const {test}=require<{test:(name:string,cb:()=>void)=>void}>("bun:test");test("native",()=>{});`, ".ts", true},
+		{"optional generic require", `require?.<Record<string,unknown>>("bun:test");`, ".ts", true},
+		{"generic require trailing comma", `require<Record<string,unknown>>("bun:test",);`, ".ts", true},
+		{"generic require extra argument", `require<Record<string,unknown>>("bun:test",{});`, ".ts", false},
+		{"member generic require", `loader.require<Record<string,unknown>>("bun:test");`, ".ts", false},
+		{"optional member require", `loader?.require("bun:test");`, ".cjs", false},
+		{"optional member generic require", `loader?.require<Record<string,unknown>>("bun:test");`, ".ts", false},
+		{"member optional require", `loader.require?.("bun:test");`, ".cjs", false},
+		{"generic require other module", `require<Record<string,unknown>>("vitest");`, ".ts", false},
+		{"generic require is TS only", `require<Record<string,unknown>>("bun:test");`, ".cjs", false},
 		{"dynamic import empty options", `const tests = import("bun:test", {});`, ".ts", true},
 		{"dynamic import options expression", `const tests = import("bun:test", makeOptions({label: ")", values: [1, 2]}));`, ".ts", true},
 		{"dynamic import generic options", `function options<A,B>(){return {};}const {test}=await import('bun:test',options<number,string>());test('native',()=>{});`, ".ts", true},
 		{"dynamic import nested generic options", `import('bun:test',options<Map<string,number>,Array<string>>());`, ".ts", true},
 		{"dynamic import generic options trailing comma", `import('bun:test',options<number,string>(),);`, ".ts", true},
+		{"dynamic import leading assertion options", `const {test}=await import("bun:test",<Record<string,unknown>>{});test("native",()=>{});`, ".ts", true},
+		{"dynamic import nested assertion options", `import("bun:test",<Record<string,Record<string,unknown>>>{});`, ".ts", true},
+		{"dynamic import consecutive assertions", `import("bun:test",<Record<string,unknown>><Record<string,unknown>>{});`, ".ts", true},
+		{"dynamic import nested expression assertion", `import("bun:test",makeOptions(<Record<string,unknown>>{}));`, ".ts", true},
+		{"dynamic import conditional assertion", `import("bun:test",ready?<Record<string,unknown>>{}:{});`, ".ts", true},
+		{"dynamic import assertion extra argument", `import("bun:test",<Record<string,unknown>>{},{});`, ".ts", false},
+		{"dynamic import nested assertion extra argument", `import("bun:test",<Record<string,Record<string,unknown>>>{},{});`, ".ts", false},
+		{"dynamic import assertion trailing comma", `import("bun:test",<Record<string,unknown>>{},);`, ".ts", true},
+		{"dynamic import JSX child comma options", `function el(){return {};}const {test}=await import("bun:test",<code>{1,2}</code>);test("native",()=>{});`, ".tsx", true},
+		{"dynamic import JSX attribute comma options", `function el(){return {};}const {test}=await import("bun:test",<code value={1,2}/>);test("native",()=>{});`, ".tsx", true},
+		{"dynamic import nested JSX comma options", `import("bun:test",<><code value={1,2}>{3,4}</code></>);`, ".tsx", true},
+		{"dynamic import JSX child extra argument", `import("bun:test",<code>{1,2}</code>,{});`, ".tsx", false},
+		{"dynamic import JSX attribute extra argument", `import("bun:test",<code value={1,2}/>,{});`, ".tsx", false},
+		{"dynamic import JSX text remains opaque", `import("vitest",<code>require("bun:test")</code>);`, ".tsx", false},
+		{"dynamic import JSX child retains native evidence", `import("vitest",<code>{require("bun:test"),2}</code>);`, ".tsx", true},
 		{"dynamic import generic options extra argument", `import('bun:test',options<number,string>(),{});`, ".ts", false},
 		{"dynamic import comparison comma is extra argument", `import('bun:test',left < middle,right > last);`, ".ts", false},
 		{"JS options comparisons are not type arguments", `import('bun:test',left < middle,right > (last));`, ".cjs", false},
@@ -333,6 +353,43 @@ func TestDetectBunJSXAndTrailingCommaEvidence(t *testing.T) {
 			got, ok := New().Detect(root)
 			if ok != tc.want || ok && got.RootDir != root {
 				t.Fatalf("Detect = %+v, %v; want detected=%v at %s", got, ok, tc.want, root)
+			}
+		})
+	}
+}
+
+func TestDetectBunLongComparisonOptions(t *testing.T) {
+	comparisons := "a" + strings.Repeat("<a", 10000)
+	for _, tc := range []struct {
+		name   string
+		source string
+		want   bool
+	}{
+		{"single options argument", `let a=0;function unused(){return import("bun:test",` + comparisons + `);}`, true},
+		{"comparison keeps extra comma boundary", `let a=0;function unused(){return import("bun:test",` + comparisons + `,{});}`, false},
+		{"comparison before real evidence", `let a=0;function unused(){return import("vitest",` + comparisons + `);}require("bun:test");`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{"case.test.ts": tc.source})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func BenchmarkBunComparisonEvidence(b *testing.B) {
+	for _, count := range []int{1000, 10000} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			source := `let a=0;function unused(){return import("bun:test",a` + strings.Repeat("<a", count) + `);}`
+			b.ReportAllocs()
+			b.SetBytes(int64(len(source)))
+			b.ResetTimer()
+			for range b.N {
+				if !importsBunTests(source, "case.test.ts") {
+					b.Fatal("native import was not detected")
+				}
 			}
 		})
 	}
