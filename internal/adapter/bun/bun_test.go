@@ -259,7 +259,7 @@ func TestDiscoverBunFilesAndLocations(t *testing.T) {
 		}
 	}
 	files["name::with space.test.ts"] = ""
-	want["bun:name::with space.test.ts"] = true
+	want["bun:name%3A%3Awith space.test.ts"] = true
 	writeBunFiles(t, root, files)
 	a := New()
 	seen := make(map[string]bool)
@@ -413,7 +413,7 @@ func TestBunFileIdentityPathsAndURLs(t *testing.T) {
 	root := t.TempDir()
 	name := "name::with space.test.ts"
 	writeBunFiles(t, root, map[string]string{name: ""})
-	canonical, err := filepath.EvalSymlinks(root)
+	canonical, err := canonicalPath(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +421,7 @@ func TestBunFileIdentityPathsAndURLs(t *testing.T) {
 	fileURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(root, name))}).String()
 	for _, path := range []string{name, filepath.Join(root, name), fileURL} {
 		id, abs, err := fileIdentity(root, path)
-		if err != nil || id != "bun:"+name || abs != wantAbs {
+		if err != nil || id != "bun:name%3A%3Awith space.test.ts" || abs != wantAbs {
 			t.Fatalf("fileIdentity(%q) = %q, %q, %v", path, id, abs, err)
 		}
 	}
@@ -498,7 +498,7 @@ func TestBunSymlinkConfiguredSiblingRoot(t *testing.T) {
 }
 
 func TestBunChildIdentityEscapingAndOccurrence(t *testing.T) {
-	parent := "bun:name::with space.test.ts"
+	parent := "bun:name%3A%3Awith space.test.ts"
 	first := childIdentity(parent, "test", "title::a b+@#", 12, 1)
 	want := parent + "::test:title%3A%3Aa+b%2B%40%23@12#1"
 	if first != want {
@@ -510,5 +510,55 @@ func TestBunChildIdentityEscapingAndOccurrence(t *testing.T) {
 	}
 	if suite := childIdentity(parent, "suite", "group", 7, 1); suite != parent+"::suite:group@7#1" {
 		t.Fatalf("suite identity = %q", suite)
+	}
+}
+
+func TestBunFileIdentityReservedCharacters(t *testing.T) {
+	root := t.TempDir()
+	for _, tc := range []struct{ name, id string }{
+		{"literal:.test.ts", "bun:literal%3A.test.ts"},
+		{"literal%3A.test.ts", "bun:literal%253A.test.ts"},
+		{"literal%.test.ts", "bun:literal%25.test.ts"},
+		{"literal%25.test.ts", "bun:literal%2525.test.ts"},
+		{"a.test.ts::test:foo@2#1", "bun:a.test.ts%3A%3Atest%3Afoo@2#1"},
+	} {
+		id, _, err := fileIdentity(root, tc.name)
+		if err != nil || id != tc.id || fileDisplayName(id) != tc.name {
+			t.Fatalf("identity for %q = %q, display=%q, err=%v", tc.name, id, fileDisplayName(id), err)
+		}
+		if id == childIdentity("bun:a.test.ts", "test", "foo", 2, 1) || id == runtimeID {
+			t.Fatalf("file identity collides with a generated node: %q", id)
+		}
+	}
+}
+
+func TestBunCaseAliasedPaths(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "case-project")
+	writeBunFiles(t, root, map[string]string{
+		"package.json": bunScriptPackage(t, "bun test"), "Case.test.ts": "",
+	})
+	alias := filepath.Join(base, "CASE-PROJECT")
+	if _, err := os.Stat(alias); errors.Is(err, os.ErrNotExist) {
+		t.Skip("case-sensitive filesystem")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := canonicalPath(filepath.Join(root, "Case.test.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"Case.test.ts", "CASE.TEST.TS", canonical} {
+		id, abs, err := fileIdentity(alias, path)
+		if err != nil || id != "bun:Case.test.ts" || abs != canonical {
+			t.Fatalf("case-aliased identity for %q = %q, %q, %v", path, id, abs, err)
+		}
+	}
+	var events []event.Event
+	if err := New().Discover(context.Background(), alias, func(e event.Event) { events = append(events, e) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].NodeID != "bun:Case.test.ts" || events[0].Location.File != canonical {
+		t.Fatalf("case-aliased discovery: %+v", events)
 	}
 }

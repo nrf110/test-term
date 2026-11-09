@@ -23,10 +23,11 @@ import (
 // Adapter integrates Bun's native tests. Runtime protocol IDs belong to one run;
 // only stable source locations and containing files persist between runs.
 type Adapter struct {
-	mu         sync.RWMutex
-	locs       map[string]event.Location
-	files      map[string]string
-	diagnostic bool
+	mu          sync.RWMutex
+	locs        map[string]event.Location
+	files       map[string]string
+	entrypoints map[string]string // Canonical file to its discovered runnable alias.
+	diagnostic  bool
 }
 
 // New returns a ready Bun adapter.
@@ -153,7 +154,7 @@ func walkTestFiles(ctx context.Context, root string, visit func(string) error) e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	canonical, err := filepath.EvalSymlinks(root)
+	canonical, err := canonicalPath(root)
 	if err != nil {
 		return err
 	}
@@ -195,7 +196,7 @@ func (a *Adapter) Discover(ctx context.Context, dir string, emit adapter.Emit) e
 	if err != nil {
 		return err
 	}
-	walkRoot, err := filepath.EvalSymlinks(root)
+	walkRoot, err := canonicalPath(root)
 	if err != nil {
 		return err
 	}
@@ -215,8 +216,14 @@ func (a *Adapter) Discover(ctx context.Context, dir string, emit adapter.Emit) e
 		a.mu.Lock()
 		a.locs[id] = loc
 		a.files[id] = abs
+		if path != abs {
+			if a.entrypoints == nil {
+				a.entrypoints = make(map[string]string)
+			}
+			a.entrypoints[abs] = path
+		}
 		a.mu.Unlock()
-		emit(event.NodeDiscovered(id, "", strings.TrimPrefix(id, "bun:"), event.KindFile, &loc))
+		emit(event.NodeDiscovered(id, "", fileDisplayName(id), event.KindFile, &loc))
 		return nil
 	})
 }

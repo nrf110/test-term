@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nrf110/test-term/internal/engine"
 	"github.com/nrf110/test-term/internal/event"
 )
 
@@ -133,8 +134,11 @@ func TestParserLiveDurationAndDuplicateDeclarations(t *testing.T) {
 		`{"method":"TestReporter.found","params":{"id":1,"name":"case::same","line":8,"url":"file:///PROJECT/a%20space::name.test.ts"}}`,
 		`{"method":"TestReporter.found","params":{"id":2,"name":"case::same","line":8,"url":"file:///PROJECT/a%20space::name.test.ts"}}`,
 		`{"method":"TestReporter.start","params":{"id":1}}`)
-	first := "bun:a space::name.test.ts::test:case%3A%3Asame@8#1"
-	second := "bun:a space::name.test.ts::test:case%3A%3Asame@8#2"
+	first := "bun:a space%3A%3Aname.test.ts::test:case%3A%3Asame@8#1"
+	second := "bun:a space%3A%3Aname.test.ts::test:case%3A%3Asame@8#2"
+	if e := rec.last(t, event.TypeNodeDiscovered, "bun:a space%3A%3Aname.test.ts"); e.Name != "a space::name.test.ts" {
+		t.Fatalf("escaped file identity leaked into its display name: %+v", e)
+	}
 	if e := rec.events[len(rec.events)-1]; e.Type != event.TypeNodeStarted || e.NodeID != first {
 		t.Fatalf("not live at start: %+v", e)
 	}
@@ -200,6 +204,69 @@ func TestParserBuffersScriptParentAndTransitions(t *testing.T) {
 	}
 	if p.unresolved() || p.running() {
 		t.Fatal("resolved declarations remained unresolved/running")
+	}
+}
+
+func TestParserEmptyDescribesDoNotBecomeRunnableLeaves(t *testing.T) {
+	var rec parserRecorder
+	session := engine.New()
+	p := newRunParser("/PROJECT", func(e event.Event) {
+		rec.emit(e)
+		session.Apply(e)
+	})
+	enterFile(t, p, "/PROJECT/empty.test.ts")
+	now := time.Unix(100, 0)
+	feed(t, p, now,
+		`{"method":"TestReporter.found","params":{"id":1,"name":"group","type":"describe","line":2}}`,
+		`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"type":"describe"}}`,
+		`{"method":"TestReporter.start","params":{"id":1}}`,
+		`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`)
+	if len(rec.events) != 0 || p.unresolved() || p.running() {
+		t.Fatalf("empty describes became runnable or unresolved: %+v", rec.events)
+	}
+	feed(t, p, now,
+		`{"method":"TestReporter.found","params":{"id":3,"name":"ok","line":4}}`,
+		`{"method":"TestReporter.start","params":{"id":3}}`,
+		`{"method":"TestReporter.end","params":{"id":3,"status":"pass"}}`)
+	if summary := session.Summary(); summary.Total != 1 || summary.Passed != 1 {
+		t.Fatalf("empty describes inflated native one-test result: %+v", summary)
+	}
+	emptyID := "bun:empty.test.ts::suite:group@2#1"
+	if session.Get(emptyID) != nil || p.records[1].stableID != emptyID {
+		t.Fatal("empty describe must retain its identity without a runnable node")
+	}
+
+	// A hidden declaration still occupies its occurrence in declaration order.
+	feed(t, p, now,
+		`{"method":"TestReporter.found","params":{"id":4,"name":"group","type":"describe","line":2}}`,
+		`{"method":"TestReporter.start","params":{"id":5}}`,
+		`{"method":"TestReporter.found","params":{"id":5,"parentId":4,"name":"live"}}`)
+	liveID := "bun:empty.test.ts::suite:group@2#2::test:live@0#1"
+	if node := session.Get(liveID); node == nil || node.Status != event.StatusRunning {
+		t.Fatalf("late suite publication lost its live descendant: %+v", node)
+	}
+	feed(t, p, now.Add(125*time.Millisecond),
+		`{"method":"TestReporter.end","params":{"id":5,"status":"pass"}}`,
+		`{"method":"TestReporter.start","params":{"id":6}}`,
+		`{"method":"TestReporter.end","params":{"id":6,"status":"pass"}}`,
+		`{"method":"TestReporter.found","params":{"id":6,"parentId":2,"name":""}}`)
+	innerID := emptyID + "::suite:@0#1"
+	childID := innerID + "::test:@0#1"
+	if node := session.Get(childID); node == nil || node.Status != event.StatusPass || node.ParentID != innerID {
+		t.Fatalf("buffered descendant lost previously hidden hierarchy: %+v", node)
+	}
+	seen := make(map[string]bool)
+	for _, e := range rec.events {
+		if e.Type != event.TypeNodeDiscovered {
+			continue
+		}
+		if e.ParentID != "" && !seen[e.ParentID] {
+			t.Fatalf("published child before its previously hidden parent: %+v", e)
+		}
+		seen[e.NodeID] = true
+	}
+	if summary := session.Summary(); summary.Total != 3 || summary.Passed != 3 {
+		t.Fatalf("published structure changed the number of real test cases: %+v", summary)
 	}
 }
 
@@ -512,8 +579,8 @@ func TestParserDiagnosticsAndFinish(t *testing.T) {
 				t.Fatalf("unfinished result = %+v", e)
 			}
 			for _, e := range rec.events {
-				if e.NodeID == "bun:a.test.ts::suite:suite@0#1" && e.Type != event.TypeNodeDiscovered {
-					t.Fatalf("suite treated as test: %+v", e)
+				if e.NodeID == "bun:a.test.ts::suite:suite@0#1" {
+					t.Fatalf("empty suite became a runnable leaf: %+v", e)
 				}
 			}
 		})
@@ -530,6 +597,57 @@ func TestParserDiagnosticsAndFinish(t *testing.T) {
 	}
 	if len(rec.events) != 3 {
 		t.Fatalf("runtime diagnostic discovered repeatedly: %+v", rec.events)
+	}
+}
+
+func TestParserRuntimeDiagnosticsPreserveSourceAcrossAppends(t *testing.T) {
+	for _, priorInfrastructure := range []bool{false, true} {
+		name := "native error first"
+		if priorInfrastructure {
+			name = "message-only diagnostic first"
+		}
+		t.Run(name, func(t *testing.T) {
+			var rec parserRecorder
+			session := engine.New()
+			p := newRunParser("/PROJECT", func(e event.Event) {
+				rec.emit(e)
+				session.Apply(e)
+			})
+			if priorInfrastructure {
+				p.diagnostic("initial protocol problem")
+			}
+			now := time.Unix(100, 0)
+			feed(t, p, now,
+				`{"method":"LifecycleReporter.error","params":{"name":"Error","message":"module throw","urls":["/PROJECT/module.ts",""],"lineColumns":[2,7,2,1]}}`,
+				`{"method":"LifecycleReporter.error","params":{"name":"Error","message":"second module throw","urls":["bun:internal","/PROJECT/node_modules/pkg/index.js","file:///PROJECT/another%20module.ts"],"lineColumns":[1,1,3,4,8,9]}}`)
+			p.diagnostic("inspector transport closed")
+			node := session.Get(runtimeID)
+			wantFrames := []event.Frame{
+				{File: "/PROJECT/module.ts", Line: 2, Col: 7},
+				{File: "/PROJECT/another module.ts", Line: 8, Col: 9},
+			}
+			if node == nil || node.Status != event.StatusError || node.Failure == nil || !reflect.DeepEqual(node.Failure.Frames, wantFrames) {
+				t.Fatalf("runtime diagnostic lost accumulated native frames: %+v", node)
+			}
+			wantLocation := event.Location{File: "/PROJECT/module.ts", Line: 2, Col: 7}
+			if node.Location == nil || *node.Location != wantLocation || p.locs[runtimeID] != wantLocation {
+				t.Fatalf("runtime diagnostic lost first editor/Locate target: node=%+v cache=%+v", node.Location, p.locs[runtimeID])
+			}
+			wantMessage := "Error: module throw\n\nError: second module throw\n\ninspector transport closed"
+			if priorInfrastructure {
+				wantMessage = "initial protocol problem\n\n" + wantMessage
+			}
+			if node.Failure.Message != wantMessage {
+				t.Fatalf("runtime diagnostic overwrote earlier detail: %q", node.Failure.Message)
+			}
+			firstNative := rec.events[1]
+			if priorInfrastructure {
+				firstNative = rec.events[3]
+			}
+			if firstNative.Type != event.TypeNodeFinished || len(firstNative.Failure.Frames) != 1 || firstNative.Failure.Frames[0] != wantFrames[0] {
+				t.Fatalf("later diagnostic mutated a previously emitted native result: %+v", firstNative)
+			}
+		})
 	}
 }
 

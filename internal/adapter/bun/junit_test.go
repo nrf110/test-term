@@ -223,7 +223,7 @@ func TestReconcileMalformedReport(t *testing.T) {
 	if err := p.reconcile([]byte(data)); err != nil {
 		t.Fatal(err)
 	}
-	e := rec.last(t, event.TypeNodeFinished, "bun:a space::name.test.ts::test:a+%26+b%3A%3Ac@1#1")
+	e := rec.last(t, event.TypeNodeFinished, "bun:a space%3A%3Aname.test.ts::test:a+%26+b%3A%3Ac@1#1")
 	if e.Status != event.StatusFail || !strings.Contains(e.Failure.Message, "assertion <detail>") {
 		t.Fatalf("XML failure=%+v", e)
 	}

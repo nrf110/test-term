@@ -56,14 +56,18 @@ func TestBunMissingReportAllowance(t *testing.T) {
 
 func TestBunFilePrefixedRawPathsAndAbsoluteURLs(t *testing.T) {
 	root := t.TempDir()
-	names := []string{"file:case.test.ts", "file:case%20name.test.ts", "file:case with space.test.ts"}
-	for _, name := range names {
+	names := map[string]string{
+		"file:case.test.ts":            "bun:file%3Acase.test.ts",
+		"file:case%20name.test.ts":     "bun:file%3Acase%2520name.test.ts",
+		"file:case with space.test.ts": "bun:file%3Acase with space.test.ts",
+	}
+	for name, wantID := range names {
 		id, abs, err := fileIdentity(root, name)
-		canonical, canonicalErr := filepath.EvalSymlinks(root)
+		canonical, canonicalErr := canonicalPath(root)
 		if canonicalErr != nil {
 			t.Fatal(canonicalErr)
 		}
-		if err != nil || id != "bun:"+name || abs != filepath.Join(canonical, name) {
+		if err != nil || id != wantID || abs != filepath.Join(canonical, name) {
 			t.Fatalf("raw path %q: id=%q abs=%q err=%v", name, id, abs, err)
 		}
 	}
@@ -128,7 +132,7 @@ func TestRealBunRawFilePrefixedFilename(t *testing.T) {
 	if err := a.Discover(ctx, dir, s.Apply); err != nil {
 		t.Fatal(err)
 	}
-	selection := adapter.Selection{NodeIDs: []string{"bun:" + filename}}
+	selection := adapter.Selection{NodeIDs: []string{"bun:file%3Acase.test.ts"}}
 	for range 2 {
 		if err := a.Run(ctx, dir, selection, s.Apply); err != nil {
 			t.Fatal(err)
@@ -182,5 +186,160 @@ func TestRealBunRuntimeDiagnosticKeepsSymlinkedFile(t *testing.T) {
 	}
 	if summary := s.Summary(); summary.Errored != 1 {
 		t.Fatalf("runtime error disappeared from summary: %+v", summary)
+	}
+}
+
+func TestRealBunFileCannotImpersonateTestIdentity(t *testing.T) {
+	requireBun(t)
+	dir := t.TempDir()
+	const collision = "a.test.ts::test:foo@2#1"
+	const fooID = "bun:a.test.ts::test:foo@2#1"
+	const barFileID = "bun:a.test.ts%3A%3Atest%3Afoo@2#1"
+	const barID = barFileID + "::test:bar@2#1"
+	writeBunFiles(t, dir, map[string]string{
+		"a.test.ts": "import {test} from 'bun:test';\ntest('foo',()=>{});\n",
+		collision:   "import {test} from 'bun:test';\ntest('bar',()=>{});\n",
+	})
+	if err := os.Symlink(filepath.Join(dir, collision), filepath.Join(dir, "b.test.ts")); err != nil {
+		t.Fatal(err)
+	}
+	a := New()
+	s := engine.New()
+	ctx := runContext(t)
+	if err := a.Discover(ctx, dir, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ selected, finished []string }{
+		{nil, []string{fooID, barID}},
+		{[]string{fooID}, []string{fooID}},
+		{[]string{barFileID}, []string{barID}},
+		{[]string{barID}, []string{barID}},
+	} {
+		finished := make(map[string]bool)
+		if err := a.Run(ctx, dir, adapter.Selection{NodeIDs: tc.selected}, func(e event.Event) {
+			s.Apply(e)
+			if e.Type == event.TypeNodeFinished {
+				finished[e.NodeID] = true
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(finished) != len(tc.finished) {
+			t.Fatalf("selection %v ran unexpected tests: %v", tc.selected, finished)
+		}
+		for _, id := range tc.finished {
+			if !finished[id] {
+				t.Fatalf("selection %v did not run %q: %v", tc.selected, id, finished)
+			}
+		}
+		foo, bar := named(t, s, "foo"), named(t, s, "bar")
+		if foo.Kind != event.KindTest || bar.Kind != event.KindTest || foo.Status != event.StatusPass || bar.Status != event.StatusPass {
+			t.Fatalf("file collision lost test outcomes: foo=%+v bar=%+v", foo, bar)
+		}
+		for _, tc := range []struct{ id, file string }{
+			{foo.ID, "a.test.ts"},
+			{bar.ID, collision},
+		} {
+			if loc, ok := a.Locate(tc.id); !ok || filepath.Base(loc.File) != tc.file || loc.Line != 2 {
+				t.Fatalf("collision changed editor target %q: %+v, %v", tc.id, loc, ok)
+			}
+		}
+		if summary := s.Summary(); summary.Total != 2 || summary.Passed != 2 {
+			t.Fatalf("file collision changed summary: %+v", summary)
+		}
+	}
+}
+
+func TestRealBunCaseAliasedProject(t *testing.T) {
+	requireBun(t)
+	base := t.TempDir()
+	root := filepath.Join(base, "case-project")
+	writeBunFiles(t, root, map[string]string{
+		"case.test.ts": "import {test} from 'bun:test';\ntest('case alias',()=>{});\n",
+	})
+	alias := filepath.Join(base, "CASE-PROJECT")
+	if _, err := os.Stat(alias); errors.Is(err, os.ErrNotExist) {
+		t.Skip("case-sensitive filesystem")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	a := New()
+	s := engine.New()
+	ctx := runContext(t)
+	if err := a.Discover(ctx, alias, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := a.Run(ctx, alias, adapter.Selection{NodeIDs: []string{"bun:case.test.ts"}}, s.Apply); err != nil {
+			t.Fatal(err)
+		}
+		if summary := s.Summary(); summary.Total != 1 || summary.Passed != 1 {
+			t.Fatalf("case alias produced duplicate roots or unresolved outcomes: %+v", summary)
+		}
+		node := s.Get("bun:case.test.ts::test:case+alias@2#1")
+		if node == nil || node.ParentID != "bun:case.test.ts" || node.Location == nil || filepath.Base(node.Location.File) != "case.test.ts" || s.Get(runtimeID) != nil {
+			t.Fatalf("case alias changed native identity: %+v", node)
+		}
+	}
+}
+
+func TestRealBunRuntimeDiagnosticSource(t *testing.T) {
+	requireBun(t)
+	dir := t.TempDir()
+	writeBunFiles(t, dir, map[string]string{
+		"setup.test.ts": "import 'bun:test';\nthrow new Error('setup failure');\n",
+	})
+	a := New()
+	s := engine.New()
+	ctx := runContext(t)
+	if err := a.Discover(ctx, dir, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Run(ctx, dir, adapter.Selection{}, s.Apply); err == nil {
+		t.Fatal("module error was not reported")
+	}
+	path, err := canonicalPath(filepath.Join(dir, "setup.test.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := s.Get(runtimeID)
+	if node == nil || node.Status != event.StatusError || node.Failure == nil || len(node.Failure.Frames) == 0 {
+		t.Fatalf("runtime error lost its failure context: %+v", node)
+	}
+	frame := node.Failure.Frames[0]
+	loc, ok := a.Locate(runtimeID)
+	if frame.File != path || frame.Line != 2 || frame.Col <= 0 || !ok || loc.File != frame.File || loc.Line != frame.Line || loc.Col != frame.Col {
+		t.Fatalf("runtime error lost source navigation: frame=%+v location=%+v found=%v", frame, loc, ok)
+	}
+}
+
+func TestRealBunEmptyDescribesDoNotBecomeRunnableLeaves(t *testing.T) {
+	requireBun(t)
+	dir := t.TempDir()
+	writeBunFiles(t, dir, map[string]string{
+		"empty.test.ts": "import {describe,test} from 'bun:test';\ndescribe('empty',()=>{});\ndescribe('outer',()=>{describe('also empty',()=>{});test('ok',()=>{});});\n",
+	})
+	a := New()
+	s := engine.New()
+	ctx := runContext(t)
+	if err := a.Discover(ctx, dir, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := a.Run(ctx, dir, adapter.Selection{}, s.Apply); err != nil {
+			t.Fatal(err)
+		}
+		if summary := s.Summary(); summary.Total != 1 || summary.Passed != 1 {
+			t.Fatalf("empty describes polluted runnable results: %+v", summary)
+		}
+		outer, child := named(t, s, "outer"), named(t, s, "ok")
+		if child.ParentID != outer.ID || outer.Kind != event.KindSuite {
+			t.Fatalf("nonempty describe hierarchy lost: outer=%+v child=%+v", outer, child)
+		}
+		for _, node := range collectNodes(s) {
+			if node.Kind == event.KindSuite && len(node.Children) == 0 {
+				t.Fatalf("empty describe published as a runnable leaf: %+v", node)
+			}
+		}
 	}
 }

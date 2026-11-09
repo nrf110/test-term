@@ -333,7 +333,7 @@ func TestRealBunLargeFailureAndExactPath(t *testing.T) {
 	if err := a.Discover(ctx, dir, s.Apply); err != nil {
 		t.Fatal(err)
 	}
-	id := "bun:" + filename
+	id := "bun:file with %3A%3A spaces.test.ts"
 	if err := a.Run(ctx, dir, adapter.Selection{NodeIDs: []string{id}}, s.Apply); err != nil {
 		t.Fatal(err)
 	}

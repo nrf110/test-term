@@ -130,10 +130,13 @@ func shellWord(source string, i int) (string, int, bool) {
 		if quote == 0 && strings.ContainsRune(" \t\r\n;&|()<>", rune(c)) {
 			break
 		}
+		next := i + 1
+		if c == '$' {
+			next = shellContinuationEnd(source, next)
+		}
 		if quote == 0 && c == '$' {
-			start := shellContinuationEnd(source, i+1)
-			if start < len(source) && source[start] == '\'' {
-				end, ok := shellANSIQuote(source, start+1, nil)
+			if next < len(source) && source[next] == '\'' {
+				end, ok := shellANSIQuote(source, next+1, nil)
 				if !ok {
 					return "", end, false
 				}
@@ -153,12 +156,12 @@ func shellWord(source string, i int) (string, int, bool) {
 			i += 2
 			continue
 		}
-		if quote != '\'' && (c == '`' || c == '$' && i+1 < len(source) && (source[i+1] == '(' || source[i+1] == '{')) {
+		if quote != '\'' && (c == '`' || c == '$' && next < len(source) && (source[next] == '(' || source[next] == '{')) {
 			start, close := i+1, byte('`')
 			if c == '$' {
-				start++
+				start = next + 1
 				close = ')'
-				if source[i+1] == '{' {
+				if source[next] == '{' {
 					close = '}'
 				}
 			}
@@ -188,15 +191,22 @@ func shellWord(source string, i int) (string, int, bool) {
 // heredoc inside a substitution) is rejected rather than exposing its contents.
 func shellOpaque(source string, i int, close byte) (int, bool) {
 	var quote byte
+	// Continuations do not create word boundaries; escaped characters and
+	// quoted or expanded words do not turn a following hash into a comment.
+	wordBoundary := true
 	for i < len(source) {
 		c := source[i]
+		next := i + 1
+		if c == '$' {
+			next = shellContinuationEnd(source, next)
+		}
 		if quote == 0 && c == '$' {
-			start := shellContinuationEnd(source, i+1)
-			if start < len(source) && source[start] == '\'' {
-				end, ok := shellANSIQuote(source, start+1, nil)
+			if next < len(source) && source[next] == '\'' {
+				end, ok := shellANSIQuote(source, next+1, nil)
 				if !ok {
 					return end, false
 				}
+				wordBoundary = false
 				i = end
 				continue
 			}
@@ -204,6 +214,9 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 		if c == '\\' && quote != '\'' {
 			if i+1 == len(source) {
 				return i, false
+			}
+			if source[i+1] != '\n' {
+				wordBoundary = false
 			}
 			i += 2
 			continue
@@ -218,13 +231,13 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 		if quote == 0 && c == close {
 			return i + 1, true
 		}
-		if quote != '\'' && (c == '`' || c == '$' && i+1 < len(source) && (source[i+1] == '(' || source[i+1] == '{') || close != '}' && quote == 0 && c == '(') {
+		if quote != '\'' && (c == '`' || c == '$' && next < len(source) && (source[next] == '(' || source[next] == '{') || close != '}' && quote == 0 && c == '(') {
 			start, nestedClose := i+1, byte(')')
 			if c == '`' {
 				nestedClose = '`'
 			} else if c == '$' {
-				start++
-				if source[i+1] == '{' {
+				start = next + 1
+				if source[next] == '{' {
 					nestedClose = '}'
 				}
 			}
@@ -233,6 +246,7 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 			if !ok {
 				return i, false
 			}
+			wordBoundary = c == '('
 			continue
 		}
 		// Parameter-default text is opaque expansion content, not a command
@@ -240,12 +254,13 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 		if close != '}' && quote == 0 && strings.HasPrefix(source[i:], "<<") {
 			return i, false
 		}
-		if close != '}' && quote == 0 && c == '#' && (i == 0 || strings.ContainsRune(" \t\r\n;|&(", rune(source[i-1]))) {
+		if close != '}' && quote == 0 && c == '#' && wordBoundary {
 			for i < len(source) && source[i] != '\n' {
 				i++
 			}
 			continue
 		}
+		wordBoundary = quote == 0 && strings.ContainsRune(" \t\r\n;|&()<>", rune(c))
 		if c == '\'' || c == '"' {
 			if quote == 0 {
 				quote = c
@@ -320,6 +335,18 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 				i = end
 				continue
 			}
+		}
+		if quote == 0 && c == '`' {
+			end, ok := shellOpaque(source, i+1, '`')
+			if !ok || strings.ContainsAny(source[i+1:end-1], "'\"\\") {
+				return doc, end, false
+			}
+			// Backtick-shaped delimiters are literal too. Consume their
+			// punctuation as one token so it cannot become command text.
+			delimiter.WriteString(source[i:end])
+			hasDelimiter = true
+			i = end
+			continue
 		}
 		if quote == 0 && strings.ContainsRune(" \t\r\n;&|()<>", rune(c)) {
 			break

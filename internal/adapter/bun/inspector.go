@@ -116,6 +116,9 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 			diagnosticOnly = false
 			if file, ok := a.files[id]; ok && !seen[file] {
 				seen[file] = true
+				if entrypoint := a.entrypoints[file]; entrypoint != "" {
+					file = entrypoint
+				}
 				args = append(args, file)
 			}
 		}

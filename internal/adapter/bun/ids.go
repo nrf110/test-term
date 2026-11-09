@@ -8,12 +8,12 @@ import (
 	"strings"
 )
 
-// File identities use relative paths, which can never start with a slash.
+// File identities escape colons so raw paths cannot impersonate child identities.
 const runtimeID = "bun:/runtime"
 
 // fileIdentity normalizes file URLs and path aliases before computing the stable
-// project-relative identity. Existing symlinks are resolved for both operands so
-// Bun's real paths (notably /private/tmp on macOS) match static discovery.
+// project-relative identity. Existing aliases resolve to the filesystem's spelling
+// so Bun's canonical runtime paths match discovery on case-insensitive volumes.
 func fileIdentity(root, path string) (id string, abs string, err error) {
 	if path == "file:" {
 		return "", "", fmt.Errorf("Bun file URL has no path")
@@ -36,21 +36,28 @@ func fileIdentity(root, path string) (id string, abs string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	if canonical, resolveErr := filepath.EvalSymlinks(root); resolveErr == nil {
+	if canonical, resolveErr := canonicalPath(root); resolveErr == nil {
 		root = canonical
 	}
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(root, path)
 	}
 	abs = filepath.Clean(path)
-	if canonical, resolveErr := filepath.EvalSymlinks(abs); resolveErr == nil {
+	if canonical, resolveErr := canonicalPath(abs); resolveErr == nil {
 		abs = canonical
 	}
 	rel, err := filepath.Rel(root, abs)
 	if err != nil {
 		return "", "", err
 	}
-	return "bun:" + filepath.ToSlash(rel), abs, nil
+	return "bun:" + fileIDEscapes.Replace(filepath.ToSlash(rel)), abs, nil
+}
+
+var fileIDEscapes = strings.NewReplacer("%", "%25", ":", "%3A")
+
+func fileDisplayName(id string) string {
+	name, _ := url.PathUnescape(strings.TrimPrefix(id, "bun:"))
+	return name
 }
 
 func childIdentity(parent, kind, name string, line, occurrence int) string {

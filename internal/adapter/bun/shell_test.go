@@ -47,6 +47,52 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "continued dollar command expansion stays in assignment",
+			command: "X=$\\\n(printf value) bun test",
+			want:    true,
+		},
+		{
+			name:    "continued dollar parameter expansion stays in assignment",
+			command: "X=$\\\n{VALUE:-value} bun test",
+			want:    true,
+		},
+		{
+			name:    "multiple continuations before assignment expansion opener",
+			command: "X=$\\\n\\\n(printf value) env Y=yes bun test",
+			want:    true,
+		},
+		{
+			name:    "continued command expansion inside quoted assignment",
+			command: "X=\"$\\\n(printf value)\" bun test",
+			want:    true,
+		},
+		{
+			name:    "continued parameter expansion inside quoted assignment",
+			command: "X=\"$\\\n{VALUE:-value}\" bun test",
+			want:    true,
+		},
+		{
+			name:    "nested continued command expansion stays opaque",
+			command: "echo \"$(printf '%s' $\\\n(printf value; bun test))\" && vitest --run",
+		},
+		{
+			name:    "literal command after nested continued expansion",
+			command: "echo \"$(printf '%s' $\\\n(printf value))\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "nested continued parameter expansion stays opaque",
+			command: "echo \"$(printf '%s' $\\\n{VALUE:-'; bun test'})\" && vitest --run",
+		},
+		{
+			name:    "continued expansion contents are not command evidence",
+			command: "echo $\\\n(printf value; bun test) && vitest --run",
+		},
+		{
+			name:    "continued parameter contents are not command evidence",
+			command: "echo $\\\n{VALUE:-value; bun test} && vitest --run",
+		},
+		{
 			name:    "literal command after parameter expansion",
 			command: `echo "${MESSAGE:-"Use npm test; bun test is unsupported"}"; bun test`,
 			want:    true,
@@ -100,6 +146,53 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			name:    "literal command after commented substitution",
 			command: "echo \"$(printf example # ) ; bun test\n)\" && bun test",
 			want:    true,
+		},
+		{
+			name:    "continued word hash is not a substitution comment",
+			command: "echo \"$(printf foo\\\n# )\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "multiple continuations do not create a comment boundary",
+			command: "echo \"$(printf foo\\\n\\\n# )\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "continued hash in nested substitution remains a word",
+			command: "echo \"$(printf '%s' \"$(printf foo\\\n# )\")\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "continued hash after quoted word remains a word",
+			command: "echo \"$(printf 'foo'\\\n# )\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "continued hash after expansion remains a word",
+			command: "echo \"$(printf $(printf foo)\\\n# )\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "escaped whitespace does not create a comment boundary",
+			command: "echo \"$(printf foo\\ \\\n# )\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "continued whitespace preserves genuine substitution comment",
+			command: "echo \"$(printf foo \\\n# )\"; bun test\n)\" && vitest --run",
+		},
+		{
+			name:    "literal command after continued genuine substitution comment",
+			command: "echo \"$(printf foo \\\n# )\"; bun test\n)\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "substitution opening remains a comment boundary after continuation",
+			command: "echo \"$(\\\n# )\"; bun test\nprintf foo)\" && vitest --run",
+		},
+		{
+			name:    "physical newline remains a genuine comment boundary",
+			command: "echo \"$(printf foo\n# )\"; bun test\n)\" && vitest --run",
 		},
 		{
 			name:    "ordinary ANSI word keeps escaped apostrophe opaque",
@@ -158,6 +251,45 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			name:    "literal command after substitution shaped heredoc delimiter",
 			command: "cat <<$(printf EOF)\n$\nbun test\n$(printf EOF)\nprintf done; bun test",
 			want:    true,
+		},
+		{
+			name:    "backtick shaped heredoc delimiter keeps semicolons literal",
+			command: "cat <<''`E; bun test; E`\n`X\n`E\n`E; bun test; E`\nprintf AFTER",
+		},
+		{
+			name:    "literal command after backtick shaped heredoc delimiter",
+			command: "cat <<''`E; bun test; E`\n`X\n`E\n`E; bun test; E`\nprintf AFTER; bun test",
+			want:    true,
+		},
+		{
+			name:    "unquoted backtick shaped heredoc delimiter remains literal",
+			command: "cat <<`E; bun test; E`\n`E\nbun test\n`E; bun test; E`\nprintf AFTER",
+		},
+		{
+			name:    "literal command after unquoted backtick shaped delimiter",
+			command: "cat <<`E; bun test; E`\npayload\n`E; bun test; E`\nbun test",
+			want:    true,
+		},
+		{
+			name:    "concatenated backtick shaped delimiter remains one word",
+			command: "cat <<END`E; bun test; E`TAIL\nEND`E\nbun test\nEND`E; bun test; E`TAIL\nvitest --run",
+		},
+		{
+			name:    "literal command after concatenated backtick shaped delimiter",
+			command: "cat <<END`E; bun test; E`TAIL\npayload\nEND`E; bun test; E`TAIL\nbun test",
+			want:    true,
+		},
+		{
+			name:    "backtick shaped delimiter with nested quotes stays conservative",
+			command: "cat <<''`E\"; bun test; \"E`\n`E\nbun test\n`E\"; bun test; \"E`\nvitest --run",
+		},
+		{
+			name:    "backtick shaped delimiter with escapes stays conservative",
+			command: "cat <<''`E\\`; bun test; E`\n`E\nbun test\n`E\\`; bun test; E`\nvitest --run",
+		},
+		{
+			name:    "unterminated backtick shaped delimiter rejects earlier candidate",
+			command: "bun test; cat <<''`E; bun test\npayload",
 		},
 		{
 			name:    "continued dollar preserves substitution shaped delimiter",

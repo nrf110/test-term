@@ -28,6 +28,7 @@ type testRecord struct {
 	stableID string
 	kind     event.Kind
 	runnable string // Native entrypoint, independent of the declaration source.
+	location *event.Location
 	pending  []transition
 }
 
@@ -46,22 +47,23 @@ type transition struct {
 // runParser belongs to one run and is used only by the transport coordinator.
 // Numeric inspector IDs never escape this parser into the persistent test tree.
 type runParser struct {
-	root          string
-	emit          adapter.Emit
-	locs          map[string]event.Location
-	files         map[string]string
-	failed        bool
-	hadDiagnostic bool
-	diagnostics   []string
-	scripts       map[string]string
-	fileIDs       map[string]string
-	currentFile   string
-	ownerPrefix   string
-	records       map[int]*testRecord
-	declarations  []*testRecord
-	active        map[int]*execution
-	discovered    map[string]bool
-	terminal      map[string]event.Event
+	root             string
+	emit             adapter.Emit
+	locs             map[string]event.Location
+	files            map[string]string
+	failed           bool
+	hadDiagnostic    bool
+	diagnostics      []string
+	diagnosticFrames []event.Frame
+	scripts          map[string]string
+	fileIDs          map[string]string
+	currentFile      string
+	ownerPrefix      string
+	records          map[int]*testRecord
+	declarations     []*testRecord
+	active           map[int]*execution
+	discovered       map[string]bool
+	terminal         map[string]event.Event
 }
 
 func newRunParser(root string, emit adapter.Emit) *runParser {
@@ -180,7 +182,7 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 			if failure.Message == "" {
 				failure.Message = "Bun error outside a running test"
 			}
-			p.diagnostic(failure.Message)
+			p.diagnosticFailure(failure)
 			return nil
 		}
 		if len(p.active) > 1 {
@@ -316,15 +318,13 @@ func (p *runParser) resolve() error {
 			if blocked {
 				continue
 			}
-			if found.ParentID == 0 {
-				p.ensure(parentID, "", strings.TrimPrefix(parentID, "bun:"), event.KindFile, &event.Location{File: record.runnable})
-			}
 			record.stableID = childIdentity(parentID, string(record.kind), found.Name, found.Line, occurrence)
-			var loc *event.Location
 			if abs != "" {
-				loc = &event.Location{File: abs, Line: found.Line}
+				record.location = &event.Location{File: abs, Line: found.Line}
 			}
-			p.ensure(record.stableID, parentID, found.Name, record.kind, loc)
+			if record.kind == event.KindTest {
+				p.publish(record)
+			}
 			for _, action := range record.pending {
 				p.apply(record, action)
 			}
@@ -333,6 +333,23 @@ func (p *runParser) resolve() error {
 		}
 	}
 	return nil
+}
+
+// A describe is structural metadata, not a runnable leaf. Keep its identity
+// without publishing it until a real test needs the complete ancestor chain.
+func (p *runParser) publish(record *testRecord) {
+	if p.discovered[record.stableID] {
+		return
+	}
+	parentID := p.fileIDs[record.runnable]
+	if record.found.ParentID > 0 {
+		parent := p.records[record.found.ParentID]
+		p.publish(parent)
+		parentID = parent.stableID
+	} else {
+		p.ensure(parentID, "", fileDisplayName(parentID), event.KindFile, &event.Location{File: record.runnable})
+	}
+	p.ensure(record.stableID, parentID, record.found.Name, record.kind, record.location)
 }
 
 func (p *runParser) ensure(id, parent, name string, kind event.Kind, loc *event.Location) {
@@ -475,13 +492,38 @@ func (p *runParser) errorDetail(params json.RawMessage) (event.Failure, error) {
 }
 
 func (p *runParser) diagnostic(message string) {
-	if !p.hadDiagnostic {
-		p.emit(event.NodeDiscovered(runtimeID, "", "Bun runtime", event.KindTest, nil))
+	p.diagnosticFailure(event.Failure{Message: message})
+}
+
+func (p *runParser) diagnosticFailure(failure event.Failure) {
+	var loc *event.Location
+	newLocation := false
+	if cached, ok := p.locs[runtimeID]; ok {
+		loc = &cached
+	} else {
+		for _, frame := range failure.Frames {
+			if frame.Line > 0 {
+				loc = &event.Location{File: frame.File, Line: frame.Line, Col: frame.Col}
+				p.locs[runtimeID] = *loc
+				newLocation = true
+				break
+			}
+		}
+	}
+	// A later lifecycle error may supply source metadata after a message-only
+	// infrastructure diagnostic. Refresh metadata without replacing its result.
+	if !p.hadDiagnostic || newLocation {
+		p.discovered[runtimeID] = true
+		p.emit(event.NodeDiscovered(runtimeID, "", "Bun runtime", event.KindTest, loc))
 		p.hadDiagnostic = true
 	}
-	p.diagnostics = append(p.diagnostics, message)
+	p.diagnostics = append(p.diagnostics, failure.Message)
+	p.diagnosticFrames = append(p.diagnosticFrames, failure.Frames...)
 	p.failed = true
-	p.emit(event.NodeFinished(runtimeID, event.StatusError, 0, &event.Failure{Message: strings.Join(p.diagnostics, "\n\n")}))
+	p.emit(event.NodeFinished(runtimeID, event.StatusError, 0, &event.Failure{
+		Message: strings.Join(p.diagnostics, "\n\n"),
+		Frames:  p.diagnosticFrames,
+	}))
 }
 
 func (p *runParser) unresolved() bool {

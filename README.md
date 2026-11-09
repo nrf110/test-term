@@ -99,20 +99,24 @@ Quoted command examples (including ANSI-C strings), nested command substitutions
 heredoc input (including ANSI-C quoting, literal substitution-shaped delimiters,
 continued logical lines, and indented continued headers), commented-out imports,
 and JSX text remain opaque to detection, including JSX tag comments and generic
-components. Backslash-newline continuations can join `&&` and `||` command
-prefixes. ANSI-C delimiter escapes shared by Bash 3.2 and newer are decoded;
+components. Backslash-newline continuations preserve expansion openers and logical
+comment boundaries, and can join `&&` and `||` command prefixes. Backtick-shaped
+heredoc delimiters remain literal. ANSI-C delimiter escapes shared by Bash 3.2 and
+newer are decoded;
 locale-translated delimiters and version-dependent Unicode or control-escape forms
 conservatively provide no script evidence.
 Executable JSX expressions, constrained TSX generic arrows, TypeScript angle,
-non-null and compound type assertions, optional and generic `require` calls
-(including nested type-parameter defaults and mapped types), BOM-prefixed imports,
-escaped module specifiers, quoted namespace exports, and generic dynamic import
-options are recognized using the source file's lexical mode. Bun-accepted legacy
-escapes are recognized in strict and module sources as well as CommonJS.
+non-null and compound type assertions, parenthesized, optional and generic `require`
+calls (including escaped identifiers, nested type-parameter defaults and mapped
+types), BOM-prefixed imports, escaped module specifiers, quoted namespace exports,
+and generic dynamic import options are recognized using the source file's lexical
+mode. Bun-accepted legacy escapes are recognized in strict and module sources as
+well as CommonJS.
 JSX and template expression containers preserve argument boundaries. Type-argument
 lookahead is shared across call matching instead of repeatedly scanning comparison
 suffixes. Regular expressions remain distinct from division after ASI declarations,
-TypeScript aliases, generic interface/class declarations, typed function declarations,
+TypeScript aliases and variable annotations, generic interface/class declarations,
+modified class declarations, typed function/method bodies, ambient signatures,
 restricted statements, `for await` loops, class static blocks, conditionals, catch
 blocks, and member calls, including private members. Unicode line endings, JSX
 whitespace, and trailing-comma calls are honored. Parameter defaults remain opaque,
@@ -123,10 +127,15 @@ Discovery lists test files without executing them and honors the case-sensitive
 matching Bun's handling of unknown keys. Non-string script entries do not suppress
 valid native-test commands in other entries. Relative `test.root` values resolve
 from the physical project directory, including projects opened through symlinks;
-missing or dangling configured roots produce discovery errors.
+missing or dangling configured roots produce discovery errors. macOS case aliases
+resolve to the same physical identities and source locations. File IDs escape `%`
+and `:` without changing displayed filenames, keeping raw paths distinct from
+generated suite/test IDs. Symlink entrypoints retain their runnable filenames for
+selected reruns, independently of their canonical source locations.
 Suites and cases populate live during execution, including nested describes,
-skipped tests, and repeated `test.each` cases. Bun's configuration and preloads
-remain in effect.
+skipped tests, and repeated `test.each` cases. Empty describes retain internal
+metadata but appear only when a test descendant needs their hierarchy; empty files
+remain discoverable. Bun's configuration and preloads remain in effect.
 
 Results stream through Bun's inspector as tests run. Because Bun can drop final
 inspector events during shutdown, `tt` also reads Bun's native JUnit report to
@@ -166,6 +175,8 @@ Concurrent errors without an inspector test ID are labeled as shared context rat
 than attributed to an arbitrary test. Source previews are shown in source order.
 Ambiguous frame locations stay in labeled context text, not editor jump targets.
 Only uniquely attributed user frames override declaration source locations.
+Setup and other out-of-test errors retain their usable user frames and first
+source jump target, including when later infrastructure diagnostics are appended.
 Empty exception names/messages are accepted as native error details; active tests
 retain ordinary or expected-failure outcomes instead of becoming protocol errors.
 Unexpected inspector transport failures, including oversized messages, remain
