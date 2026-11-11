@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nrf110/test-term/internal/event"
 )
@@ -560,5 +561,69 @@ func TestBunCaseAliasedPaths(t *testing.T) {
 	}
 	if len(events) != 1 || events[0].NodeID != "bun:Case.test.ts" || events[0].Location.File != canonical {
 		t.Fatalf("case-aliased discovery: %+v", events)
+	}
+}
+
+func TestBunLinkedDirectoryDiscovery(t *testing.T) {
+	base := t.TempDir()
+	root, external := filepath.Join(base, "project"), filepath.Join(base, "external")
+	writeBunFiles(t, root, map[string]string{"package.json": "{}"})
+	writeBunFiles(t, external, map[string]string{
+		"native.test.ts":         "import {test} from 'bun:test';test('linked',()=>{});",
+		".hidden/hidden.test.ts": "import 'bun:test';",
+		"vendor/vendor.test.ts":  "import 'bun:test';",
+		"dist/dist.test.ts":      "import 'bun:test';",
+	})
+	for _, name := range []string{"tests", "another"} {
+		if err := os.Symlink(external, filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(root, filepath.Join(external, "cycle")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "missing"), filepath.Join(root, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	a := New()
+	var nodes []event.Event
+	if err := a.Discover(ctx, root, func(e event.Event) { nodes = append(nodes, e) }); err != nil {
+		t.Fatal(err)
+	}
+	source, err := canonicalPath(filepath.Join(external, "native.test.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 1 || nodes[0].NodeID != "bun:../external/native.test.ts" || nodes[0].Location.File != source {
+		t.Fatalf("directory aliases/cycle duplicated or lost source roots: %+v", nodes)
+	}
+	if detected, ok := a.Detect(root); !ok || detected.RootDir != root {
+		t.Fatalf("native import behind directory link was not detected at its project root: %+v, %v", detected, ok)
+	}
+	writeBunFiles(t, external, map[string]string{"native.test.ts": "export {};"})
+	if detected, ok := New().Detect(root); ok {
+		t.Fatalf("excluded directories behind links supplied detection evidence: %+v", detected)
+	}
+}
+
+func TestBunLinkedDirectoryCancellation(t *testing.T) {
+	base := t.TempDir()
+	root, external := filepath.Join(base, "project"), filepath.Join(base, "external")
+	writeBunFiles(t, root, map[string]string{"package.json": "{}"})
+	writeBunFiles(t, external, map[string]string{"only.test.ts": "import 'bun:test';"})
+	if err := os.Symlink(external, filepath.Join(root, "tests")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var nodes []event.Event
+	err := New().Discover(ctx, root, func(e event.Event) {
+		nodes = append(nodes, e)
+		cancel()
+	})
+	if !errors.Is(err, context.Canceled) || len(nodes) != 1 || nodes[0].NodeID != "bun:../external/only.test.ts" {
+		t.Fatalf("last-file cancellation through linked directory: err=%v nodes=%+v", err, nodes)
 	}
 }

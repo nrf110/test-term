@@ -28,7 +28,7 @@ func runsBunTests(source string) bool {
 			i += 2
 			continue
 		}
-		if c == ' ' || c == '\t' || c == '\r' {
+		if c == ' ' || c == '\t' {
 			i++
 			continue
 		}
@@ -127,7 +127,7 @@ func shellWord(source string, i int) (string, int, bool) {
 	var quote byte
 	for i < len(source) {
 		c := source[i]
-		if quote == 0 && strings.ContainsRune(" \t\r\n;&|()<>", rune(c)) {
+		if quote == 0 && strings.ContainsRune(" \t\n;&|()<>", rune(c)) {
 			break
 		}
 		next := i + 1
@@ -196,10 +196,7 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 	wordBoundary := true
 	for i < len(source) {
 		c := source[i]
-		next := i + 1
-		if c == '$' {
-			next = shellContinuationEnd(source, next)
-		}
+		next := shellContinuationEnd(source, i+1)
 		if quote == 0 && c == '$' {
 			if next < len(source) && source[next] == '\'' {
 				end, ok := shellANSIQuote(source, next+1, nil)
@@ -251,7 +248,7 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 		}
 		// Parameter-default text is opaque expansion content, not a command
 		// scope: its hashes, parentheses, and redirection text are literal.
-		if close != '}' && quote == 0 && strings.HasPrefix(source[i:], "<<") {
+		if close != '}' && quote == 0 && c == '<' && next < len(source) && source[next] == '<' {
 			return i, false
 		}
 		if close != '}' && quote == 0 && c == '#' && wordBoundary {
@@ -260,7 +257,7 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 			}
 			continue
 		}
-		wordBoundary = quote == 0 && strings.ContainsRune(" \t\r\n;|&()<>", rune(c))
+		wordBoundary = quote == 0 && strings.ContainsRune(" \t\n;|&()<>", rune(c))
 		if c == '\'' || c == '"' {
 			if quote == 0 {
 				quote = c
@@ -348,7 +345,7 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 			i = end
 			continue
 		}
-		if quote == 0 && strings.ContainsRune(" \t\r\n;&|()<>", rune(c)) {
+		if quote == 0 && strings.ContainsRune(" \t\n;&|()<>", rune(c)) {
 			break
 		}
 		if c == '\\' && quote != '\'' {
@@ -479,6 +476,11 @@ func shellANSIQuote(source string, start int, delimiter *strings.Builder) (int, 
 		// vanishes, while subsequent concatenated delimiter parts remain.
 		if c == 0 {
 			return end + 1, true
+		}
+		// Bash's internal quote markers alter these delimiter bytes on the
+		// baseline. Reject them rather than match a premature body terminator.
+		if c == 0x01 || c == 0x7f {
+			return end + 1, false
 		}
 		delimiter.WriteByte(c)
 	}

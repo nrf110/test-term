@@ -100,23 +100,28 @@ heredoc input (including ANSI-C quoting, literal substitution-shaped delimiters,
 continued logical lines, and indented continued headers), commented-out imports,
 and JSX text remain opaque to detection, including JSX tag comments and generic
 components. Backslash-newline continuations preserve expansion openers and logical
-comment boundaries, and can join `&&` and `||` command prefixes. Backtick-shaped
+comment boundaries, and can join `&&` and `||` command prefixes. Continued `<<`
+operators inside opaque compound scopes conservatively provide no script evidence.
+Carriage returns remain literal shell-word bytes, not separators. Backtick-shaped
 heredoc delimiters remain literal. ANSI-C delimiter escapes shared by Bash 3.2 and
-newer are decoded;
-locale-translated delimiters and version-dependent Unicode or control-escape forms
-conservatively provide no script evidence.
+newer are decoded; locale-translated delimiters, ambiguous SOH/DEL bytes, and
+version-dependent Unicode or control-escape forms provide no script evidence.
 Executable JSX expressions, constrained TSX generic arrows, TypeScript angle,
-non-null and compound type assertions, parenthesized, optional and generic `require`
-calls (including escaped identifiers, nested type-parameter defaults and mapped
+non-null and compound type assertions, asserted direct `require` callees, and
+parenthesized, optional and generic calls (including escaped identifiers,
+`as`/`satisfies`, nested type-parameter defaults and mapped
 types), BOM-prefixed imports, escaped module specifiers, quoted namespace exports,
 and generic dynamic import options are recognized using the source file's lexical
 mode. Bun-accepted legacy escapes are recognized in strict and module sources as
 well as CommonJS.
 JSX and template expression containers preserve argument boundaries. Type-argument
-lookahead is shared across call matching instead of repeatedly scanning comparison
-suffixes. Regular expressions remain distinct from division after ASI declarations,
+and erased-assertion lookahead is shared across call matching instead of repeatedly
+scanning comparison suffixes. Runtime operators cannot masquerade as type arguments;
+instantiation expressions preserve `instanceof`, XOR, and template-tag continuations.
+Regular expressions remain distinct from division after ASI declarations,
 TypeScript aliases and variable annotations, generic interface/class declarations,
-modified class declarations, typed function/method bodies, ambient signatures,
+decorated or modified class declarations, typed function/method bodies (including
+string/numeric names and class-field ASI boundaries), ambient signatures,
 restricted statements, `for await` loops, class static blocks, conditionals, catch
 blocks, and member calls, including private members. Unicode line endings, JSX
 whitespace, and trailing-comma calls are honored. Parameter defaults remain opaque,
@@ -132,6 +137,9 @@ resolve to the same physical identities and source locations. File IDs escape `%
 and `:` without changing displayed filenames, keeping raw paths distinct from
 generated suite/test IDs. Symlink entrypoints retain their runnable filenames for
 selected reruns, independently of their canonical source locations.
+Directory symlinks are followed once per physical directory, bounding cycles and
+duplicate aliases. Runtime-only file aliases are recovered lazily for selected
+reruns, including generated trees omitted by static discovery.
 Suites and cases populate live during execution, including nested describes,
 skipped tests, and repeated `test.each` cases. Empty describes retain internal
 metadata but appear only when a test descendant needs their hierarchy; empty files
@@ -140,6 +148,9 @@ remain discoverable. Bun's configuration and preloads remain in effect.
 Results stream through Bun's inspector as tests run. Because Bun can drop final
 inspector events during shutdown, `tt` also reads Bun's native JUnit report to
 repair missing terminal events when live declarations establish their identities.
+Focused runs can omit unstarted declarations; these become skipped only after live
+execution and ancestry establish which subset the report identifies. Ambiguous
+omissions remain reporting errors.
 Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
 duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
@@ -156,7 +167,10 @@ references and XML syntax remain reporting errors.
 Control-bearing entrypoint paths are matched against their native XML
 representation without changing runnable file identities or source locations.
 A passive module-resolution observer installed through the inspector identifies
-the native entrypoint before its declarations arrive. Imported helpers, including
+the native entrypoint before its declarations arrive. It also observes `bun:test`
+resolution to cover Bun's
+[extensionless-path plugin guard](https://github.com/oven-sh/bun/blob/bun-v1.3.5/src/transpiler.zig#L73-L83).
+Imported helpers, including
 top-level declarations and test-named sources outside the test root, stream live
 under their owning test file while retaining their original source locations.
 Empty names and declarations without source metadata remain in the live tree.

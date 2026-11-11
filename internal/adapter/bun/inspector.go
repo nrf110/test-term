@@ -126,6 +126,9 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 		if !diagnosticOnly && len(args) == 2 {
 			return report(errors.New("Bun selection contains no known test files"))
 		}
+		if err := a.resolveEntrypoints(ctx, dir, args[2:]); err != nil {
+			return report(fmt.Errorf("resolving Bun selection entrypoints: %w", err))
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err

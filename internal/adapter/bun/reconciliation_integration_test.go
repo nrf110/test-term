@@ -232,3 +232,55 @@ describe('\0', () => {
 		t.Fatalf("native control scopes were conflated after missing tail: %+v", summary)
 	}
 }
+
+func TestRealBunFocusedDuplicateDeclarations(t *testing.T) {
+	requireBun(t)
+	// Bun rejects .only in CI mode. This test deliberately exercises its normal
+	// focused-run behavior and cannot run in parallel with environment changes.
+	t.Setenv("CI", "false")
+	dir := ownershipProject(t)
+	writeBunFiles(t, dir, map[string]string{
+		"a.test.ts": "import {test} from 'bun:test';\nfor(let i=0;i<2;i++){if(i===0)test.only('same',()=>{});else test('same',()=>{});}\n",
+	})
+	a := New()
+	session := engine.New()
+	if err := a.Discover(runContext(t), dir, session.Apply); err != nil {
+		t.Fatal(err)
+	}
+	executed := childIdentity("bun:a.test.ts", "test", "same", 2, 1)
+	omitted := childIdentity("bun:a.test.ts", "test", "same", 2, 2)
+	var firstIDs map[string]bool
+	for attempt := range 2 {
+		if err := a.Run(runContext(t), dir, adapter.Selection{}, session.Apply); err != nil {
+			t.Fatalf("focused attempt %d: %v", attempt+1, err)
+		}
+		if node := session.Get(runtimeID); node != nil {
+			t.Fatalf("focused run produced runtime diagnostic: %+v", node)
+		}
+		for id, want := range map[string]event.Status{executed: event.StatusPass, omitted: event.StatusSkip} {
+			node := session.Get(id)
+			if node == nil || node.Status != want || node.ParentID != "bun:a.test.ts" || node.Location == nil || node.Location.Line != 2 {
+				t.Fatalf("focused declaration identity/outcome for %s: %+v, want %s", id, node, want)
+			}
+		}
+		if summary := session.Summary(); summary.Total != 2 || summary.Passed != 1 || summary.Skipped != 1 || summary.Errored != 0 || summary.Failed != 0 {
+			t.Fatalf("focused attempt %d summary: %+v", attempt+1, summary)
+		}
+		ids := make(map[string]bool)
+		for id := range collectNodes(session) {
+			ids[id] = true
+		}
+		if attempt == 0 {
+			firstIDs = ids
+		} else {
+			if len(ids) != len(firstIDs) {
+				t.Fatalf("focused rerun added nodes: before=%v after=%v", firstIDs, ids)
+			}
+			for id := range firstIDs {
+				if !ids[id] {
+					t.Fatalf("focused rerun lost stable identity %s", id)
+				}
+			}
+		}
+	}
+}

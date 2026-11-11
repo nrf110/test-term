@@ -151,35 +151,179 @@ func readTestConfig(root string) (bunConfig, error) {
 // walkTestFiles is shared by import-based detection and static discovery. The
 // root itself is never excluded, even when explicitly pointed into testdata.
 func walkTestFiles(ctx context.Context, root string, visit func(string) error) error {
+	return walkBunTestFiles(ctx, root, false, func(path string, _ fs.DirEntry) error { return visit(path) })
+}
+
+// Generated trees are cheap-discovery exclusions, not native Bun exclusions.
+// Retain logical paths for execution while using physical directories to detect
+// aliases and cycles. Ordinary directories need no extra realpath lookup.
+func walkBunTestFiles(ctx context.Context, root string, generated bool, visit func(string, fs.DirEntry) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	canonical, err := canonicalPath(root)
+	root, err := filepath.Abs(root)
 	if err != nil {
 		return err
 	}
-	root = canonical
-	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	physicalRoot, err := canonicalPath(root)
+	if err != nil {
+		return err
+	}
+	visited := make(map[string]bool)
+	var walk func(string, string) error
+	walk = func(logical, physical string) error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		if visited[physical] {
+			return nil
+		}
+		visited[physical] = true
+		entries, err := os.ReadDir(physical)
 		if err != nil {
 			return err
 		}
-		if entry.IsDir() {
-			if path != root && (skipDirs[entry.Name()] || strings.HasPrefix(entry.Name(), ".")) {
-				return filepath.SkipDir
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			return nil
-		}
-		if !testFileRe.MatchString(entry.Name()) {
-			return nil
-		}
-		if err := visit(path); err != nil {
-			return err
+			name := entry.Name()
+			excluded := strings.HasPrefix(name, ".") || skipDirs[name] && (!generated || name == "node_modules")
+			directory := entry.IsDir()
+			testFile := !directory && testFileRe.MatchString(name)
+			if excluded && (directory || !testFile) {
+				continue
+			}
+			link := entry.Type()&os.ModeSymlink != 0
+			if !directory && !link && !testFile {
+				continue
+			}
+			physicalPath := filepath.Join(physical, name)
+			path := physicalPath
+			if logical != physical {
+				path = filepath.Join(logical, name)
+			}
+			if link {
+				info, err := os.Stat(physicalPath)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				directory = err == nil && info.IsDir()
+			}
+			if directory {
+				if excluded {
+					continue
+				}
+				if link {
+					physicalPath, err = canonicalPath(physicalPath)
+					if err != nil {
+						return err
+					}
+				}
+				if err := walk(path, physicalPath); err != nil {
+					return err
+				}
+			} else if testFile {
+				if err := visit(path, entry); err != nil {
+					return err
+				}
+			}
 		}
 		return ctx.Err()
-	})
+	}
+	err = walk(physicalRoot, physicalRoot)
+	if err == fs.SkipAll {
+		return nil
+	}
+	return err
+}
+
+// Bun reports canonical entrypoints, even for file symlinks. Recover an eligible
+// filename lazily when a selected runtime-only target has lost its test suffix.
+// Ordinary selections use their cached paths without another filesystem walk.
+func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []string) error {
+	var missing map[string]bool
+	for _, file := range files {
+		if !testFileRe.MatchString(filepath.Base(file)) {
+			if missing == nil {
+				missing = make(map[string]bool)
+			}
+			missing[file] = true
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	root, err = canonicalPath(root)
+	if err != nil {
+		return err
+	}
+	config, err := readTestConfig(root)
+	if err != nil {
+		return err
+	}
+	roots := []string{root}
+	if config.Test != nil && config.Test.Root != "" {
+		testRoot := config.Test.Root
+		if !filepath.IsAbs(testRoot) {
+			testRoot = filepath.Join(root, testRoot)
+		}
+		if testRoot != root {
+			roots = append(roots, testRoot)
+		}
+	}
+	var aliases map[string]string
+	for _, searchRoot := range roots {
+		err := walkBunTestFiles(ctx, searchRoot, true, func(path string, entry fs.DirEntry) error {
+			if entry.Type()&os.ModeSymlink == 0 {
+				return nil
+			}
+			target, err := canonicalPath(path)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if missing[target] {
+				if aliases == nil {
+					aliases = make(map[string]string)
+				}
+				aliases[target] = path
+				delete(missing, target)
+				if len(missing) == 0 {
+					return fs.SkipAll
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if len(missing) == 0 {
+			break
+		}
+	}
+	if len(aliases) > 0 {
+		a.mu.Lock()
+		if a.entrypoints == nil {
+			a.entrypoints = make(map[string]string)
+		}
+		for file, path := range aliases {
+			a.entrypoints[file] = path
+		}
+		a.mu.Unlock()
+		for i, file := range files {
+			if alias := aliases[file]; alias != "" {
+				files[i] = alias
+			}
+		}
+	}
+	return nil
 }
 
 // Discover emits only file roots without invoking Bun or importing project code.

@@ -343,3 +343,116 @@ func TestRealBunEmptyDescribesDoNotBecomeRunnableLeaves(t *testing.T) {
 		}
 	}
 }
+
+func TestRealBunLinkedDirectoryImportDetection(t *testing.T) {
+	requireBun(t)
+	base := t.TempDir()
+	root, external := filepath.Join(base, "project"), filepath.Join(base, "external")
+	writeBunFiles(t, root, map[string]string{"package.json": "{}"})
+	writeBunFiles(t, external, map[string]string{
+		"native.test.ts": "import {test} from 'bun:test';test('directory link',()=>{});",
+	})
+	if err := os.Symlink(external, filepath.Join(root, "tests")); err != nil {
+		t.Fatal(err)
+	}
+	a := New()
+	detected, ok := a.Detect(root)
+	if !ok || detected.RootDir != root {
+		t.Fatalf("linked native project was not registered: %+v, %v", detected, ok)
+	}
+	s := engine.New()
+	ctx := runContext(t)
+	if err := a.Discover(ctx, root, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := a.Run(ctx, root, adapter.Selection{}, s.Apply); err != nil {
+			t.Fatal(err)
+		}
+		if sum := s.Summary(); sum.Total != 1 || sum.Passed != 1 {
+			t.Fatalf("linked directory runtime identities diverged from discovery: %+v", sum)
+		}
+		n := named(t, s, "directory link")
+		if n.ParentID != "bun:../external/native.test.ts" || s.Get(runtimeID) != nil {
+			t.Fatalf("linked file lost its identity: %+v", n)
+		}
+	}
+}
+
+func TestRealBunRuntimeOnlyAliasSelections(t *testing.T) {
+	requireBun(t)
+	base := t.TempDir()
+	root := filepath.Join(base, "project")
+	writeBunFiles(t, root, map[string]string{"package.json": bunScriptPackage(t, "bun test")})
+	titles := []string{"dist", "vendor", "testdata", "build", "coverage", "outside", "directory"}
+	sources := make(map[string]string)
+	for _, title := range titles {
+		source := filepath.Join(root, title, "source")
+		alias := filepath.Join(root, title, "entry.test.ts")
+		if title == "outside" {
+			source = filepath.Join(base, "external", "source")
+			alias = filepath.Join(root, "dist", "outside.test.ts")
+		}
+		if title == "directory" {
+			source = filepath.Join(base, "shared", "source")
+			alias = filepath.Join(base, "shared", "dist", "entry.test.ts")
+			if err := os.Symlink(filepath.Join(base, "shared"), filepath.Join(root, "tests")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeBunFiles(t, filepath.Dir(source), map[string]string{
+			filepath.Base(source): "import {test} from 'bun:test';test('" + title + "',()=>{});",
+		})
+		physical, err := filepath.EvalSymlinks(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sources[title] = physical
+		if err := os.MkdirAll(filepath.Dir(alias), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(source, alias); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := New()
+	s := engine.New()
+	ctx := runContext(t)
+	if err := a.Discover(ctx, root, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if roots := s.Snapshot(); len(roots) != 0 {
+		t.Fatalf("fixture is not runtime-only: %+v", roots)
+	}
+	if err := a.Run(ctx, root, adapter.Selection{}, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	for _, title := range titles {
+		n := named(t, s, title)
+		if n.Location == nil || n.Location.File != sources[title] || n.Location.Line != 1 {
+			t.Fatalf("runtime alias lost its physical source: %+v", n)
+		}
+		id, fileID := n.ID, n.ParentID
+		source := *n.Location
+		for _, selection := range []string{fileID, id} {
+			finished := make(map[string]bool)
+			if err := a.Run(ctx, root, adapter.Selection{NodeIDs: []string{selection}}, func(e event.Event) {
+				s.Apply(e)
+				if e.Type == event.TypeNodeFinished {
+					finished[e.NodeID] = true
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(finished) != 1 || !finished[id] {
+				t.Fatalf("runtime selection %q ran the wrong tests: %v", selection, finished)
+			}
+			if loc, ok := a.Locate(id); !ok || loc != source || named(t, s, title).ID != id {
+				t.Fatalf("runnable alias changed source or identity for %q: %+v, %v", id, loc, ok)
+			}
+			if sum := s.Summary(); sum.Total != len(titles) || sum.Passed != len(titles) || s.Get(runtimeID) != nil {
+				t.Fatalf("runtime alias selection corrupted outcomes: %+v", sum)
+			}
+		}
+	}
+}

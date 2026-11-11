@@ -13,14 +13,21 @@ import (
 const entrypointObserver = `(() => {
   const emit = console.debug.bind(console);
   const stringify = JSON.stringify;
+  let current;
   const report = () => {
-    if (Bun.main) emit(%q + stringify(Bun.main));
+    const main = Bun.main;
+    if (main && main !== current) {
+      current = main;
+      emit(%q + stringify(main));
+    }
   };
   const plugin = Bun.plugin;
   const clearAll = plugin.clearAll;
   const apply = Reflect.apply;
   const install = () => plugin({name: "tt-entrypoints", setup(build) {
     build.onResolve({filter: /.*/}, report);
+    // Bun skips file-plugin dispatch for dot-free extensionless paths.
+    build.onResolve({filter: /^test$/, namespace: "bun"}, report);
   }});
   // Clear project hooks normally, then restore only our passive observer.
   plugin.clearAll = function clearAllPlugins() {

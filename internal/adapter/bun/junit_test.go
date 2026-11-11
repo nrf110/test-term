@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -1135,6 +1136,233 @@ func TestReconcileDisjointDuplicatesKeepUnnamedOverlap(t *testing.T) {
 				if node := session.Get(id); node == nil || node.ParentID != parentB || node.Status != event.StatusSkip {
 					t.Fatalf("disjoint named duplicate changed: %+v", node)
 				}
+			}
+		})
+	}
+}
+
+func TestReconcileFocusedDuplicateOmissions(t *testing.T) {
+	for _, scenario := range []struct {
+		name      string
+		actions   []string
+		report    string
+		want      []event.Status
+		wantError bool
+	}{
+		{
+			name: "completed-first",
+			actions: []string{
+				`{"method":"TestReporter.start","params":{"id":1}}`,
+				`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`,
+			},
+			report: `<testcase name="same" line="2" time="0.900"/>`,
+			want:   []event.Status{event.StatusPass, event.StatusSkip, event.StatusSkip},
+		},
+		{
+			name:    "lost-second-terminal",
+			actions: []string{`{"method":"TestReporter.start","params":{"id":2}}`},
+			report:  `<testcase name="same" line="2" time="0.125"/>`,
+			want:    []event.Status{event.StatusSkip, event.StatusPass, event.StatusSkip},
+		},
+		{
+			name: "active-retry-changes-status",
+			actions: []string{
+				`{"method":"TestReporter.end","params":{"id":2,"status":"pass"}}`,
+				`{"method":"TestReporter.start","params":{"id":2}}`,
+				`{"method":"LifecycleReporter.error","params":{"message":"latest attempt"}}`,
+			},
+			report: `<testcase name="same" line="2"><failure message="report fallback"/></testcase>`,
+			want:   []event.Status{event.StatusSkip, event.StatusFail, event.StatusSkip},
+		},
+		{
+			name: "completed-mixed-statuses",
+			actions: []string{
+				`{"method":"TestReporter.end","params":{"id":1,"status":"fail"}}`,
+				`{"method":"TestReporter.end","params":{"id":3,"status":"pass"}}`,
+			},
+			report: `<testcase name="same" line="2"/><testcase name="same" line="2"><failure message="different report detail"/></testcase>`,
+			want:   []event.Status{event.StatusFail, event.StatusSkip, event.StatusPass},
+		},
+		{
+			name: "active-and-completed",
+			actions: []string{
+				`{"method":"TestReporter.start","params":{"id":1}}`,
+				`{"method":"TestReporter.end","params":{"id":3,"status":"fail"}}`,
+			},
+			report: `<testcase name="same" line="2"><failure/></testcase><testcase name="same" line="2"/>`,
+			want:   []event.Status{event.StatusPass, event.StatusSkip, event.StatusFail},
+		},
+		{
+			name:    "timeout",
+			actions: []string{`{"method":"TestReporter.start","params":{"id":3}}`},
+			report:  `<testcase name="same" line="2"><failure type="TimeoutError"/></testcase>`,
+			want:    []event.Status{event.StatusSkip, event.StatusSkip, event.StatusError},
+		},
+		{
+			name:    "completed-skip-without-start",
+			actions: []string{`{"method":"TestReporter.end","params":{"id":2,"status":"skip"}}`},
+			report:  `<testcase name="same" line="2"><skipped/></testcase>`,
+			want:    []event.Status{event.StatusSkip, event.StatusSkip, event.StatusSkip},
+		},
+		{
+			name:      "no-execution-evidence",
+			report:    `<testcase name="same" line="2"/>`,
+			want:      []event.Status{event.StatusPending, event.StatusPending, event.StatusPending},
+			wantError: true,
+		},
+		{
+			name:      "partially-known-subset",
+			actions:   []string{`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`},
+			report:    `<testcase name="same" line="2"/><testcase name="same" line="2"/>`,
+			want:      []event.Status{event.StatusPass, event.StatusPending, event.StatusPending},
+			wantError: true,
+		},
+		{
+			name: "executed-case-cannot-be-omitted",
+			actions: []string{
+				`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`,
+				`{"method":"TestReporter.start","params":{"id":2}}`,
+			},
+			report:    `<testcase name="same" line="2"/>`,
+			want:      []event.Status{event.StatusPass, event.StatusRunning, event.StatusPending},
+			wantError: true,
+		},
+		{
+			name:      "completed-result-cannot-change",
+			actions:   []string{`{"method":"TestReporter.end","params":{"id":1,"status":"fail"}}`},
+			report:    `<testcase name="same" line="2"/>`,
+			want:      []event.Status{event.StatusFail, event.StatusPending, event.StatusPending},
+			wantError: true,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/a.test.ts")
+			now := time.Unix(100, 0)
+			for id := 1; id <= 3; id++ {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"same","url":"/PROJECT/a.test.ts","line":2}}`, id))
+			}
+			feed(t, p, now, scenario.actions...)
+			before := make(map[string]event.Event)
+			for id, result := range p.terminal {
+				before[id] = result
+			}
+			report := `<testsuites><testsuite file="a.test.ts">` + scenario.report + `</testsuite></testsuites>`
+			err := p.reconcile([]byte(report))
+			if (err != nil) != scenario.wantError {
+				t.Fatalf("reconcile error=%v, wantError=%v", err, scenario.wantError)
+			}
+			for i, status := range scenario.want {
+				id := childIdentity("bun:a.test.ts", "test", "same", 2, i+1)
+				node := session.Get(id)
+				if node == nil || node.Status != status {
+					t.Fatalf("focused declaration %d: %+v, want %s", i+1, node, status)
+				}
+				if previous, ok := before[id]; ok && scenario.name != "active-retry-changes-status" {
+					if node.Status != previous.Status || node.DurationMs != previous.DurationMs || !reflect.DeepEqual(node.Failure, previous.Failure) {
+						t.Fatalf("changed completed inspector outcome: previous=%+v node=%+v", previous, node)
+					}
+				}
+			}
+			if !scenario.wantError && p.running() {
+				t.Fatal("focused reconciliation left a running test")
+			}
+			if scenario.name == "active-retry-changes-status" {
+				node := session.Get("bun:a.test.ts::test:same@2#2")
+				if node.Failure == nil || node.Failure.Message != "latest attempt" {
+					t.Fatalf("active retry lost its error detail: %+v", node)
+				}
+			}
+			if scenario.name == "lost-second-terminal" {
+				if node := session.Get("bun:a.test.ts::test:same@2#2"); node.DurationMs != 125 {
+					t.Fatalf("uniquely owned missing terminal lost duration: %+v", node)
+				}
+			}
+		})
+	}
+}
+
+func TestReconcileFocusedConstrainedAncestryOmissions(t *testing.T) {
+	for _, ambiguous := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ambiguous=%v", ambiguous), func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/a.test.ts")
+			feed(t, p, time.Unix(100, 0),
+				`{"method":"TestReporter.found","params":{"id":1,"name":"(unnamed)","type":"describe","url":"/PROJECT/a.test.ts","line":3}}`,
+				`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"same","url":"/PROJECT/a.test.ts","line":8}}`,
+				`{"method":"TestReporter.found","params":{"id":3,"name":"same","url":"/PROJECT/a.test.ts","line":8}}`,
+				`{"method":"TestReporter.found","params":{"id":4,"parentId":1,"name":"(unnamed)","type":"describe","url":"/PROJECT/a.test.ts","line":4}}`,
+				`{"method":"TestReporter.found","params":{"id":5,"parentId":4,"name":"same","url":"/PROJECT/a.test.ts","line":8}}`)
+			nested := `<testsuite name="(unnamed)"><testsuite name="(unnamed)"><testcase name="same" line="8"/></testsuite></testsuite>`
+			if ambiguous {
+				// The completed inner case can own either report path, leaving
+				// two possible identities for the other reported declaration.
+				feed(t, p, time.Unix(100, 0), `{"method":"TestReporter.end","params":{"id":5,"status":"pass"}}`)
+				nested = `<testsuite name="(unnamed)"><testcase name="same" line="8"/></testsuite>`
+			} else {
+				// The completed root owns the root case; only the deepest live
+				// ancestry can own the doubly nested case, despite lost starts.
+				feed(t, p, time.Unix(100, 0), `{"method":"TestReporter.end","params":{"id":3,"status":"pass"}}`)
+			}
+			report := `<testsuites><testsuite file="a.test.ts"><testcase name="same" line="8"/>` + nested + `</testsuite></testsuites>`
+			err := p.reconcile([]byte(report))
+			if ambiguous {
+				if err == nil || !strings.Contains(err.Error(), "unresolved Bun JUnit identity") {
+					t.Fatalf("guessed constrained subset: %v", err)
+				}
+				if summary := session.Summary(); summary.Passed != 1 || summary.Skipped != 0 {
+					t.Fatalf("ambiguous subset changed live outcomes: %+v", summary)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			outer := childIdentity("bun:a.test.ts", "suite", "(unnamed)", 3, 1)
+			inner := childIdentity(outer, "suite", "(unnamed)", 4, 1)
+			for id, status := range map[string]event.Status{
+				childIdentity("bun:a.test.ts", "test", "same", 8, 1): event.StatusPass,
+				childIdentity(outer, "test", "same", 8, 1):           event.StatusSkip,
+				childIdentity(inner, "test", "same", 8, 1):           event.StatusPass,
+			} {
+				if node := session.Get(id); node == nil || node.Status != status {
+					t.Fatalf("lost uniquely constrained identity: %+v, want %s", node, status)
+				}
+			}
+			if summary := session.Summary(); summary.Total != 3 || summary.Passed != 2 || summary.Skipped != 1 {
+				t.Fatalf("constrained focused outcomes: %+v", summary)
+			}
+		})
+	}
+}
+
+func TestReconcileEntirelyOmittedDeclarations(t *testing.T) {
+	for _, executed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("executed=%v", executed), func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/a.test.ts")
+			feed(t, p, time.Unix(100, 0),
+				`{"method":"TestReporter.found","params":{"id":1,"name":"excluded","url":"/PROJECT/a.test.ts","line":2}}`)
+			if executed {
+				feed(t, p, time.Unix(100, 0), `{"method":"TestReporter.start","params":{"id":1}}`)
+			}
+			err := p.reconcile([]byte(`<testsuites/>`))
+			if executed {
+				if err == nil || !strings.Contains(err.Error(), "omits an executed inspector declaration") {
+					t.Fatalf("silently omitted an active declaration: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			want := event.StatusSkip
+			if executed {
+				want = event.StatusRunning
+			}
+			if node := session.Get("bun:a.test.ts::test:excluded@2#1"); node == nil || node.Status != want {
+				t.Fatalf("entirely omitted declaration: %+v, want %s", node, want)
 			}
 		})
 	}

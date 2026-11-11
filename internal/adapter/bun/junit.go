@@ -323,16 +323,29 @@ func (p *runParser) reconcile(data []byte) error {
 	}
 	for key, allCases := range reported {
 		allRecords := live[key]
-		if len(allCases) != len(allRecords) {
+		if len(allCases) > len(allRecords) {
 			return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: report has %d cases but inspector has %d matching declarations", key.name, key.file, len(allCases), len(allRecords))
 		}
 		for _, partition := range partitionJUnitCases(allCases, allRecords, ancestry, index) {
 			group, records := partition.cases, partition.records
-			if len(group) != len(records) {
+			if len(group) > len(records) {
 				return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: distinct live parents cannot own the reported cases", key.name, key.file)
 			}
 			if len(group) == 0 {
 				continue
+			}
+			if len(group) < len(records) {
+				var err error
+				records, err = reportedJUnitSubset(key, partition, ancestry, index, p.terminal, activeByStable)
+				if err != nil {
+					return err
+				}
+				if partition.equivalent {
+					if err := assignEquivalentJUnitCases(key, group, records, p.terminal, activeByStable); err != nil {
+						return err
+					}
+					continue
+				}
 			}
 			if len(group) == 1 {
 				group[0].record = records[0]
@@ -413,6 +426,24 @@ func (p *runParser) reconcile(data []byte) error {
 		}
 	}
 
+	// A clean report may omit declarations excluded by .only or a name filter.
+	// Prove every reported owner first, then mark only genuinely unexecuted
+	// declarations skipped. An active/retried or completed case cannot be omitted.
+	assigned := make(map[string]bool, len(cases))
+	for _, c := range cases {
+		assigned[c.record.stableID] = true
+	}
+	var omitted []*testRecord
+	for _, record := range p.declarations {
+		if record.kind != event.KindTest || record.stableID == "" || assigned[record.stableID] {
+			continue
+		}
+		if _, finished := p.terminal[record.stableID]; finished || activeByStable[record.stableID] != nil {
+			return fmt.Errorf("unresolved Bun JUnit identity for %q: report omits an executed inspector declaration", record.found.Name)
+		}
+		omitted = append(omitted, record)
+	}
+
 	for _, c := range cases {
 		id := c.record.stableID
 		active := activeByStable[id]
@@ -453,7 +484,82 @@ func (p *runParser) reconcile(data []byte) error {
 		p.terminal[id] = result
 		p.emit(result)
 	}
+	for _, record := range omitted {
+		result := event.NodeFinished(record.stableID, event.StatusSkip, 0, nil)
+		p.terminal[record.stableID] = result
+		p.emit(result)
+	}
 	return nil
+}
+
+// Omission is not another possible outcome for an executed declaration. For
+// equivalent candidate sets, execution evidence must identify the entire subset;
+// otherwise even identical report outcomes cannot identify which leaf ran.
+// Constrained ancestries can additionally prove a subset through their paths.
+func reportedJUnitSubset(key declarationKey, partition junitCaseGroup, ancestry map[*testRecord]junitLineage, index *junitAncestryIndex, terminal map[string]event.Event, active map[string]*execution) ([]*testRecord, error) {
+	group, records := partition.cases, partition.records
+	var executed []*testRecord
+	var optional []int
+	for j, record := range records {
+		if _, finished := terminal[record.stableID]; finished || active[record.stableID] != nil {
+			executed = append(executed, record)
+		} else {
+			optional = append(optional, j)
+		}
+	}
+	unresolved := func() error {
+		return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: report cannot identify omitted declarations", key.name, key.file)
+	}
+	if len(executed) > len(group) {
+		return nil, unresolved()
+	}
+	if len(executed) == len(group) {
+		return executed, nil
+	}
+	if partition.equivalent {
+		return nil, unresolved()
+	}
+
+	// Pad to a perfect matching with omission rows. All omission rows share
+	// their candidate slice; none may own a started or completed declaration.
+	// Alternating components then prove whether any declaration can exchange
+	// a real case for an omission, without enumerating possible subsets.
+	candidates := make([][]int, len(records))
+	for i, c := range group {
+		for j, record := range records {
+			previous, finished := terminal[record.stableID]
+			if finished && active[record.stableID] == nil && previous.Status != c.status {
+				continue
+			}
+			if slices.Contains(index.matching(ancestry[record].path), c.parent.ancestry) {
+				candidates[i] = append(candidates[i], j)
+			}
+		}
+	}
+	for i := len(group); i < len(candidates); i++ {
+		candidates[i] = optional
+	}
+	owners, ok := matchJUnitCases(candidates, len(records))
+	if !ok {
+		return nil, unresolved()
+	}
+	components := junitAssignmentComponents(candidates, owners)
+	realComponents := make(map[int]bool)
+	for i := range group {
+		realComponents[components[i]] = true
+	}
+	for i := len(group); i < len(candidates); i++ {
+		if realComponents[components[i]] {
+			return nil, unresolved()
+		}
+	}
+	selected := make([]*testRecord, 0, len(group))
+	for j, owner := range owners {
+		if owner < len(group) {
+			selected = append(selected, records[j])
+		}
+	}
+	return selected, nil
 }
 
 func sameJUnitFailure(a, b *junitFailure) bool {

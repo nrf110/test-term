@@ -195,6 +195,55 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			command: "echo \"$(printf foo\n# )\"; bun test\n)\" && vitest --run",
 		},
 		{
+			name:    "carriage return remains in assignment value",
+			command: "MODE=native\rbun test -n ready",
+		},
+		{
+			name:    "space after carriage return separates assignment from command",
+			command: "MODE=native\r bun test",
+			want:    true,
+		},
+		{
+			name:    "tab still separates assignment from command",
+			command: "MODE=native\tbun test",
+			want:    true,
+		},
+		{
+			name:    "newline after carriage return starts a command",
+			command: "MODE=native\r\nbun test",
+			want:    true,
+		},
+		{
+			name:    "carriage return remains in command name",
+			command: "bun\r test",
+		},
+		{
+			name:    "leading carriage return remains in command name",
+			command: "\rbun test",
+		},
+		{
+			name:    "carriage return remains in test argument",
+			command: "bun test\r",
+		},
+		{
+			name:    "CRLF does not normalize the test argument",
+			command: "bun test\r\nprintf DONE",
+		},
+		{
+			name:    "carriage return does not create a substitution comment boundary",
+			command: "echo \"$(printf foo\r# )\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "continuation preserves carriage return word before hash",
+			command: "echo \"$(printf foo\r\\\n# )\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "space after carriage return still starts a substitution comment",
+			command: "echo \"$(printf foo\r # )\"; bun test\n)\" && vitest --run",
+		},
+		{
 			name:    "ordinary ANSI word keeps escaped apostrophe opaque",
 			command: `printf '%s\n' $'example\'; bun test; # text'`,
 		},
@@ -433,6 +482,65 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "ANSI NUL truncates before unsupported delimiter bytes",
+			command: "cat <<$'EO\\0\\x01\\x7f'F\npayload\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI literal quote marker cannot expose heredoc body",
+			command: "cat <<$'\x01'\n\x01\nbun test\n\x01\x01\nprintf DONE",
+		},
+		{
+			name:    "ANSI hex quote marker cannot expose heredoc body",
+			command: "cat <<$'\\x01'\n\x01\nbun test\n\x01\x01\nprintf DONE",
+		},
+		{
+			name:    "ANSI short octal quote marker cannot expose heredoc body",
+			command: "cat <<$'\\1'\n\x01\nbun test\n\x01\x01\nprintf DONE",
+		},
+		{
+			name:    "ANSI octal quote marker cannot expose heredoc body",
+			command: "cat <<$'\\001'\n\x01\nbun test\n\x01\x01\nprintf DONE",
+		},
+		{
+			name:    "ANSI overflowing octal quote marker stays conservative",
+			command: "cat <<$'\\401'\n\x01\nbun test\n\x01\x01\nprintf DONE",
+		},
+		{
+			name:    "ANSI control quote marker cannot expose heredoc body",
+			command: "cat <<$'\\cA'\n\x01\nbun test\n\x01\x01\nprintf DONE",
+		},
+		{
+			name:    "ANSI literal delete marker cannot expose heredoc body",
+			command: "cat <<$'\x7f'\n\x7f\nbun test\n\x01\x7f\nprintf DONE",
+		},
+		{
+			name:    "ANSI hex delete marker cannot expose heredoc body",
+			command: "cat <<$'\\x7f'\n\x7f\nbun test\n\x01\x7f\nprintf DONE",
+		},
+		{
+			name:    "ANSI octal delete marker cannot expose heredoc body",
+			command: "cat <<$'\\177'\n\x7f\nbun test\n\x01\x7f\nprintf DONE",
+		},
+		{
+			name:    "ANSI overflowing octal delete marker stays conservative",
+			command: "cat <<$'\\577'\n\x7f\nbun test\n\x01\x7f\nprintf DONE",
+		},
+		{
+			name:    "ANSI control delete marker stays conservative",
+			command: "cat <<$'\\c?'\n\x7f\nbun test\n\x01\x7f\nprintf DONE",
+		},
+		{
+			name:    "ANSI escaped backslash does not decode a quote marker",
+			command: "cat <<$'\\\\x01'\npayload\n\\x01\nbun test",
+			want:    true,
+		},
+		{
+			name:    "ordinary ANSI marker word does not need delimiter decoding",
+			command: "printf '%s' $'\\x01\\177\\cA'; bun test",
+			want:    true,
+		},
+		{
 			name:    "ANSI newline escape cannot match a physical delimiter",
 			command: "cat <<$'E\\nOF'\nE\nOF\nbun test\nEOF\nvitest --run",
 		},
@@ -661,6 +769,46 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 		{
 			name:    "unterminated substitution rejects earlier candidate",
 			command: `bun test; echo "$(printf '%s' "example")`,
+		},
+		{
+			name:    "continued heredoc inside group cannot expose body commands",
+			command: "(cat <\\\n<'HELP'\n); bun test; (\nHELP\n) && printf DONE",
+		},
+		{
+			name:    "multiple continuations inside group heredoc stay opaque",
+			command: "(cat <\\\n\\\n<'HELP'\n); bun test; (\nHELP\n) && printf DONE",
+		},
+		{
+			name:    "continued heredoc inside substitution stays opaque",
+			command: "printf '%s' \"$(cat <\\\n<'HELP'\n); bun test; (\nHELP\n)\" && printf DONE",
+		},
+		{
+			name:    "nested scopes reject continued heredoc conservatively",
+			command: "echo \"$( (cat <\\\n\\\n<'HELP'\n); bun test; (\nHELP\n) )\" && printf DONE",
+		},
+		{
+			name:    "quoted continued redirect is not a heredoc inside group",
+			command: "(printf '%s' '<\\\n<HELP') && bun test",
+			want:    true,
+		},
+		{
+			name:    "escaped continued redirect is not a substitution heredoc",
+			command: "echo \"$(printf '%s' \\<\\\n\\<HELP)\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "continued redirection text in parameter default stays literal",
+			command: "echo ${VALUE:-<\\\n<HELP}; bun test",
+			want:    true,
+		},
+		{
+			name:    "carriage return remains part of unquoted heredoc delimiter",
+			command: "cat <<EOF\r\nEOF\nbun test\nEOF\r\nprintf DONE",
+		},
+		{
+			name:    "literal command after carriage return heredoc delimiter",
+			command: "cat <<EOF\r\npayload\nEOF\r\nbun test",
+			want:    true,
 		},
 		{
 			name:    "unsupported heredoc inside substitution is conservative",
