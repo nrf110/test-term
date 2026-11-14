@@ -665,7 +665,11 @@ func (p *runParser) nativeJUnitFile(file string) (string, error) {
 
 func junitFileIdentity(root, file string) (string, error) {
 	// JUnit file attributes are raw filesystem paths, never inspector file URLs.
-	_, abs, err := fileIdentity(root, file)
+	root, err := absolutePath(root)
+	if err != nil {
+		return "", err
+	}
+	_, abs, err := fileIdentity(root, joinPath(root, file))
 	return abs, err
 }
 

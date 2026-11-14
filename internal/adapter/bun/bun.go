@@ -170,6 +170,32 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 	if err != nil {
 		return err
 	}
+	info, err := os.Stat(physicalRoot)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		if !info.Mode().IsRegular() || !testFileRe.MatchString(filepath.Base(root)) {
+			return nil
+		}
+		// Keep an explicitly configured file alias runnable even when its
+		// canonical target has no test suffix.
+		info, err = os.Lstat(root)
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err = visit(root, fs.FileInfoToDirEntry(info))
+		if err == fs.SkipAll {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
 	visited := make(map[string]bool)
 	var walk func(string, string) error
 	walk = func(logical, physical string) error {

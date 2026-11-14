@@ -25,7 +25,7 @@ func fileIdentity(root, path string) (id string, abs string, err error) {
 		if parseErr != nil {
 			return "", "", parseErr
 		}
-		if parsed.Host != "" && parsed.Host != "localhost" {
+		if parsed.Host != "" && !strings.EqualFold(parsed.Host, "localhost") {
 			return "", "", fmt.Errorf("non-local Bun file URL %q", path)
 		}
 		path = filepath.FromSlash(parsed.Path)
@@ -37,22 +37,45 @@ func fileIdentity(root, path string) (id string, abs string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	if canonical, resolveErr := canonicalPath(root); resolveErr == nil {
-		root = canonical
-	} else {
-		root = filepath.Clean(root)
-	}
-	path = joinPath(root, path)
-	if canonical, resolveErr := canonicalPath(path); resolveErr == nil {
-		abs = canonical
-	} else {
-		abs = filepath.Clean(path)
-	}
+	root = identityPath(root)
+	abs = identityPath(joinPath(root, path))
 	rel, err := filepath.Rel(root, abs)
 	if err != nil {
 		return "", "", err
 	}
 	return "bun:" + fileIDEscapes.Replace(filepath.ToSlash(rel)), abs, nil
+}
+
+// identityPath permits generated sources that do not exist yet, but resolves
+// their existing ancestors before cleaning any remaining parent components.
+// Strict filesystem callers continue to use canonicalPath directly.
+func identityPath(path string) string {
+	prefix := path
+	volumeLen := len(filepath.VolumeName(path))
+	for {
+		canonical, err := canonicalPath(prefix)
+		if err == nil {
+			if len(prefix) == len(path) {
+				return canonical
+			}
+			return filepath.Clean(canonical + string(filepath.Separator) + path[len(prefix):])
+		}
+		if !os.IsNotExist(err) {
+			return filepath.Clean(path)
+		}
+		// filepath.Dir would clean link/.. before the filesystem sees it.
+		for len(prefix) > volumeLen+1 && os.IsPathSeparator(prefix[len(prefix)-1]) {
+			prefix = prefix[:len(prefix)-1]
+		}
+		parent, _ := filepath.Split(prefix)
+		if parent == "" || parent == prefix {
+			return filepath.Clean(path)
+		}
+		for len(parent) > volumeLen+1 && os.IsPathSeparator(parent[len(parent)-1]) {
+			parent = parent[:len(parent)-1]
+		}
+		prefix = parent
+	}
 }
 
 // joinPath deliberately retains parent components until filesystem resolution:

@@ -116,22 +116,27 @@ types), BOM-prefixed imports, escaped module specifiers, quoted namespace export
 and generic dynamic import options are recognized using the source file's lexical
 mode. Bun-accepted legacy escapes are recognized in strict and module sources as
 well as CommonJS.
+JSX qualified names and self-closing tags accept native tag trivia without
+exposing literal child text as executable evidence.
 JSX and template expression containers preserve argument boundaries. Type-argument
 and erased-assertion lookahead is shared across call matching instead of repeatedly
-scanning comparison suffixes. Runtime operators cannot masquerade as type arguments;
+scanning comparison suffixes. Runtime calls, conditionals, and unary operands
+cannot masquerade as type arguments;
 instantiation expressions preserve `instanceof`, XOR, template-tag, `<=`, and `<<`
 continuations. Direct `require` calls may include Bun's ignored extra arguments;
 dynamic imports retain their own argument boundaries. Conditional assertions and
 defaulted generic function assertions preserve executable module calls.
+Member-decorator expressions remain executable evidence.
 Regular expressions remain distinct from division after ASI declarations,
 TypeScript aliases and variable annotations, generic interface/class declarations,
 decorated or modified class declarations, typed function/method bodies (including
 string/numeric/private names, function-typed fields, and computed-method ASI
 boundaries), ambient signatures,
 restricted statements, `for await` loops, class static blocks, conditionals, catch
-blocks, and member calls, including private members. Contextual `of` and `yield`,
-optional TypeScript members, multi-binding annotations, and `extends` operands
-preserve regexp/division context. Unicode line endings, JSX delimiter trivia,
+blocks, and member calls, including private members. Contextual `of`, `yield`, and
+`await`, optional TypeScript members, multi-binding annotations, assertion types,
+and `extends` operands preserve regexp/division context. Standalone `namespace`
+and `module` identifiers do not introduce declarations. Unicode line endings, JSX delimiter trivia,
 whitespace, and trailing-comma calls are honored. Parameter defaults remain opaque,
 while genuine command prefixes after them still count.
 
@@ -140,10 +145,11 @@ Discovery lists test files without executing them and honors the case-sensitive
 matching Bun's handling of unknown keys. Non-string script entries do not suppress
 valid native-test commands in other entries. Relative `test.root` values resolve
 from the physical project directory, including projects opened through symlinks;
-missing or dangling configured roots produce discovery errors. macOS case aliases
-resolve to the same physical identities and source locations. Symlinks resolve
-before parent (`..`) components are collapsed, including source URLs and configured
-roots. File IDs escape `%`
+missing or dangling configured roots produce discovery errors. A matching test
+file can itself be the configured root. macOS case aliases resolve to the same
+physical identities and source locations. Existing symlink prefixes resolve before
+parent (`..`) components are collapsed, including mapped sources that do not exist
+on disk and configured roots. File IDs escape `%`
 and `:` without changing displayed filenames, keeping raw paths distinct from
 generated suite/test IDs. Symlink entrypoints retain their runnable filenames for
 selected reruns, independently of their canonical source locations.
@@ -179,6 +185,8 @@ names. The native XML compatibility handling is reversible; malformed Unicode
 references and XML syntax remain reporting errors.
 Control-bearing entrypoint paths are matched against their native XML
 representation without changing runnable file identities or source locations.
+JUnit file attributes remain raw filesystem paths: literal `file:/` names and
+percent-bearing filenames are not URL-decoded.
 A passive JSC loader observer installed through the inspector identifies the
 native entrypoint before evaluation. It covers cached helpers, direct `Bun.jest`
 calls, and extensionless paths that bypass Bun's plugin dispatch.
@@ -186,8 +194,10 @@ Imported helpers, including
 top-level declarations and test-named sources outside the test root, stream live
 under their owning test file while retaining their original source locations.
 Empty names and declarations without source metadata remain in the live tree.
-Unknown declaration locations and non-file source URLs are not mapped to local
-files; available user-code failure frames still provide jump targets.
+Unknown declaration locations, non-file source URLs, and remote file-URL authorities
+are not mapped to local files; local `localhost` authorities are case-insensitive.
+Remote stack frames do not interrupt ordinary test reporting. Available user-code
+failure frames still provide jump targets.
 Project sources, configuration, and preloads are not rewritten.
 The observer does not install or modify project plugins, so
 `Bun.plugin.clearAll()` retains its native behavior.

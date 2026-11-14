@@ -459,6 +459,17 @@ func resultStatus(status string) (event.Status, error) {
 }
 
 func localSource(path string) bool {
+	if strings.HasPrefix(path, "file://") {
+		authority := path[len("file://"):]
+		if end := strings.IndexAny(authority, "/?#"); end >= 0 {
+			authority = authority[:end]
+		}
+		// Remote sources have no local navigation target. Leave local URLs
+		// for fileIdentity to decode and validate, without parsing them twice.
+		if authority != "" && !strings.EqualFold(authority, "localhost") {
+			return false
+		}
+	}
 	return path != "" && (filepath.IsAbs(path) || !strings.Contains(path, ":") || strings.HasPrefix(path, "file:"))
 }
 

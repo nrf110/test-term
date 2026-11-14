@@ -704,6 +704,91 @@ func TestDetectBunLongComparisonOptions(t *testing.T) {
 	}
 }
 
+func TestDetectBunContextualTypesAndJSXTrivia(t *testing.T) {
+	cases := []struct {
+		name   string
+		source string
+		ext    string
+		want   bool
+	}{
+		{"void identifier comparison", `const x=1;const value=(require < void x, 1 > ('bun:test'));`, ".ts", false},
+		{"void boolean comparison", `const value=(require < void true, 1 > ('bun:test'));`, ".ts", false},
+		{"void grouped comparison", `const value=(require < void (x), 1 > ('bun:test'));`, ".ts", false},
+		{"typeof call comparison", `function x(){return 1;}const value=(require < typeof x(), 1 > ('bun:test'));`, ".ts", false},
+		{"contextual await type", `type await=unknown;const {test}=require<await>('bun:test');test('native',()=>{});`, ".ts", true},
+		{"contextual await union type", `type await=unknown;require<await | void>('bun:test');`, ".ts", true},
+		{"await expression comparison", `const value=(require < await x, 1 > ('bun:test'));`, ".ts", false},
+		{"runtime call comparison", `function x(){return 1;}const value=(require < x(), 1 > ('bun:test'));`, ".ts", false},
+		{"runtime member call comparison", `const value=(require < Math.random(), 1 > ('bun:test'));`, ".ts", false},
+		{"runtime parenthesized conditional comparison", `const value=(require < (true ? 1 : 0), 1 > ('bun:test'));`, ".ts", false},
+		{"runtime conditional comparison", `const value=(require < true ? 1 : 0, 1 > ('bun:test'));`, ".ts", false},
+		{"runtime shift comparison", `const value=(require << x, 1 > ('bun:test'));`, ".ts", false},
+		{"runtime call comparison preserves later evidence", `const value=(require < x(), 1 > ('vitest'));require('bun:test');`, ".ts", true},
+		{"type function parameters", `require<(x:string)=>void>('bun:test');`, ".ts", true},
+		{"type callable member", `require<{load(x?:string):void}>('bun:test');`, ".ts", true},
+		{"type generic function", `require<<T>()=>T>('bun:test');`, ".ts", true},
+		{"type grouped generic function", `require<(<T>()=>T)>('bun:test');`, ".ts", true},
+		{"type constructor", `require<abstract new ()=>void>('bun:test');`, ".ts", true},
+		{"type grouped keyof", `require<keyof (NativeTests)>('bun:test');`, ".ts", true},
+		{"type grouped readonly", `require<readonly (NativeTests)[]>('bun:test');`, ".ts", true},
+		{"type conditional", `require<T extends (U) ? void : never>('bun:test');`, ".ts", true},
+		{"type import", `require<import('native-types')>('bun:test');`, ".ts", true},
+		{"type import query", `require<typeof import('native-types')>('bun:test');`, ".ts", true},
+		{"nonasync await parameter division", `function f(await){const ratio=await/2;require('bun:test').test('native',()=>{});}f(8);`, ".ts", true},
+		{"nonasync await local division", `function f(){const await=8;const ratio=await/2;require('bun:test');}`, ".ts", true},
+		{"nonasync function inside async", `async function outer(){function f(await){const ratio=await/2;require('bun:test');}}`, ".ts", true},
+		{"nonasync method await division", `const obj={f(await){const ratio=await/2;require('bun:test');}};`, ".ts", true},
+		{"nonasync arrow await division", `const f=(await)=>{const ratio=await/2;require('bun:test');};`, ".ts", true},
+		{"nonasync concise arrow await division", `const f=(await)=>await/2;require('bun:test');`, ".ts", true},
+		{"top level await regexp", `await /require('bun:test')/.test('');`, ".ts", false},
+		{"async function await regexp", `async function f(){await /require('bun:test')/.test('');}`, ".ts", false},
+		{"async method await regexp", `const obj={async f(){await /require('bun:test')/.test('');}};`, ".ts", false},
+		{"async generator method await regexp", `const obj={async *f(){await /require('bun:test')/.test('');}};`, ".ts", false},
+		{"async block arrow await regexp", `const f=async()=>{await /require('bun:test')/.test('');};`, ".ts", false},
+		{"async concise arrow await regexp", `function f(){return async()=>await /require('bun:test')/.test('');}`, ".ts", false},
+		{"void as assertion division", `const ratio=8 as void /2;require('bun:test').test('native',()=>{});`, ".ts", true},
+		{"void satisfies assertion division", `undefined satisfies void /2;require('bun:test').test('native',()=>{});`, ".ts", true},
+		{"void union assertion division", `const ratio=8 as unknown | void /2;require('bun:test');`, ".ts", true},
+		{"assertion ends before runtime unary", `const value=8 as void && void /require('bun:test')/;`, ".ts", false},
+		{"assertion ends before instanceof", `const value=8 as unknown instanceof /require('bun:test')/.constructor;`, ".ts", false},
+		{"namespace identifier statement", `function f(){const namespace=8;namespace;return {valueOf:()=>8}/2;}require('bun:test').test('native',()=>{});f();`, ".ts", true},
+		{"module identifier statement", `function f(){const module=8;module;return {valueOf:()=>8}/2;}require('bun:test').test('native',()=>{});f();`, ".ts", true},
+		{"namespace identifier call", `function f(){namespace();return {valueOf:()=>8}/2;}require('bun:test');`, ".ts", true},
+		{"real namespace declaration", `namespace N{} /require('bun:test')/.test('');`, ".ts", false},
+		{"qualified namespace declaration", `namespace N.Inner{} /require('bun:test')/.test('');`, ".ts", false},
+		{"real module declaration", `module N{} /require('bun:test')/.test('');`, ".ts", false},
+		{"ambient named module declaration", `declare module 'example'{} /require('bun:test')/.test('');`, ".ts", false},
+		{"member decorator bare callee", `export {};class X{@require('bun:test').mock(()=>{}) method(){}}`, ".ts", true},
+		{"member decorator optional callee", `export {};class X{@require?.('bun:test').mock(()=>{}) method(){}}`, ".ts", true},
+		{"member decorator parenthesized callee", `export {};class X{@(require)('bun:test').mock(()=>{}) method(){}}`, ".ts", true},
+		{"member decorator member callee", `class X{@loader.require('bun:test') method(){}}`, ".ts", false},
+		{"member decorator regexp argument", `class X{@decorate(/require('bun:test')/) method(){}}`, ".ts", false},
+		{"decorated method body regexp", `class X{@decorate method(){if(true){} /require('bun:test')/.test('');}}`, ".ts", false},
+		{"decorated method body evidence", `class X{@decorate method(){require('bun:test');}}`, ".ts", true},
+		{"JSX selfclosing slash space", `/** @jsx h */ const h=(...args)=>args;const view=<div><code / >require("bun:test")</div>;`, ".tsx", false},
+		{"JSX selfclosing slash comment", `const view=<div><code / /* note */ >require("bun:test")</div>;`, ".tsx", false},
+		{"JSX selfclosing slash line comment", "const view=<div><code / // note\n >require('bun:test')</div>;", ".tsx", false},
+		{"JSX selfclosing retains expressions", `const view=<div><code value={require('bun:test')} / /* note */ >literal</div>;`, ".tsx", true},
+		{"JSX qualified name spaces", `/** @jsx h */const h=(...args)=>args;const Foo={Bar:()=>null};const view=<Foo . Bar>require("bun:test")</Foo.Bar>;`, ".tsx", false},
+		{"JSX qualified name comments", `const view=<Foo /* a */ . /* b */ Bar>require("bun:test")</Foo.Bar>;`, ".tsx", false},
+		{"JSX qualified closing name trivia", `const view=<Foo.Bar>require("bun:test")</Foo /* a */ . /* b */ Bar>;`, ".tsx", false},
+		{"JSX nested qualified name trivia", `const view=<Foo . Bar.Baz>require("bun:test")</Foo.Bar . Baz>;`, ".tsx", false},
+		{"JSX qualified name retains expression", `const view=<Foo /* a */ . Bar>{require('bun:test')}</Foo . Bar>;`, ".tsx", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":       `{}`,
+				"case.test" + tc.ext: tc.source,
+			})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func BenchmarkBunComparisonEvidence(b *testing.B) {
 	for _, count := range []int{1000, 10000} {
 		b.Run(strconv.Itoa(count), func(b *testing.B) {
