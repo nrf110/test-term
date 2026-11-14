@@ -97,7 +97,7 @@ Install [Bun](https://bun.com/docs/installation) 1.3.5 or newer on PATH, then ru
 Using Bun only as a package manager or to launch Vitest does not enable this adapter.
 Quoted command examples (including ANSI-C strings), nested command substitutions,
 heredoc input (including ANSI-C quoting, literal substitution-shaped delimiters,
-continued logical lines, and indented continued headers), commented-out imports,
+continued logical lines, and indented continued headers), hashbangs, commented-out imports,
 and JSX text remain opaque to detection, including JSX tag comments and generic
 components. Backslash-newline continuations preserve expansion openers and logical
 comment boundaries, and can join `&&` and `||` command prefixes. Continued `<<`
@@ -106,6 +106,8 @@ Carriage returns remain literal shell-word bytes, not separators. Backtick-shape
 heredoc delimiters remain literal. ANSI-C delimiter escapes shared by Bash 3.2 and
 newer are decoded; locale-translated delimiters, ambiguous SOH/DEL bytes, and
 version-dependent Unicode or control-escape forms provide no script evidence.
+Quoted SOH/DEL delimiters remain unsupported regardless of quote style.
+Tab-prefixed `<<-` delimiters and terminal ANSI-C `\c` escapes follow native matching.
 Executable JSX expressions, constrained TSX generic arrows, TypeScript angle,
 non-null and compound type assertions, asserted direct `require` callees, and
 parenthesized, optional and generic calls (including escaped identifiers,
@@ -117,13 +119,19 @@ well as CommonJS.
 JSX and template expression containers preserve argument boundaries. Type-argument
 and erased-assertion lookahead is shared across call matching instead of repeatedly
 scanning comparison suffixes. Runtime operators cannot masquerade as type arguments;
-instantiation expressions preserve `instanceof`, XOR, and template-tag continuations.
+instantiation expressions preserve `instanceof`, XOR, template-tag, `<=`, and `<<`
+continuations. Direct `require` calls may include Bun's ignored extra arguments;
+dynamic imports retain their own argument boundaries. Conditional assertions and
+defaulted generic function assertions preserve executable module calls.
 Regular expressions remain distinct from division after ASI declarations,
 TypeScript aliases and variable annotations, generic interface/class declarations,
 decorated or modified class declarations, typed function/method bodies (including
-string/numeric names and class-field ASI boundaries), ambient signatures,
+string/numeric/private names, function-typed fields, and computed-method ASI
+boundaries), ambient signatures,
 restricted statements, `for await` loops, class static blocks, conditionals, catch
-blocks, and member calls, including private members. Unicode line endings, JSX
+blocks, and member calls, including private members. Contextual `of` and `yield`,
+optional TypeScript members, multi-binding annotations, and `extends` operands
+preserve regexp/division context. Unicode line endings, JSX delimiter trivia,
 whitespace, and trailing-comma calls are honored. Parameter defaults remain opaque,
 while genuine command prefixes after them still count.
 
@@ -133,17 +141,22 @@ matching Bun's handling of unknown keys. Non-string script entries do not suppre
 valid native-test commands in other entries. Relative `test.root` values resolve
 from the physical project directory, including projects opened through symlinks;
 missing or dangling configured roots produce discovery errors. macOS case aliases
-resolve to the same physical identities and source locations. File IDs escape `%`
+resolve to the same physical identities and source locations. Symlinks resolve
+before parent (`..`) components are collapsed, including source URLs and configured
+roots. File IDs escape `%`
 and `:` without changing displayed filenames, keeping raw paths distinct from
 generated suite/test IDs. Symlink entrypoints retain their runnable filenames for
 selected reruns, independently of their canonical source locations.
 Directory symlinks are followed once per physical directory, bounding cycles and
-duplicate aliases. Runtime-only file aliases are recovered lazily for selected
-reruns, including generated trees omitted by static discovery.
+duplicate aliases. Unrelated cyclic file links do not prevent discovery; cyclic
+test candidates and explicit roots still report errors. Runtime-only file aliases
+are recovered lazily for selected reruns, including generated trees omitted by static discovery.
 Suites and cases populate live during execution, including nested describes,
 skipped tests, and repeated `test.each` cases. Empty describes retain internal
 metadata but appear only when a test descendant needs their hierarchy; empty files
 remain discoverable. Bun's configuration and preloads remain in effect.
+Declaration counters and dependency waitlists publish new cases without rescanning
+the complete declaration history.
 
 Results stream through Bun's inspector as tests run. Because Bun can drop final
 inspector events during shutdown, `tt` also reads Bun's native JUnit report to
@@ -156,7 +169,7 @@ duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
 Duplicates under disjoint report ancestries reconcile independently. Equivalent
 candidate sets use status queues even across overlapping ancestry interpretations;
-only genuinely constrained overlaps require cross-parent assignment.
+only genuinely constrained overlaps require layered bipartite assignment.
 Anonymous describes and nesting beyond the native report's 64-scope ancestry
 window retain their full live hierarchy during reconciliation.
 Ancestry components remain distinct even when suite names contain NUL characters.
@@ -166,10 +179,9 @@ names. The native XML compatibility handling is reversible; malformed Unicode
 references and XML syntax remain reporting errors.
 Control-bearing entrypoint paths are matched against their native XML
 representation without changing runnable file identities or source locations.
-A passive module-resolution observer installed through the inspector identifies
-the native entrypoint before its declarations arrive. It also observes `bun:test`
-resolution to cover Bun's
-[extensionless-path plugin guard](https://github.com/oven-sh/bun/blob/bun-v1.3.5/src/transpiler.zig#L73-L83).
+A passive JSC loader observer installed through the inspector identifies the
+native entrypoint before evaluation. It covers cached helpers, direct `Bun.jest`
+calls, and extensionless paths that bypass Bun's plugin dispatch.
 Imported helpers, including
 top-level declarations and test-named sources outside the test root, stream live
 under their owning test file while retaining their original source locations.
@@ -177,11 +189,12 @@ Empty names and declarations without source metadata remain in the live tree.
 Unknown declaration locations and non-file source URLs are not mapped to local
 files; available user-code failure frames still provide jump targets.
 Project sources, configuration, and preloads are not rewritten.
-`Bun.plugin.clearAll()` still removes project plugins; `tt` restores its passive
-observer after each reset.
+The observer does not install or modify project plugins, so
+`Bun.plugin.clearAll()` retains its native behavior.
 Selecting a test/suite or rerunning failures executes its entire owning test file,
 not the helper source file or an exact test-name filter. Successful zero-case runs
-remain successful even when Bun writes no report.
+remain successful even when Bun writes no report, including empty focused scopes;
+unexecuted declarations become skipped.
 
 Missing Bun, incompatible inspector capabilities, and execution/reporting errors
 appear as a **Bun runtime** error node, independently of real runnable filenames.
@@ -191,6 +204,8 @@ Ambiguous frame locations stay in labeled context text, not editor jump targets.
 Only uniquely attributed user frames override declaration source locations.
 Setup and other out-of-test errors retain their usable user frames and first
 source jump target, including when later infrastructure diagnostics are appended.
+A later source-less infrastructure diagnostic clears the previous run's source
+location, including TUI details and editor navigation.
 Empty exception names/messages are accepted as native error details; active tests
 retain ordinary or expected-failure outcomes instead of becoming protocol errors.
 Unexpected inspector transport failures, including oversized messages, remain

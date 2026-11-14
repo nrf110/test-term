@@ -7,9 +7,9 @@ import (
 )
 
 // Install before Inspector.initialized, hence before project preloads/plugins.
-// Returning undefined leaves resolution to subsequent plugins and Bun itself.
-// Console notifications share the TestReporter socket, so entrypoint ownership
-// cannot race declaration messages as a separate stdout/stderr channel would.
+// Bun calls the JSC loader for every entrypoint, even when all imports are cached
+// or extensionless paths bypass plugin dispatch. Observe before evaluation.
+// Console metadata and declarations share the ordered inspector socket.
 const entrypointObserver = `(() => {
   const emit = console.debug.bind(console);
   const stringify = JSON.stringify;
@@ -21,21 +21,16 @@ const entrypointObserver = `(() => {
       emit(%q + stringify(main));
     }
   };
-  const plugin = Bun.plugin;
-  const clearAll = plugin.clearAll;
+  const loader = globalThis.Loader;
+  const load = loader?.loadAndEvaluateModule;
+  if (typeof load !== "function") {
+    throw new Error("Bun entrypoint loader observation is unavailable");
+  }
   const apply = Reflect.apply;
-  const install = () => plugin({name: "tt-entrypoints", setup(build) {
-    build.onResolve({filter: /.*/}, report);
-    // Bun skips file-plugin dispatch for dot-free extensionless paths.
-    build.onResolve({filter: /^test$/, namespace: "bun"}, report);
-  }});
-  // Clear project hooks normally, then restore only our passive observer.
-  plugin.clearAll = function clearAllPlugins() {
-    const result = apply(clearAll, this, arguments);
-    install();
-    return result;
+  loader.loadAndEvaluateModule = function loadAndEvaluateModule() {
+    report();
+    return apply(load, this, arguments);
   };
-  install();
   report();
 })()`
 

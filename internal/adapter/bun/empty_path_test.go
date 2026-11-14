@@ -26,7 +26,7 @@ func TestBunMissingReportAllowance(t *testing.T) {
 	}{
 		{name: "no declarations", readErr: os.ErrNotExist, want: true},
 		{name: "describe only", messages: []string{suite}, readErr: os.ErrNotExist, want: true},
-		{name: "declared test", messages: []string{test}, readErr: os.ErrNotExist},
+		{name: "declared but unexecuted test", messages: []string{test}, readErr: os.ErrNotExist, want: true},
 		{name: "finished test", messages: []string{test, `{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`}, readErr: os.ErrNotExist},
 		{name: "running test", messages: []string{test, `{"method":"TestReporter.start","params":{"id":1}}`}, readErr: os.ErrNotExist},
 		{name: "unresolved event", messages: []string{`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`}, readErr: os.ErrNotExist},

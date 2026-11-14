@@ -3,6 +3,7 @@ package bun
 import (
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -32,25 +33,58 @@ func fileIdentity(root, path string) (id string, abs string, err error) {
 			return "", "", fmt.Errorf("Bun file URL has no path")
 		}
 	}
-	root, err = filepath.Abs(root)
+	root, err = absolutePath(root)
 	if err != nil {
 		return "", "", err
 	}
 	if canonical, resolveErr := canonicalPath(root); resolveErr == nil {
 		root = canonical
+	} else {
+		root = filepath.Clean(root)
 	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(root, path)
-	}
-	abs = filepath.Clean(path)
-	if canonical, resolveErr := canonicalPath(abs); resolveErr == nil {
+	path = joinPath(root, path)
+	if canonical, resolveErr := canonicalPath(path); resolveErr == nil {
 		abs = canonical
+	} else {
+		abs = filepath.Clean(path)
 	}
 	rel, err := filepath.Rel(root, abs)
 	if err != nil {
 		return "", "", err
 	}
 	return "bun:" + fileIDEscapes.Replace(filepath.ToSlash(rel)), abs, nil
+}
+
+// joinPath deliberately retains parent components until filesystem resolution:
+// link/../source may name a different file from Clean(link/../source).
+func joinPath(root, path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	return root + string(filepath.Separator) + path
+}
+
+// absolutePath preserves symlink-sensitive components, unlike filepath.Abs.
+func absolutePath(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	root, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	if volume := filepath.VolumeName(path); volume != "" {
+		// Drive-relative Windows paths use that drive's working directory.
+		root, err = filepath.Abs(volume + ".")
+		if err != nil {
+			return "", err
+		}
+		path = path[len(volume):]
+	}
+	if len(path) > 0 && os.IsPathSeparator(path[0]) {
+		return filepath.VolumeName(root) + path, nil
+	}
+	return joinPath(root, path), nil
 }
 
 var fileIDEscapes = strings.NewReplacer("%", "%25", ":", "%3A")

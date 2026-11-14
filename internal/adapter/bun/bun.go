@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/BurntSushi/toml"
 	"github.com/nrf110/test-term/internal/adapter"
@@ -49,7 +50,7 @@ var (
 // Detect uses the nearest package.json or bunfig.toml boundary. A Bun package
 // manager or lockfile alone is not evidence that the native test runner is used.
 func (a *Adapter) Detect(dir string) (adapter.Detection, bool) {
-	abs, err := filepath.Abs(dir)
+	abs, err := absolutePath(dir)
 	if err != nil {
 		return adapter.Detection{}, false
 	}
@@ -161,7 +162,7 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	root, err := filepath.Abs(root)
+	root, err := absolutePath(root)
 	if err != nil {
 		return err
 	}
@@ -206,6 +207,11 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 			if link {
 				info, err := os.Stat(physicalPath)
 				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					// Non-test links that cannot resolve are not discovery
+					// candidates. Keep real access errors and test-link errors.
+					if !testFile && errors.Is(err, syscall.ELOOP) {
+						continue
+					}
 					return err
 				}
 				directory = err == nil && info.IsDir()
@@ -254,7 +260,7 @@ func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []s
 	if len(missing) == 0 {
 		return nil
 	}
-	root, err := filepath.Abs(root)
+	root, err := absolutePath(root)
 	if err != nil {
 		return err
 	}
@@ -270,7 +276,7 @@ func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []s
 	if config.Test != nil && config.Test.Root != "" {
 		testRoot := config.Test.Root
 		if !filepath.IsAbs(testRoot) {
-			testRoot = filepath.Join(root, testRoot)
+			testRoot = joinPath(root, testRoot)
 		}
 		if testRoot != root {
 			roots = append(roots, testRoot)
@@ -332,7 +338,7 @@ func (a *Adapter) Discover(ctx context.Context, dir string, emit adapter.Emit) e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	root, err := filepath.Abs(dir)
+	root, err := absolutePath(dir)
 	if err != nil {
 		return err
 	}
@@ -348,7 +354,7 @@ func (a *Adapter) Discover(ctx context.Context, dir string, emit adapter.Emit) e
 		if filepath.IsAbs(config.Test.Root) {
 			walkRoot = config.Test.Root
 		} else {
-			walkRoot = filepath.Join(walkRoot, config.Test.Root)
+			walkRoot = joinPath(walkRoot, config.Test.Root)
 		}
 	}
 	return walkTestFiles(ctx, walkRoot, func(path string) error {

@@ -391,37 +391,40 @@ func (p *runParser) reconcile(data []byte) error {
 				return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: report conflicts with completed inspector results", key.name, key.file)
 			}
 			components := junitAssignmentComponents(candidates, owners)
+			preserved := make([]bool, len(records))
+			alternatives := make([]int, len(records))
 			for j, record := range records {
 				chosen := owners[j]
-				target := group[chosen]
 				previous, finished := p.terminal[record.stableID]
-				preserve := finished && activeByStable[record.stableID] == nil && !(degrees[j] == 1 && len(candidates[chosen]) == 1)
-				if !preserve {
-					alternatives := 0
-					for i, list := range candidates {
-						if components[i] != components[chosen] {
-							continue
-						}
-						for _, candidate := range list {
-							if candidate != j {
-								continue
-							}
-							alternatives++
-							if group[i].status != target.status {
-								return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: missing inspector terminals cannot identify the owning parent", key.name, key.file)
-							}
-							if !sameJUnitFailure(group[i].Failure, target.Failure) || !sameJUnitFailure(group[i].Error, target.Error) {
-								return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
-							}
-						}
-					}
-					if alternatives > 1 {
-						target.Time = 0
-					}
-				} else if previous.Status != target.status {
+				preserved[j] = finished && activeByStable[record.stableID] == nil && !(degrees[j] == 1 && len(candidates[chosen]) == 1)
+				if preserved[j] && previous.Status != group[chosen].status {
 					return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s", key.name, key.file)
 				}
-				target.record, target.preserve = record, preserve
+			}
+			// Inspect each alternating edge once. Searching every row's entire
+			// candidate list separately for each record is cubic for dense groups.
+			for i, list := range candidates {
+				for _, j := range list {
+					chosen := owners[j]
+					if preserved[j] || components[i] != components[chosen] {
+						continue
+					}
+					alternatives[j]++
+					target := group[chosen]
+					if group[i].status != target.status {
+						return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: missing inspector terminals cannot identify the owning parent", key.name, key.file)
+					}
+					if !sameJUnitFailure(group[i].Failure, target.Failure) || !sameJUnitFailure(group[i].Error, target.Error) {
+						return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
+					}
+				}
+			}
+			for j, record := range records {
+				target := group[owners[j]]
+				if alternatives[j] > 1 {
+					target.Time = 0
+				}
+				target.record, target.preserve = record, preserved[j]
 			}
 		}
 	}
@@ -662,9 +665,6 @@ func (p *runParser) nativeJUnitFile(file string) (string, error) {
 
 func junitFileIdentity(root, file string) (string, error) {
 	// JUnit file attributes are raw filesystem paths, never inspector file URLs.
-	if !filepath.IsAbs(file) {
-		file = filepath.Join(root, file)
-	}
 	_, abs, err := fileIdentity(root, file)
 	return abs, err
 }
@@ -676,24 +676,67 @@ func matchJUnitCases(candidates [][]int, count int) ([]int, bool) {
 	for i := range owners {
 		owners[i] = -1
 	}
-	seen := make([]int, count)
-	var assign func(int, int) bool
-	assign = func(row, generation int) bool {
-		for _, record := range candidates[row] {
-			if seen[record] == generation {
-				continue
-			}
-			seen[record] = generation
-			if owners[record] < 0 || assign(owners[record], generation) {
-				owners[record] = row
-				return true
+	assigned := make([]bool, len(candidates))
+	distance := make([]int, len(candidates))
+	cursor := make([]int, len(candidates))
+	queue := make([]int, 0, len(candidates))
+	matched := 0
+	for matched < len(candidates) {
+		queue = queue[:0]
+		for row := range candidates {
+			distance[row] = -1
+			cursor[row] = 0
+			if !assigned[row] {
+				distance[row] = 0
+				queue = append(queue, row)
 			}
 		}
-		return false
-	}
-	for row := range candidates {
-		if !assign(row, row+1) {
+		// Hopcroft-Karp augments only along shortest alternating paths in
+		// each phase. Dense, nearly equivalent groups must not repeatedly
+		// rematch all their earlier rows through recursive full-list scans.
+		shortest := len(candidates) + 1
+		for next := 0; next < len(queue); next++ {
+			row := queue[next]
+			if distance[row] >= shortest {
+				continue
+			}
+			for _, record := range candidates[row] {
+				owner := owners[record]
+				if owner < 0 {
+					shortest = distance[row] + 1
+				} else if distance[owner] < 0 {
+					distance[owner] = distance[row] + 1
+					queue = append(queue, owner)
+				}
+			}
+		}
+		if shortest > len(candidates) {
 			return nil, false
+		}
+		var assign func(int) bool
+		assign = func(row int) bool {
+			for cursor[row] < len(candidates[row]) {
+				record := candidates[row][cursor[row]]
+				cursor[row]++
+				owner := owners[record]
+				if owner < 0 {
+					if distance[row]+1 != shortest {
+						continue
+					}
+				} else if distance[owner] != distance[row]+1 || !assign(owner) {
+					continue
+				}
+				owners[record] = row
+				assigned[row] = true
+				return true
+			}
+			distance[row] = -1
+			return false
+		}
+		for row := range candidates {
+			if !assigned[row] && assign(row) {
+				matched++
+			}
 		}
 	}
 	return owners, true

@@ -445,6 +445,15 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "terminal ANSI control escape becomes one backslash",
+			command: "cat <<$'EO\\c'F\npayload\nEO\\F\nbun test",
+			want:    true,
+		},
+		{
+			name:    "terminal ANSI control escape does not retain c",
+			command: "cat <<$'EO\\c'F\nEO\\cF\nbun test\nEO\\F\nvitest --run",
+		},
+		{
 			name:    "ANSI control delimiter ambiguity stays opaque",
 			command: "cat <<$'\\c?EOF'\n\x7fEOF\nbun test\n\x1fEOF\nvitest --run",
 		},
@@ -485,6 +494,22 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			name:    "ANSI NUL truncates before unsupported delimiter bytes",
 			command: "cat <<$'EO\\0\\x01\\x7f'F\npayload\nEOF\nbun test",
 			want:    true,
+		},
+		{
+			name:    "single quoted literal quote marker cannot expose heredoc body",
+			command: "cat <<'E\x01F'\nE\x01F\nbun test\nE\x01\x01F\nprintf DONE",
+		},
+		{
+			name:    "double quoted literal quote marker cannot expose heredoc body",
+			command: "cat <<\"E\x01F\"\nE\x01F\nbun test\nE\x01\x01F\nprintf DONE",
+		},
+		{
+			name:    "single quoted literal delete marker cannot expose heredoc body",
+			command: "cat <<'E\x7fF'\nE\x7fF\nbun test\nE\x01\x7fF\nprintf DONE",
+		},
+		{
+			name:    "double quoted literal delete marker cannot expose heredoc body",
+			command: "cat <<\"E\x7fF\"\nE\x7fF\nbun test\nE\x01\x7fF\nprintf DONE",
 		},
 		{
 			name:    "ANSI literal quote marker cannot expose heredoc body",
@@ -618,6 +643,25 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 		{
 			name:    "tab stripped heredoc body",
 			command: "cat <<-'HELP'\n\tbun test\n\tHELP\nvitest --run",
+		},
+		{
+			name:    "tab stripping first matches ANSI tab prefixed delimiter",
+			command: "cat <<-$'\\tEOF'\npayload\n\tEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "tab stripping first matches single quoted tab prefixed delimiter",
+			command: "cat <<-'\tEOF'\npayload\n\tEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "tab stripping first matches double quoted tab prefixed delimiter",
+			command: "cat <<-\"\t\tEOF\"\npayload\n\t\tEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "tab prefixed delimiter does not match extra stripped tabs",
+			command: "cat <<-$'\\tEOF'\n\t\tEOF\nbun test\n\tEOF\nvitest --run",
 		},
 		{
 			name:    "unquoted continuation joins before delimiter matching",

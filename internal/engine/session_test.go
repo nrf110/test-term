@@ -304,3 +304,30 @@ func buildSampleTree() *Session {
 	)
 	return s
 }
+
+func TestRediscoveryExplicitlyClearsSourceLocation(t *testing.T) {
+	s := New()
+	loc := &event.Location{File: "/project/setup.ts", Line: 2}
+	apply(s,
+		event.NodeDiscovered("runtime", "", "runtime", event.KindTest, loc),
+		event.NodeFinished("runtime", event.StatusError, 0, &event.Failure{Message: "load failure"}),
+		event.NodeDiscovered("runtime", "", "runtime", event.KindTest, nil),
+	)
+	if n := s.Get("runtime"); n.Location == nil || *n.Location != *loc || n.Status != event.StatusError {
+		t.Fatalf("nil rediscovery must preserve source and result: %+v", n)
+	}
+	apply(s,
+		event.NodeDiscovered("runtime", "", "runtime", event.KindTest, &event.Location{}),
+		event.NodeFinished("runtime", event.StatusError, 0, &event.Failure{Message: "missing executable"}),
+	)
+	if n := s.Get("runtime"); n.Location != nil || n.Failure.Message != "missing executable" {
+		t.Fatalf("explicit source clearing retained an obsolete navigation target: %+v", n)
+	}
+	if n := find(s.Snapshot(), "runtime"); n.Location != nil {
+		t.Fatalf("snapshot retained an obsolete navigation target: %+v", n)
+	}
+	apply(s, event.NodeDiscovered("new", "", "new", event.KindTest, &event.Location{}))
+	if n := s.Get("new"); n.Location != nil {
+		t.Fatalf("empty initial metadata became a fake source location: %+v", n)
+	}
+}

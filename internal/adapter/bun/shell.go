@@ -379,6 +379,11 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 		i++
 	}
 	doc.delimiter = delimiter.String()
+	// Quote removal can encode Bash's internal quote markers even in ordinary
+	// quoted or escaped segments. Reject them regardless of their spelling.
+	if strings.ContainsAny(doc.delimiter, "\x01\x7f") {
+		return doc, i, false
+	}
 	return doc, i, hasDelimiter && quote == 0
 }
 
@@ -466,7 +471,7 @@ func shellANSIQuote(source string, start int, delimiter *strings.Builder) (int, 
 					c = source[i] & 0x1f
 					i++
 				} else {
-					delimiter.WriteByte('\\')
+					c = '\\'
 				}
 			default:
 				delimiter.WriteByte('\\')
@@ -501,9 +506,13 @@ func shellHexDigit(c byte) (byte, bool) {
 }
 
 func (doc shellHeredoc) skipBody(source string, i int) (int, bool) {
+	// Bash matches the literal line before stripping <<- tabs. A delimiter
+	// starting with a tab can only match that literal line: stripping all
+	// leading tabs can never produce it.
+	stripLeadingTabs := doc.stripTabs && !strings.HasPrefix(doc.delimiter, "\t")
 	for i < len(source) {
 		matched := 0
-		stripTabs := doc.stripTabs
+		stripTabs := stripLeadingTabs
 		for {
 			end := strings.IndexByte(source[i:], '\n')
 			next := len(source)

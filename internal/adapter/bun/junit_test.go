@@ -776,8 +776,15 @@ func TestReconcileAnonymousAndExplicitUnnamedParents(t *testing.T) {
 }
 
 func TestReconcileEquivalentAncestriesAtNativeScale(t *testing.T) {
-	for _, complete := range []bool{false, true} {
-		t.Run(fmt.Sprintf("complete=%v", complete), func(t *testing.T) {
+	for _, scenario := range []struct {
+		complete, constrained bool
+	}{
+		{},
+		{complete: true},
+		{constrained: true},
+		{complete: true, constrained: true},
+	} {
+		t.Run(fmt.Sprintf("complete=%v/constrained=%v", scenario.complete, scenario.constrained), func(t *testing.T) {
 			var rec parserRecorder
 			p := newRunParser("/PROJECT", rec.emit)
 			enterFile(t, p, "/PROJECT/equivalent.test.ts")
@@ -789,15 +796,30 @@ func TestReconcileEquivalentAncestriesAtNativeScale(t *testing.T) {
 					fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/equivalent.test.ts","line":2}}`, suiteID),
 					fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"same","url":"/PROJECT/equivalent.test.ts","line":5}}`, testID, suiteID),
 					fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, testID))
-				if complete {
+				if scenario.complete {
 					feed(t, p, now.Add(125*time.Millisecond),
 						fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":"pass"}}`, testID))
+				}
+			}
+			rootID := childIdentity("bun:equivalent.test.ts", "test", "same", 5, 1)
+			if scenario.constrained {
+				feed(t, p, now,
+					fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"same","url":"/PROJECT/equivalent.test.ts","line":5}}`, count*2+1),
+					fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, count*2+1))
+				if scenario.complete {
+					feed(t, p, now.Add(125*time.Millisecond),
+						fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":"pass"}}`, count*2+1))
 				}
 			}
 			// Anonymous and explicitly named "(unnamed)" suites have the same
 			// inspector ancestry but split into two paths in the native report.
 			var report strings.Builder
 			report.WriteString(`<testsuites><testsuite file="equivalent.test.ts">`)
+			if scenario.constrained {
+				// One constrained root declaration connects to only the root
+				// report path, disabling the wholly equivalent fast path.
+				report.WriteString(`<testcase name="same" line="5" time="0.900"/>`)
+			}
 			for n := range count {
 				if n == count/2 {
 					report.WriteString(`<testsuite name="(unnamed)">`)
@@ -814,12 +836,18 @@ func TestReconcileEquivalentAncestriesAtNativeScale(t *testing.T) {
 					finished[e.NodeID]++
 				}
 			}
+			ids := make([]string, 0, count+1)
+			if scenario.constrained {
+				ids = append(ids, rootID)
+			}
 			for n := range count {
 				parent := childIdentity("bun:equivalent.test.ts", "suite", "(unnamed)", 2, n+1)
-				id := childIdentity(parent, "test", "same", 5, 1)
+				ids = append(ids, childIdentity(parent, "test", "same", 5, 1))
+			}
+			for _, id := range ids {
 				result, ok := p.terminal[id]
 				duration := int64(0)
-				if complete {
+				if scenario.complete {
 					duration = 125
 				}
 				if !ok || result.Status != event.StatusPass || result.DurationMs != duration || result.Failure != nil {
@@ -831,6 +859,105 @@ func TestReconcileEquivalentAncestriesAtNativeScale(t *testing.T) {
 			}
 			if p.running() || p.unresolved() {
 				t.Fatal("equivalent ancestry repair left unfinished declarations")
+			}
+		})
+	}
+}
+
+func TestReconcileConstrainedEquivalentGroupOutcomes(t *testing.T) {
+	for _, scenario := range []struct {
+		name                        string
+		split, complete, othersFail bool
+		alternateDetail, wantError  string
+	}{
+		{name: "constrained-root-proves-failure"},
+		{name: "equivalent-identical-failures", split: true, othersFail: true},
+		{name: "ambiguous-outcomes", split: true, wantError: "ambiguous Bun JUnit outcomes"},
+		{name: "ambiguous-failure-detail", split: true, othersFail: true, alternateDetail: "different assertion", wantError: "ambiguous Bun JUnit failure detail"},
+		{name: "completed-outcomes-prove-ownership", split: true, complete: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", rec.emit)
+			enterFile(t, p, "/PROJECT/constrained.test.ts")
+			now := time.Unix(100, 0)
+			const count = 16
+			for n := range count {
+				suiteID, testID := n*2+1, n*2+2
+				feed(t, p, now,
+					fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/constrained.test.ts","line":2}}`, suiteID),
+					fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"same","url":"/PROJECT/constrained.test.ts","line":5}}`, testID, suiteID))
+				if scenario.complete {
+					feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, testID))
+					feed(t, p, now.Add(75*time.Millisecond), fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":"pass"}}`, testID))
+				}
+			}
+			feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"same","url":"/PROJECT/constrained.test.ts","line":5}}`, count*2+1))
+			if scenario.complete {
+				feed(t, p, now,
+					fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, count*2+1),
+					`{"method":"LifecycleReporter.error","params":{"message":"original live assertion"}}`)
+				feed(t, p, now.Add(75*time.Millisecond), fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":"fail"}}`, count*2+1))
+			}
+			var report strings.Builder
+			report.WriteString(`<testsuites><testsuite file="constrained.test.ts"><testcase name="same" line="5" time="0.125"><failure message="same assertion"/></testcase>`)
+			for n := range count {
+				if n == 0 && !scenario.split || n == count/2 && scenario.split {
+					report.WriteString(`<testsuite name="(unnamed)">`)
+				}
+				report.WriteString(`<testcase name="same" line="5" time="0.125">`)
+				if scenario.othersFail {
+					detail := "same assertion"
+					if n == count-1 && scenario.alternateDetail != "" {
+						detail = scenario.alternateDetail
+					}
+					fmt.Fprintf(&report, `<failure message="%s"/>`, detail)
+				}
+				report.WriteString(`</testcase>`)
+			}
+			report.WriteString(`</testsuite></testsuite></testsuites>`)
+			err := p.reconcile([]byte(report.String()))
+			if scenario.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), scenario.wantError) {
+					t.Fatalf("unproven duplicate ownership: %v", err)
+				}
+				for _, e := range rec.events {
+					if e.Type == event.TypeNodeFinished {
+						t.Fatalf("ambiguous reconciliation emitted an outcome: %+v", e)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for n := range count + 1 {
+				id := childIdentity("bun:constrained.test.ts", "test", "same", 5, 1)
+				status, duration, message := event.StatusFail, int64(125), "same assertion"
+				if n < count {
+					parent := childIdentity("bun:constrained.test.ts", "suite", "(unnamed)", 2, n+1)
+					id = childIdentity(parent, "test", "same", 5, 1)
+					status, duration = event.StatusPass, 0
+					if scenario.othersFail {
+						status = event.StatusFail
+					}
+				} else if scenario.split {
+					duration = 0
+				}
+				if scenario.complete {
+					duration = 75
+					message = "original live assertion"
+				}
+				result, ok := p.terminal[id]
+				if !ok || result.Status != status || result.DurationMs != duration {
+					t.Fatalf("wrong constrained/equivalent result for %s: %+v", id, result)
+				}
+				if status == event.StatusFail && (result.Failure == nil || result.Failure.Message != message) {
+					t.Fatalf("wrong constrained/equivalent failure for %s: %+v", id, result.Failure)
+				}
+			}
+			if p.running() || p.unresolved() {
+				t.Fatal("constrained/equivalent repair left unfinished declarations")
 			}
 		})
 	}

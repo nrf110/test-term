@@ -171,10 +171,12 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 	}
 	data, err := os.ReadFile(reportPath)
 	if err != nil {
-		if r.missingReportAllowed(err) {
-			return nil
+		if !r.missingReportAllowed(err) {
+			return report(fmt.Errorf("reading Bun final report: %w%s", err, r.stderrDetail()))
 		}
-		return report(fmt.Errorf("reading Bun final report: %w%s", err, r.stderrDetail()))
+		// Successful focus can exclude every declared test. Reconcile the empty
+		// result normally so those declarations become skipped, not pending.
+		data = []byte("<testsuites/>")
 	}
 	if err := p.reconcile(data); err != nil {
 		return report(fmt.Errorf("reconciling Bun final report: %w%s", err, r.stderrDetail()))
@@ -260,20 +262,15 @@ func (r *inspectorRun) start(cmd *exec.Cmd) error {
 	return nil
 }
 
-// Bun does not create a JUnit report when an otherwise successful file declares
-// no tests. Describe containers alone are also empty, but unknown records or any
-// actual test declaration must still be reconciled against a real report.
+// Bun omits JUnit when a successful run executes no tests, including an empty
+// focused describe that excludes other declarations. Any observed execution
+// still requires a report to reconcile its results.
 func (r *inspectorRun) missingReportAllowed(err error) bool {
 	p := r.parser
 	if !errors.Is(err, os.ErrNotExist) || !r.waitSeen || r.waitErr != nil || p.hadDiagnostic || p.running() || p.unresolved() {
 		return false
 	}
-	for _, record := range p.records {
-		if record.found == nil || record.found.Type != "describe" {
-			return false
-		}
-	}
-	return true
+	return len(p.terminal) == 0
 }
 
 func (r *inspectorRun) send(e inspectorEvent) {

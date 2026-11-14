@@ -24,12 +24,14 @@ type foundRecord struct {
 }
 
 type testRecord struct {
-	found    *foundRecord
-	stableID string
-	kind     event.Kind
-	runnable string // Native entrypoint, independent of the declaration source.
-	location *event.Location
-	pending  []transition
+	found      *foundRecord
+	stableID   string
+	kind       event.Kind
+	runnable   string // Native entrypoint, independent of the declaration source.
+	location   *event.Location
+	occurrence int
+	children   []*testRecord // Declarations waiting for this parent's identity.
+	pending    []transition
 }
 
 type execution struct {
@@ -42,6 +44,18 @@ type transition struct {
 	at        time.Time
 	status    event.Status
 	execution *execution
+}
+
+type occurrenceKey struct {
+	owner    string
+	parentID int
+	kind     event.Kind
+	name     string
+	line     int
+}
+
+type sourceIdentity struct {
+	id, path string
 }
 
 // runParser belongs to one run and is used only by the transport coordinator.
@@ -57,6 +71,10 @@ type runParser struct {
 	diagnosticFrames []event.Frame
 	scripts          map[string]string
 	fileIDs          map[string]string
+	sources          map[string]sourceIdentity
+	scriptWaiters    map[string][]*testRecord
+	occurrences      map[occurrenceKey]int
+	ready            []*testRecord
 	currentFile      string
 	ownerPrefix      string
 	records          map[int]*testRecord
@@ -72,7 +90,9 @@ func newRunParser(root string, emit adapter.Emit) *runParser {
 		locs: make(map[string]event.Location), files: make(map[string]string),
 		scripts: make(map[string]string), records: make(map[int]*testRecord),
 		fileIDs: make(map[string]string),
-		active:  make(map[int]*execution), discovered: make(map[string]bool),
+		sources: make(map[string]sourceIdentity), scriptWaiters: make(map[string][]*testRecord),
+		occurrences: make(map[occurrenceKey]int),
+		active:      make(map[int]*execution), discovered: make(map[string]bool),
 		terminal: make(map[string]event.Event),
 	}
 }
@@ -119,6 +139,8 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 			return fmt.Errorf("Debugger.scriptParsed: missing scriptId")
 		}
 		p.scripts[script.ID] = script.URL
+		p.ready = append(p.ready, p.scriptWaiters[script.ID]...)
+		delete(p.scriptWaiters, script.ID)
 		return p.resolve()
 	case "TestReporter.found":
 		var found foundRecord
@@ -139,7 +161,14 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 			record.kind = event.KindSuite
 			delete(p.active, found.ID)
 		}
+		key := occurrenceKey{parentID: found.ParentID, kind: record.kind, name: found.Name, line: found.Line}
+		if found.ParentID == 0 {
+			key.owner = record.runnable
+		}
+		p.occurrences[key]++
+		record.occurrence = p.occurrences[key]
 		p.declarations = append(p.declarations, record)
+		p.ready = append(p.ready, record)
 		return p.resolve()
 	case "TestReporter.start", "TestReporter.end":
 		var params struct {
@@ -240,14 +269,30 @@ func (p *runParser) recordFile(record *testRecord) (string, bool, error) {
 		var known bool
 		path, known = p.scripts[record.found.ScriptID]
 		if !known {
+			p.scriptWaiters[record.found.ScriptID] = append(p.scriptWaiters[record.found.ScriptID], record)
 			return "", true, nil
 		}
 	}
 	if !localSource(path) {
 		return "", false, nil
 	}
-	_, abs, err := fileIdentity(p.root, path)
-	return abs, false, err
+	source, err := p.source(path)
+	return source.path, false, err
+}
+
+// Source normalization can touch the filesystem; declarations from one script
+// share its cached identity rather than repeating that work for every test.
+func (p *runParser) source(path string) (sourceIdentity, error) {
+	if source, ok := p.sources[path]; ok {
+		return source, nil
+	}
+	id, abs, err := fileIdentity(p.root, path)
+	if err != nil {
+		return sourceIdentity{}, err
+	}
+	source := sourceIdentity{id: id, path: abs}
+	p.sources[path] = source
+	return source, nil
 }
 
 // beginFile is delivered on the inspector socket before declarations from that
@@ -256,82 +301,61 @@ func (p *runParser) beginFile(file string) error {
 	if !filepath.IsAbs(file) {
 		return fmt.Errorf("Bun entrypoint is not an absolute path: %q", file)
 	}
-	id, abs, err := fileIdentity(p.root, file)
+	source, err := p.source(file)
 	if err != nil {
 		return err
 	}
-	p.fileIDs[abs] = id
-	p.currentFile = abs
+	p.fileIDs[source.path] = source.id
+	p.currentFile = source.path
 	return nil
 }
 
+// Resolve only newly-ready records. Each declaration waits on its script and
+// parent at most once; occurrence numbers were reserved in declaration order.
 func (p *runParser) resolve() error {
-	for changed := true; changed; {
-		changed = false
-		for index, record := range p.declarations {
-			if record.stableID != "" {
-				continue
-			}
-			found := record.found
-			abs, pending, err := p.recordFile(record)
-			if err != nil {
-				return fmt.Errorf("TestReporter.found: %w", err)
-			}
-			if pending {
-				continue
-			}
-			var parentID string
-			if found.ParentID == 0 {
-				parentID = p.fileIDs[record.runnable]
-				if parentID == "" {
-					continue
-				}
-			} else {
-				parent := p.records[found.ParentID]
-				if parent == nil || parent.stableID == "" {
-					continue
-				}
-				if parent.kind != event.KindSuite {
-					return fmt.Errorf("TestReporter.found: parent %d is not a describe", found.ParentID)
-				}
-				parentID = parent.stableID
-			}
-			// Count declaration order, not resolution order: a delayed script or
-			// parent must not swap the identities of duplicate test.each cases.
-			occurrence, blocked := 1, false
-			for _, previous := range p.declarations[:index] {
-				other := previous.found
-				if other.ParentID != found.ParentID || previous.kind != record.kind || other.Name != found.Name || other.Line != found.Line {
-					continue
-				}
-				if found.ParentID == 0 {
-					if previous.runnable == "" {
-						blocked = true
-						break
-					}
-					if previous.runnable != record.runnable {
-						continue
-					}
-				}
-				occurrence++
-			}
-			if blocked {
-				continue
-			}
-			record.stableID = childIdentity(parentID, string(record.kind), found.Name, found.Line, occurrence)
-			if abs != "" {
-				record.location = &event.Location{File: abs, Line: found.Line}
-			}
-			if record.kind == event.KindTest {
-				p.publish(record)
-			}
-			for _, action := range record.pending {
-				p.apply(record, action)
-			}
-			record.pending = nil
-			changed = true
+	for index := 0; index < len(p.ready); index++ {
+		record := p.ready[index]
+		found := record.found
+		abs, pending, err := p.recordFile(record)
+		if err != nil {
+			return fmt.Errorf("TestReporter.found: %w", err)
 		}
+		if pending {
+			continue
+		}
+		var parentID string
+		if found.ParentID == 0 {
+			parentID = p.fileIDs[record.runnable]
+			if parentID == "" {
+				continue // Ownership is captured at declaration time, never guessed.
+			}
+		} else {
+			parent := p.record(found.ParentID)
+			if parent.stableID == "" {
+				parent.children = append(parent.children, record)
+				continue
+			}
+			if parent.kind != event.KindSuite {
+				return fmt.Errorf("TestReporter.found: parent %d is not a describe", found.ParentID)
+			}
+			parentID = parent.stableID
+		}
+		record.stableID = childIdentity(parentID, string(record.kind), found.Name, found.Line, record.occurrence)
+		if abs != "" {
+			record.location = &event.Location{File: abs, Line: found.Line}
+		}
+		if record.kind == event.KindTest {
+			p.publish(record)
+		}
+		for _, action := range record.pending {
+			p.apply(record, action)
+		}
+		record.pending = nil
+		p.ready = append(p.ready, record.children...)
+		record.children = nil
 	}
+	clear(p.ready)
+	p.ready = p.ready[:0]
 	return nil
 }
 
@@ -513,6 +537,11 @@ func (p *runParser) diagnosticFailure(failure event.Failure) {
 	// A later lifecycle error may supply source metadata after a message-only
 	// infrastructure diagnostic. Refresh metadata without replacing its result.
 	if !p.hadDiagnostic || newLocation {
+		if loc == nil {
+			// Nil rediscovery preserves existing metadata in the engine. An
+			// explicit empty location clears a prior run's diagnostic source.
+			loc = &event.Location{}
+		}
 		p.discovered[runtimeID] = true
 		p.emit(event.NodeDiscovered(runtimeID, "", "Bun runtime", event.KindTest, loc))
 		p.hadDiagnostic = true
