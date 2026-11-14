@@ -789,6 +789,100 @@ func TestDetectBunContextualTypesAndJSXTrivia(t *testing.T) {
 	}
 }
 
+func TestDetectBunGroupedModuleArguments(t *testing.T) {
+	// Module-loading boundary exception: Detect reads these call expressions
+	// statically; none of the fixture modules are loaded.
+	cases := []struct {
+		name   string
+		source string
+		want   bool
+	}{
+		{"require grouped literal", `require(('bun:test'));`, true},
+		{"require nested grouped literal", `require(((('bun:test'))));`, true},
+		{"import grouped literal", `import(('bun:test'));`, true},
+		{"import nested grouped literal", `import(((('bun:test'))));`, true},
+		{"literal group trivia", "require((/* open */(\n'bun:test'/* close */)));", true},
+		{"grouped callee and argument", `((require))((('bun:test')));`, true},
+		{"grouped argument trailing comma", `require((('bun:test')),);`, true},
+		{"grouped require additional arguments", `require((('bun:test')),{},1,...[]);`, true},
+		{"grouped import options", `import((('bun:test')), {with:{type:'json'}},);`, true},
+		{"grouped require missing argument", `require(('bun:test'),,{});`, false},
+		{"grouped import extra argument", `import(('bun:test'),{},{});`, false},
+		{"grouped import spread options", `import(('bun:test'),...[]);`, false},
+		{"grouped other module", `require((('vitest')));`, false},
+		{"literal comma expression", `require(('bun:test','vitest'));`, false},
+		{"literal final comma operand", `import(('vitest','bun:test'));`, false},
+		{"nested comma expression", `require((('bun:test'),'vitest'));`, false},
+		{"literal conditional operand", `import((true?'bun:test':'vitest'));`, false},
+		{"literal conditional condition", `require(('bun:test'?'vitest':'other'));`, false},
+		{"literal call argument", `require((String('bun:test')));`, false},
+		{"literal call callee", `require((('bun:test')()));`, false},
+		{"literal property expression", `import((('bun:test').value));`, false},
+		{"literal concatenation", `require((('bun:test')+''));`, false},
+		{"unclosed literal group", `require((('bun:test'));`, false},
+		{"nontransparent callee", `(other,require)(('bun:test'));`, false},
+		{"deep literal groups", `import(` + strings.Repeat("(", 10000) + `'bun:test'` + strings.Repeat(")", 10000) + `);`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":  `{}`,
+				"case.test.cjs": tc.source,
+			})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDetectBunExpressionBoundaryEvidence(t *testing.T) {
+	cases := []struct {
+		name   string
+		source string
+		want   bool
+	}{
+		{"superclass array object followed by regexp", `class X extends [{base:Object}][0].base {} /require('bun:test')/.test('');`, false},
+		{"nested superclass array objects", `class X extends [[{base:Object}]][0][0].base {} /require('bun:test')/.test('');`, false},
+		{"superclass array executable value", `class X extends [{base:require('bun:test').Test}][0].base {}`, true},
+		{"superclass array executable body", `class X extends [{base:Object}][0].base {load(){require('bun:test');}}`, true},
+		{"superclass array body regexp", `class X extends [{base:Object}][0].base {load(){if(true){} /require('bun:test')/.test('');}}`, false},
+		{"superclass array following import", `class X extends [{base:Object}][0].base {} /require('vitest')/.test('');require('bun:test');`, true},
+		{"superclass array class expression division", `const X=class extends [{base:Object}][0].base {} / require('bun:test');`, true},
+		{"generator yield newline block", "function* example(){yield\n{} /require('bun:test')/.test('');}", false},
+		{"generator yield comment newline block", "function* example(){yield/*\n*/{} /require('bun:test')/.test('');}", false},
+		{"generator method yield newline block", "const x={*example(){yield\n{} /require('bun:test')/.test('');}};", false},
+		{"generator yield newline block import", "function* example(){yield\n{require('bun:test');}}", true},
+		{"generator yield newline following import", "function* example(){yield\n{} /require('vitest')/.test('');require('bun:test');}", true},
+		{"generator same line object division", `function* example(){yield {} / require('bun:test');}`, true},
+		{"generator same line literal division", `function* example(){yield 8 / require('bun:test');}`, true},
+		{"nongenerator yield newline division", "function example(){const yield=8;yield\n/require('bun:test')/2;}", true},
+		{"prefix increment regexp member", `++/require('bun:test')/.lastIndex;`, false},
+		{"prefix decrement regexp member", `--/require('bun:test')/.lastIndex;`, false},
+		{"prefix increment following import", `++/require('vitest')/.lastIndex;require('bun:test');`, true},
+		{"prefix decrement following import", `--/require('vitest')/.lastIndex;require('bun:test');`, true},
+		{"prefix increment executable operand", `++require('bun:test').value;`, true},
+		{"prefix decrement executable operand", `--require('bun:test').value;`, true},
+		{"postfix increment division operand", `let n=8;n++ / require('bun:test') / 2;`, true},
+		{"postfix decrement division operand", `let n=8;n-- / require('bun:test') / 2;`, true},
+		{"newline increment is prefix", "let n=8;n\n++/require('bun:test')/.lastIndex;", false},
+		{"newline decrement is prefix", "let n=8;n\n--/require('bun:test')/.lastIndex;", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":  `{}`,
+				"case.test.cjs": tc.source,
+			})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func BenchmarkBunComparisonEvidence(b *testing.B) {
 	for _, count := range []int{1000, 10000} {
 		b.Run(strconv.Itoa(count), func(b *testing.B) {

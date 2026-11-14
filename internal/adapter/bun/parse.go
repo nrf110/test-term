@@ -398,6 +398,11 @@ func (p *runParser) apply(record *testRecord, action transition) {
 	}
 	id := record.stableID
 	if action.start {
+		if record.location != nil {
+			p.locs[id] = *record.location
+		} else {
+			delete(p.locs, id)
+		}
 		p.emit(event.NodeStarted(id))
 		return
 	}

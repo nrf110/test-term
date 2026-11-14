@@ -553,6 +553,77 @@ func TestParserConcurrentErrorContextAndRetryReset(t *testing.T) {
 	}
 }
 
+func TestParserRetryRestoresDeclarationLocation(t *testing.T) {
+	for _, source := range []string{"/PROJECT/a.test.ts", ""} {
+		for _, concurrent := range []bool{false, true} {
+			name := "unknown-source"
+			if source != "" {
+				name = "known-source"
+			}
+			if concurrent {
+				name += "/concurrent-error"
+			} else {
+				name += "/timeout"
+			}
+			t.Run(name, func(t *testing.T) {
+				var rec parserRecorder
+				p := newRunParser("/PROJECT", rec.emit)
+				enterFile(t, p, "/PROJECT/a.test.ts")
+				found, err := json.Marshal(foundRecord{ID: 1, URL: source, Line: 4, Name: "retry"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := time.Unix(0, 0)
+				feed(t, p, now,
+					`{"method":"TestReporter.found","params":`+string(found)+`}`,
+					`{"method":"TestReporter.start","params":{"id":1}}`,
+					`{"method":"LifecycleReporter.error","params":{"message":"first attempt","urls":["/PROJECT/assertions.ts"],"lineColumns":[17,9]}}`,
+					`{"method":"TestReporter.end","params":{"id":1,"status":"fail"}}`)
+				id := "bun:a.test.ts::test:retry@4#1"
+				if loc := p.locs[id]; loc != (event.Location{File: "/PROJECT/assertions.ts", Line: 17, Col: 9}) {
+					t.Fatalf("first attempt lost its assertion location: %+v", loc)
+				}
+				feed(t, p, now, `{"method":"TestReporter.start","params":{"id":1}}`)
+				checkLocation := func() {
+					t.Helper()
+					loc, ok := p.locs[id]
+					want := event.Location{File: source, Line: 4}
+					if source == "" {
+						if ok {
+							t.Fatalf("source-less retry retained a jump target: %+v", loc)
+						}
+					} else if !ok || loc != want {
+						t.Fatalf("retry location = %+v, present %v; want %+v", loc, ok, want)
+					}
+				}
+				checkLocation()
+				status := "timeout"
+				if concurrent {
+					status = "fail"
+					feed(t, p, now,
+						`{"method":"TestReporter.found","params":{"id":2,"url":"/PROJECT/a.test.ts","line":8,"name":"other"}}`,
+						`{"method":"TestReporter.start","params":{"id":2}}`,
+						`{"method":"LifecycleReporter.error","params":{"message":"shared error","urls":["/PROJECT/assertions.ts"],"lineColumns":[27,3]}}`,
+						`{"method":"TestReporter.end","params":{"id":2,"status":"pass"}}`)
+				}
+				feed(t, p, now, `{"method":"TestReporter.end","params":{"id":1,"status":"`+status+`"}}`)
+				checkLocation()
+				failure := rec.last(t, event.TypeNodeFinished, id).Failure
+				if failure == nil || len(failure.Frames) != 0 || strings.Contains(failure.Message, "first attempt") {
+					t.Fatalf("retry retained authoritative failure detail: %+v", failure)
+				}
+				if concurrent {
+					if !strings.HasPrefix(failure.Message, "Concurrent Bun error context") {
+						t.Fatalf("concurrent retry lost labeled context: %+v", failure)
+					}
+				} else if failure.Message != "Bun test timed out" {
+					t.Fatalf("frameless retry failure = %+v", failure)
+				}
+			})
+		}
+	}
+}
+
 func TestParserDiagnosticsAndFinish(t *testing.T) {
 	for _, status := range []event.Status{event.StatusSkip, event.StatusError} {
 		t.Run(string(status), func(t *testing.T) {

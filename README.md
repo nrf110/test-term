@@ -101,7 +101,10 @@ continued logical lines, and indented continued headers), hashbangs, commented-o
 and JSX text remain opaque to detection, including JSX tag comments and generic
 components. Backslash-newline continuations preserve expansion openers and logical
 comment boundaries, and can join `&&` and `||` command prefixes. Continued `<<`
-operators inside opaque compound scopes conservatively provide no script evidence.
+operators inside opaque command scopes conservatively provide no script evidence.
+Arithmetic expansions distinguish shifts from heredocs. Simple function bodies stay
+opaque; unsupported compound function bodies and command substitutions (including
+`case` statements) provide no script evidence.
 Carriage returns remain literal shell-word bytes, not separators. Backtick-shaped
 heredoc delimiters remain literal. ANSI-C delimiter escapes shared by Bash 3.2 and
 newer are decoded; locale-translated delimiters, ambiguous SOH/DEL bytes, and
@@ -116,6 +119,7 @@ types), BOM-prefixed imports, escaped module specifiers, quoted namespace export
 and generic dynamic import options are recognized using the source file's lexical
 mode. Bun-accepted legacy escapes are recognized in strict and module sources as
 well as CommonJS.
+Literal module arguments may also use balanced parentheses.
 JSX qualified names and self-closing tags accept native tag trivia without
 exposing literal child text as executable evidence.
 JSX and template expression containers preserve argument boundaries. Type-argument
@@ -132,8 +136,9 @@ TypeScript aliases and variable annotations, generic interface/class declaration
 decorated or modified class declarations, typed function/method bodies (including
 string/numeric/private names, function-typed fields, and computed-method ASI
 boundaries), ambient signatures,
-restricted statements, `for await` loops, class static blocks, conditionals, catch
-blocks, and member calls, including private members. Contextual `of`, `yield`, and
+restricted statements (including generator `yield`), prefix updates, superclass
+arrays, `for await` loops, class static blocks, conditionals, catch blocks, and member
+calls, including private members. Contextual `of`, `yield`, and
 `await`, optional TypeScript members, multi-binding annotations, assertion types,
 and `extends` operands preserve regexp/division context. Standalone `namespace`
 and `module` identifiers do not introduce declarations. Unicode line endings, JSX delimiter trivia,
@@ -212,6 +217,9 @@ Concurrent errors without an inspector test ID are labeled as shared context rat
 than attributed to an arbitrary test. Source previews are shown in source order.
 Ambiguous frame locations stay in labeled context text, not editor jump targets.
 Only uniquely attributed user frames override declaration source locations.
+Each retry restores its declaration location before applying new uniquely
+attributed frames; frameless and concurrent errors cannot retain the preceding
+attempt's assertion jump target.
 Setup and other out-of-test errors retain their usable user frames and first
 source jump target, including when later infrastructure diagnostics are appended.
 A later source-less infrastructure diagnostic clears the previous run's source

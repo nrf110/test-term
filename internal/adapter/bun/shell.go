@@ -91,6 +91,16 @@ func runsBunTests(source string) bool {
 		if !ok {
 			return false
 		}
+		if len(words) == 0 && (word == "function" || shellName(word)) {
+			end, definition, ok := shellFunctionDefinition(source, end, word == "function")
+			if !ok {
+				return false
+			}
+			if definition {
+				i = end
+				continue
+			}
+		}
 		words = append(words, word)
 		i = end
 	}
@@ -157,15 +167,13 @@ func shellWord(source string, i int) (string, int, bool) {
 			continue
 		}
 		if quote != '\'' && (c == '`' || c == '$' && next < len(source) && (source[next] == '(' || source[next] == '{')) {
-			start, close := i+1, byte('`')
+			var end int
+			var ok bool
 			if c == '$' {
-				start = next + 1
-				close = ')'
-				if source[next] == '{' {
-					close = '}'
-				}
+				end, ok = shellExpansion(source, next)
+			} else {
+				end, ok = shellOpaque(source, i+1, '`')
 			}
-			end, ok := shellOpaque(source, start, close)
 			if !ok {
 				return "", i, false
 			}
@@ -186,14 +194,140 @@ func shellWord(source string, i int) (string, int, bool) {
 	return word.String(), i, quote == 0
 }
 
+func shellName(word string) bool {
+	if word == "" {
+		return false
+	}
+	for i := range len(word) {
+		if !(word[i] >= 'a' && word[i] <= 'z' || word[i] >= 'A' && word[i] <= 'Z' || word[i] == '_' || i > 0 && word[i] >= '0' && word[i] <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// Only empty parameter lists and brace/subshell bodies are supported. Reject
+// other compound bodies rather than treating their internal separators as
+// top-level commands.
+func shellFunctionDefinition(source string, i int, keyword bool) (int, bool, bool) {
+	skipSpace := func(i int) int {
+		for i < len(source) {
+			if source[i] == ' ' || source[i] == '\t' {
+				i++
+			} else if next := shellContinuationEnd(source, i); next != i {
+				i = next
+			} else {
+				break
+			}
+		}
+		return i
+	}
+	i = skipSpace(i)
+	if keyword {
+		name, end, ok := shellWord(source, i)
+		if !ok || !shellName(name) {
+			return end, true, false
+		}
+		i = skipSpace(end)
+	}
+	if i < len(source) && source[i] == '(' {
+		end := skipSpace(i + 1)
+		if end >= len(source) || source[end] != ')' {
+			return i, keyword, !keyword
+		}
+		i = end + 1
+	} else if !keyword {
+		return i, false, true
+	}
+	for {
+		i = skipSpace(i)
+		if i < len(source) && source[i] == '\n' {
+			i++
+		} else if i < len(source) && source[i] == '#' {
+			for i < len(source) && source[i] != '\n' {
+				i++
+			}
+		} else {
+			break
+		}
+	}
+	if i < len(source) && source[i] == '(' {
+		end, ok := shellOpaque(source, i+1, ')')
+		return end, true, ok
+	}
+	if i < len(source) && source[i] == '{' && shellTokenEnd(source, i+1) {
+		end, ok := shellOpaqueScope(source, i+1, '}', shellFunction)
+		return end, true, ok
+	}
+	return i, true, false
+}
+
+type shellScope byte
+
+const (
+	shellCommand shellScope = iota
+	shellParameter
+	shellArithmetic
+	shellFunction
+)
+
+func shellTokenEnd(source string, i int) bool {
+	i = shellContinuationEnd(source, i)
+	return i == len(source) || strings.ContainsRune(" \t\n;&|()<>", rune(source[i]))
+}
+
+func shellExpansion(source string, open int) (int, bool) {
+	if source[open] == '{' {
+		return shellOpaque(source, open+1, '}')
+	}
+	second := shellContinuationEnd(source, open+1)
+	if second < len(source) && source[second] == '(' {
+		end, ok := shellOpaqueScope(source, second+1, ')', shellArithmetic)
+		end = shellContinuationEnd(source, end)
+		if !ok || end >= len(source) || source[end] != ')' {
+			return end, false
+		}
+		return end + 1, true
+	}
+	return shellOpaque(source, open+1, ')')
+}
+
+func shellCompoundStart(source string, i int) bool {
+	for _, word := range [...]string{"case", "if", "then", "elif", "else", "fi", "for", "select", "while", "until", "do", "done", "function", "time", "coproc", "!"} {
+		end := i
+		matched := true
+		for j := range len(word) {
+			end = shellContinuationEnd(source, end)
+			if end >= len(source) || source[end] != word[j] {
+				matched = false
+				break
+			}
+			end++
+		}
+		if matched && shellTokenEnd(source, end) {
+			return true
+		}
+	}
+	return false
+}
+
 // shellOpaque keeps each substitution's quote scope separate from its caller.
-// It only balances delimiters; shell grammar needing more than that (notably a
-// heredoc inside a substitution) is rejected rather than exposing its contents.
+// Command scopes reject unsupported compound grammar and heredocs instead of
+// guessing where they end. Arithmetic and parameter contents are not commands.
 func shellOpaque(source string, i int, close byte) (int, bool) {
+	scope := shellCommand
+	if close == '}' {
+		scope = shellParameter
+	}
+	return shellOpaqueScope(source, i, close, scope)
+}
+
+func shellOpaqueScope(source string, i int, close byte, scope shellScope) (int, bool) {
 	var quote byte
 	// Continuations do not create word boundaries; escaped characters and
 	// quoted or expanded words do not turn a following hash into a comment.
 	wordBoundary := true
+	commandStart := true
 	for i < len(source) {
 		c := source[i]
 		next := shellContinuationEnd(source, i+1)
@@ -204,6 +338,7 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 					return end, false
 				}
 				wordBoundary = false
+				commandStart = false
 				i = end
 				continue
 			}
@@ -214,6 +349,7 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 			}
 			if source[i+1] != '\n' {
 				wordBoundary = false
+				commandStart = false
 			}
 			i += 2
 			continue
@@ -226,36 +362,55 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 			continue
 		}
 		if quote == 0 && c == close {
-			return i + 1, true
-		}
-		if quote != '\'' && (c == '`' || c == '$' && next < len(source) && (source[next] == '(' || source[next] == '{') || close != '}' && quote == 0 && c == '(') {
-			start, nestedClose := i+1, byte(')')
-			if c == '`' {
-				nestedClose = '`'
-			} else if c == '$' {
-				start = next + 1
-				if source[next] == '{' {
-					nestedClose = '}'
-				}
+			if scope != shellFunction || wordBoundary && shellTokenEnd(source, i+1) {
+				return i + 1, scope != shellFunction || commandStart
 			}
+		}
+		if (scope == shellCommand || scope == shellFunction) && quote == 0 && wordBoundary {
+			if c == '{' && shellTokenEnd(source, i+1) {
+				return i, false
+			}
+			if commandStart && (c >= 'a' && c <= 'z' || c == '!') && shellCompoundStart(source, i) {
+				return i, false
+			}
+		}
+		if quote != '\'' && (c == '`' || c == '$' && next < len(source) && (source[next] == '(' || source[next] == '{') || scope != shellParameter && quote == 0 && c == '(') {
+			var end int
 			var ok bool
-			i, ok = shellOpaque(source, start, nestedClose)
+			if c == '$' {
+				end, ok = shellExpansion(source, next)
+			} else if c == '`' {
+				end, ok = shellOpaque(source, i+1, '`')
+			} else {
+				nestedScope := shellCommand
+				if scope == shellArithmetic {
+					nestedScope = shellArithmetic
+				}
+				end, ok = shellOpaqueScope(source, i+1, ')', nestedScope)
+			}
+			i = end
 			if !ok {
 				return i, false
 			}
 			wordBoundary = c == '('
+			commandStart = false
 			continue
 		}
 		// Parameter-default text is opaque expansion content, not a command
 		// scope: its hashes, parentheses, and redirection text are literal.
-		if close != '}' && quote == 0 && c == '<' && next < len(source) && source[next] == '<' {
+		if (scope == shellCommand || scope == shellFunction) && quote == 0 && c == '<' && next < len(source) && source[next] == '<' {
 			return i, false
 		}
-		if close != '}' && quote == 0 && c == '#' && wordBoundary {
+		if (scope == shellCommand || scope == shellFunction) && quote == 0 && c == '#' && wordBoundary {
 			for i < len(source) && source[i] != '\n' {
 				i++
 			}
 			continue
+		}
+		if quote == 0 && strings.ContainsRune("\n;|&", rune(c)) {
+			commandStart = true
+		} else if quote != 0 || !strings.ContainsRune(" \t", rune(c)) {
+			commandStart = false
 		}
 		wordBoundary = quote == 0 && strings.ContainsRune(" \t\n;|&()<>", rune(c))
 		if c == '\'' || c == '"' {
@@ -305,11 +460,7 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 				return doc, start, false
 			}
 			if start < len(source) && (source[start] == '(' || source[start] == '{') {
-				close := byte(')')
-				if source[start] == '{' {
-					close = '}'
-				}
-				end, ok := shellOpaque(source, start+1, close)
+				end, ok := shellExpansion(source, start)
 				if !ok || strings.ContainsAny(source[start:end], "'\"`\\") {
 					return doc, end, false
 				}

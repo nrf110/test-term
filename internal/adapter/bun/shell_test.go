@@ -12,6 +12,166 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 		want    bool
 	}{
 		{
+			name:    "uninvoked function statements are opaque",
+			command: `prepare() { printf ready; bun test; }; vitest --run`,
+		},
+		{
+			name:    "literal command after function definition",
+			command: `prepare() { printf ready; bun test; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "function invocation is not evaluated",
+			command: `prepare() { bun test; }; prepare`,
+		},
+		{
+			name:    "function keyword body is opaque",
+			command: `function prepare { printf ready; bun test; }; vitest --run`,
+		},
+		{
+			name:    "literal command after function keyword definition",
+			command: `function prepare() { printf ready; }; env MODE=native bun test`,
+			want:    true,
+		},
+		{
+			name:    "function header comments and newlines",
+			command: "prepare ( ) # setup\n{ printf ready; bun test; }\nbun test",
+			want:    true,
+		},
+		{
+			name:    "quoted function braces do not close the body",
+			command: `prepare() { printf '}'; bun test; }; vitest --run`,
+		},
+		{
+			name:    "literal command after opaque function substitution",
+			command: `prepare() { printf "$(printf '}')"; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "function subshell body is opaque",
+			command: `prepare() (printf ready; bun test); vitest --run`,
+		},
+		{
+			name:    "literal command after function subshell",
+			command: `prepare() (printf ready; bun test); bun test`,
+			want:    true,
+		},
+		{
+			name:    "unsupported function compound body is rejected",
+			command: `prepare() if true; then printf ready; bun test; fi; vitest --run`,
+		},
+		{
+			name:    "nested function grouping is conservatively rejected",
+			command: `prepare() { { printf ready; }; bun test; }; vitest --run`,
+		},
+		{
+			name:    "function case patterns cannot close the body",
+			command: `prepare() { case x in x) printf '}';; y) :; bun test;; esac; }; vitest --run`,
+		},
+		{
+			name:    "function heredoc cannot expose body text",
+			command: "prepare() { cat <<EOF\n}\nbun test\nEOF\n}; vitest --run",
+		},
+		{
+			name:    "left shift arithmetic assignment is not a heredoc",
+			command: `TEST_SEED=$((1 << 2)) bun test`,
+			want:    true,
+		},
+		{
+			name:    "right shift arithmetic assignment",
+			command: `TEST_SEED=$((8 >> 2)) bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested arithmetic parentheses preserve shifts",
+			command: `TEST_SEED=$(((1 << 2) + (8 >> 1))) env MODE=native bun test`,
+			want:    true,
+		},
+		{
+			name:    "quoted arithmetic with nested parameter expansion",
+			command: `TEST_SEED="$(((${BASE:-1} << 2) + $((8 >> 1))))" bun test`,
+			want:    true,
+		},
+		{
+			name:    "continued arithmetic opener remains arithmetic",
+			command: "TEST_SEED=$\\\n(\\\n(1 << 2)) bun test",
+			want:    true,
+		},
+		{
+			name:    "arithmetic contents are not command evidence",
+			command: `echo $((1 << 2)); vitest --run`,
+		},
+		{
+			name:    "literal command after ordinary arithmetic",
+			command: `echo $((1 + (2 * 3))); bun test`,
+			want:    true,
+		},
+		{
+			name:    "arithmetic command substitution keeps its own scope",
+			command: `TEST_SEED=$(( $(printf 1) << 2 )) bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested command inside arithmetic stays opaque",
+			command: `echo $(( $(printf 1; bun test) << 2 )); vitest --run`,
+		},
+		{
+			name:    "arithmetic does not enable nested command heredocs",
+			command: "TEST_SEED=$(( $(cat <<EOF\n1\nEOF\n) << 2 )) bun test",
+		},
+		{
+			name:    "command heredoc remains unsupported after arithmetic",
+			command: "echo $(printf '%s' $((1 << 2)); cat <<EOF\n)\nbun test\nEOF\n) && vitest --run",
+		},
+		{
+			name:    "case pattern cannot end command substitution",
+			command: `echo $(case x in x) :;; y) :; bun test;; esac) && vitest --run`,
+		},
+		{
+			name:    "quoted case substitution remains conservatively rejected",
+			command: `echo "$(case x in x) :;; y) :; bun test;; esac)" && vitest --run`,
+		},
+		{
+			name:    "nested case substitution cannot expose its body",
+			command: `echo "$(printf '%s' "$(case x in x) :;; y) :; bun test;; esac)")"; vitest --run`,
+		},
+		{
+			name:    "continued case keyword remains unsupported grammar",
+			command: "echo $(c\\\nase x in x) :;; y) :; bun test;; esac) && vitest --run",
+		},
+		{
+			name:    "compound conditional cannot hide a case pattern",
+			command: `echo $(if true; then case x in x) :;; y) :; bun test;; esac; fi) && vitest --run`,
+		},
+		{
+			name:    "negated compound command cannot hide a case pattern",
+			command: `echo $(! case x in x) :;; y) :; bun test;; esac) && vitest --run`,
+		},
+		{
+			name:    "timed compound command cannot hide a case pattern",
+			command: `echo $(time case x in x) :;; y) :; bun test;; esac) && vitest --run`,
+		},
+		{
+			name:    "case argument is not compound grammar",
+			command: `echo "$(printf '%s' case)" && bun test`,
+			want:    true,
+		},
+		{
+			name:    "quoted case word is not compound grammar",
+			command: `echo "$('case' x)" && bun test`,
+			want:    true,
+		},
+		{
+			name:    "case prefix command is not a reserved word",
+			command: `echo "$(casefold x)" && bun test`,
+			want:    true,
+		},
+		{
+			name:    "literal Bun prefix survives ordinary substitutions",
+			command: `MODE="$(printf '%s' case)" bun test --seed=$((1 << 2))`,
+			want:    true,
+		},
+		{
 			name:    "nested substitution quotes are not command boundaries",
 			command: `echo "$(printf "%s" "Use npm test; bun test is unsupported")" && vitest --run`,
 		},
