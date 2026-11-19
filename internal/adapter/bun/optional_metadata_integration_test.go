@@ -1,6 +1,7 @@
 package bun
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -175,5 +176,76 @@ new Function("test", "test('virtual', () => {});\n//# sourceURL=https://example.
 	}
 	if loc, ok := a.Locate(virtual.ID); ok {
 		t.Fatalf("virtual declaration rerun fabricated a local source lookup: %+v", loc)
+	}
+}
+
+func TestRealBunDeclarationSourceTransitions(t *testing.T) {
+	requireBun(t)
+	dir := ownershipProject(t)
+	mapped := filepath.Join(dir, "mapped.ts")
+	writeBunFiles(t, dir, map[string]string{
+		"mapped.ts":     "// generated declaration\n// source mapping\ntest('virtual transition', () => {});\n",
+		"other.test.ts": "import {test} from 'bun:test'; test('unrelated', () => {});\n",
+	})
+	a := New()
+	ctx := runContext(t)
+	session := engine.New()
+	emit := func(e event.Event) {
+		payload, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var transported event.Event
+		if err := json.Unmarshal(payload, &transported); err != nil {
+			t.Fatal(err)
+		}
+		session.Apply(transported)
+	}
+	var stableID string
+	for index, sourceURL := range []string{mapped, "https://example.invalid/virtual.ts", mapped} {
+		body := "test('virtual transition', () => {});\n//# sourceURL=" + sourceURL
+		writeBunFiles(t, dir, map[string]string{
+			"main.test.ts": fmt.Sprintf("import {test} from 'bun:test';\nnew Function('test', %q)(test);\n", body),
+		})
+		if index == 0 {
+			if err := a.Discover(ctx, dir, emit); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := a.Run(ctx, dir, adapter.Selection{}, emit); err != nil {
+			t.Fatal(err)
+		}
+		node := named(t, session, "virtual transition")
+		if index == 0 {
+			stableID = node.ID
+		}
+		if node.ID != stableID || node.ParentID != "bun:main.test.ts" || node.Status != event.StatusPass {
+			t.Fatalf("source transition %d changed identity, owner, or result: %+v", index, node)
+		}
+		loc, found := a.Locate(stableID)
+		if index != 1 {
+			if node.Location == nil || node.Location.File != mapped || node.Location.Line != 3 ||
+				!found || loc != *node.Location {
+				t.Fatalf("source transition %d lost local metadata: node=%+v lookup=%+v found=%v", index, node, loc, found)
+			}
+			continue
+		}
+		if node.Location != nil || found {
+			t.Fatalf("virtual declaration retained previous local metadata: node=%+v lookup=%+v found=%v", node, loc, found)
+		}
+		selected := engine.New()
+		if err := a.Run(ctx, dir, adapter.Selection{NodeIDs: []string{stableID}}, selected.Apply); err != nil {
+			t.Fatal(err)
+		}
+		if got := selected.Get(stableID); got == nil || got.Location != nil || got.Status != event.StatusPass {
+			t.Fatalf("virtual selected rerun lost identity or source clearing: %+v", got)
+		}
+		if summary := selected.Summary(); summary.Total != 1 || summary.Passed != 1 || summary.Errored != 0 ||
+			selected.Get("bun:other.test.ts") != nil {
+			t.Fatalf("virtual selected rerun lost owning file: %+v", summary)
+		}
+		if loc, found := a.Locate(stableID); found {
+			t.Fatalf("virtual selected rerun invented local metadata: %+v", loc)
+		}
 	}
 }

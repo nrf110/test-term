@@ -87,12 +87,26 @@ func (a *Adapter) Detect(dir string) (adapter.Detection, bool) {
 }
 
 func projectMarker(dir, name string) bool {
-	info, err := os.Stat(filepath.Join(dir, name))
-	return err == nil && !info.IsDir()
+	return checkProjectMarker(filepath.Join(dir, name)) == nil
+}
+
+func checkProjectMarker(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return &os.PathError{Op: "read", Path: path, Err: fs.ErrInvalid}
+	}
+	return nil
 }
 
 func packageRunsBunTests(root string) bool {
-	contents, err := os.ReadFile(filepath.Join(root, "package.json"))
+	path := filepath.Join(root, "package.json")
+	if checkProjectMarker(path) != nil {
+		return false
+	}
+	contents, err := os.ReadFile(path)
 	if err != nil {
 		return false
 	}
@@ -125,7 +139,11 @@ func readTestConfig(root string) (bunConfig, error) {
 	var config bunConfig
 	// Struct decoding is case-insensitive, unlike Bun's exact test/root keys.
 	var document map[string]any
-	_, err := toml.DecodeFile(filepath.Join(root, "bunfig.toml"), &document)
+	path := filepath.Join(root, "bunfig.toml")
+	err := checkProjectMarker(path)
+	if err == nil {
+		_, err = toml.DecodeFile(path, &document)
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return config, nil
 	}
@@ -166,16 +184,19 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 	if err != nil {
 		return err
 	}
+	info, err := os.Stat(root)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return nil
+	}
 	physicalRoot, err := canonicalPath(root)
 	if err != nil {
 		return err
 	}
-	info, err := os.Stat(physicalRoot)
-	if err != nil {
-		return err
-	}
 	if !info.IsDir() {
-		if !info.Mode().IsRegular() || !testFileRe.MatchString(filepath.Base(root)) {
+		if !testFileRe.MatchString(filepath.Base(root)) {
 			return nil
 		}
 		// Keep an explicitly configured file alias runnable even when its
@@ -222,7 +243,7 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 				continue
 			}
 			link := entry.Type()&os.ModeSymlink != 0
-			if !directory && !link && !testFile {
+			if !directory && !link && (!testFile || !entry.Type().IsRegular()) {
 				continue
 			}
 			physicalPath := filepath.Join(physical, name)
@@ -241,6 +262,9 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 					return err
 				}
 				directory = err == nil && info.IsDir()
+				if err == nil && !directory && !info.Mode().IsRegular() {
+					continue
+				}
 			}
 			if directory {
 				if excluded {

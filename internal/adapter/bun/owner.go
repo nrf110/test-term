@@ -10,15 +10,43 @@ import (
 // Bun calls the JSC loader for every entrypoint, even when all imports are cached
 // or extensionless paths bypass plugin dispatch. Observe before evaluation.
 // Console metadata and declarations share the ordered inspector socket.
+// Native hooks bracket each file's execution with acknowledged flush barriers:
+// Bun can exit before queued inspector declarations and results reach the socket.
 const entrypointObserver = `(() => {
   const emit = console.debug.bind(console);
   const stringify = JSON.stringify;
+  const prefix = %q;
+  const pending = new Map();
+  const setPending = pending.set.bind(pending);
+  const getPending = pending.get.bind(pending);
+  const deletePending = pending.delete.bind(pending);
+  const PromiseConstructor = Promise;
+  const interval = setInterval;
+  const clear = clearInterval;
+  const jest = Bun.jest.bind(Bun);
+  let sequence = 0;
+  Object.defineProperty(globalThis, prefix, {value: id => {
+    const release = getPending(id);
+    if (release) {
+      deletePending(id);
+      release();
+    }
+  }});
+  const flushInspector = () => new PromiseConstructor(resolve => {
+    const id = ++sequence;
+    const timer = interval(() => {}, 2147483647);
+    setPending(id, () => {
+      clear(timer);
+      resolve();
+    });
+    emit(prefix + stringify("\u0000" + id));
+  });
   let current;
   const report = () => {
     const main = Bun.main;
     if (main && main !== current) {
       current = main;
-      emit(%q + stringify(main));
+      emit(prefix + stringify(main));
     }
   };
   const loader = globalThis.Loader;
@@ -27,8 +55,16 @@ const entrypointObserver = `(() => {
     throw new Error("Bun entrypoint loader observation is unavailable");
   }
   const apply = Reflect.apply;
+  let hooked;
   loader.loadAndEvaluateModule = function loadAndEvaluateModule() {
     report();
+    const main = Bun.main;
+    if (main && main !== hooked) {
+      hooked = main;
+      const hooks = jest(main);
+      hooks.beforeAll(flushInspector, 2147483647);
+      hooks.afterAll(flushInspector, 2147483647);
+    }
     return apply(load, this, arguments);
   };
   report();

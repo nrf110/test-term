@@ -102,16 +102,20 @@ and JSX text remain opaque to detection, including JSX tag comments and generic
 components. Backslash-newline continuations preserve expansion openers and logical
 comment boundaries, and can join `&&` and `||` command prefixes. Continued `<<`
 operators inside opaque command scopes conservatively provide no script evidence.
-Arithmetic expansions distinguish shifts from heredocs. Simple function bodies stay
-opaque; unsupported compound function bodies and command substitutions (including
-`case` statements) provide no script evidence.
+Arithmetic expansions distinguish shifts from heredocs. Function bodies stay opaque,
+including compound-prefixed definitions and hyphenated names; unsupported compound
+function bodies and command substitutions (including `case` statements) provide no
+script evidence.
 Carriage returns remain literal shell-word bytes, not separators. Backtick-shaped
 heredoc delimiters remain literal. ANSI-C delimiter escapes shared by Bash 3.2 and
 newer are decoded; locale-translated delimiters, ambiguous SOH/DEL bytes, and
 version-dependent Unicode or control-escape forms provide no script evidence.
 Quoted SOH/DEL delimiters remain unsupported regardless of quote style.
 Tab-prefixed `<<-` delimiters and terminal ANSI-C `\c` escapes follow native matching.
-Executable JSX expressions, constrained TSX generic arrows, TypeScript angle,
+Double-quoted parameter defaults retain their enclosing quote context, including
+zsh's literal apostrophes; nested command substitutions have independent quoting.
+Executable JSX expressions, constrained and `const` TSX generic arrows (including
+opening comments), TypeScript angle,
 non-null and compound type assertions, asserted direct `require` callees, and
 parenthesized, optional and generic calls (including escaped identifiers,
 `as`/`satisfies`, nested type-parameter defaults and mapped
@@ -119,13 +123,13 @@ types), BOM-prefixed imports, escaped module specifiers, quoted namespace export
 and generic dynamic import options are recognized using the source file's lexical
 mode. Bun-accepted legacy escapes are recognized in strict and module sources as
 well as CommonJS.
-Literal module arguments may also use balanced parentheses.
+Literal module arguments may also use balanced parentheses and erased assertions.
 JSX qualified names and self-closing tags accept native tag trivia without
 exposing literal child text as executable evidence.
 JSX and template expression containers preserve argument boundaries. Type-argument
 and erased-assertion lookahead is shared across call matching instead of repeatedly
-scanning comparison suffixes. Runtime calls, conditionals, and unary operands
-cannot masquerade as type arguments;
+scanning comparison suffixes. Runtime calls (including computed and grouped callees),
+conditionals, and runtime-only operators cannot masquerade as type arguments;
 instantiation expressions preserve `instanceof`, XOR, template-tag, `<=`, and `<<`
 continuations. Direct `require` calls may include Bun's ignored extra arguments;
 dynamic imports retain their own argument boundaries. Conditional assertions and
@@ -138,10 +142,12 @@ string/numeric/private names, function-typed fields, and computed-method ASI
 boundaries), ambient signatures,
 restricted statements (including generator `yield`), prefix updates, superclass
 arrays, `for await` loops, class static blocks, conditionals, catch blocks, and member
-calls, including private members. Contextual `of`, `yield`, and
-`await`, optional TypeScript members, multi-binding annotations, assertion types,
-and `extends` operands preserve regexp/division context. Standalone `namespace`
-and `module` identifiers do not introduce declarations. Unicode line endings, JSX delimiter trivia,
+calls, including private members. Parameter defaults, template interpolations,
+private/computed async methods, and generic/typed arrows preserve function context.
+Concise arrows and standalone blocks honor ASI. Contextual `of`, `yield`, and
+`await`, decimal conditionals, optional TypeScript members, multi-binding annotations,
+assertion types, and `extends` operands preserve regexp/division context. Standalone
+`namespace` and `module` identifiers do not introduce declarations. Unicode line endings, JSX delimiter trivia,
 whitespace, and trailing-comma calls are honored. Parameter defaults remain opaque,
 while genuine command prefixes after them still count.
 
@@ -158,6 +164,11 @@ on disk and configured roots. File IDs escape `%`
 and `:` without changing displayed filenames, keeping raw paths distinct from
 generated suite/test IDs. Symlink entrypoints retain their runnable filenames for
 selected reruns, independently of their canonical source locations.
+Only regular test files and symlinks to regular files are runnable. FIFOs, sockets,
+and other special files are ignored, including when configured as the file root.
+Project markers must also be regular files or symlinks to them. Special
+`package.json` files provide no script evidence, and discovery rejects special
+`bunfig.toml` files without opening them.
 Directory symlinks are followed once per physical directory, bounding cycles and
 duplicate aliases. Unrelated cyclic file links do not prevent discovery; cyclic
 test candidates and explicit roots still report errors. Runtime-only file aliases
@@ -169,18 +180,22 @@ remain discoverable. Bun's configuration and preloads remain in effect.
 Declaration counters and dependency waitlists publish new cases without rescanning
 the complete declaration history.
 
-Results stream through Bun's inspector as tests run. Because Bun can drop final
-inspector events during shutdown, `tt` also reads Bun's native JUnit report to
-repair missing terminal events when live declarations establish their identities.
+Results stream through Bun's inspector as tests run. Native setup/teardown hooks
+wait for inspector acknowledgements, flushing declarations and results while Bun
+is still running even for fast generated suites. These barriers resume on
+acknowledgement, without sleeps or process-wide exit prevention. `tt` also reads
+Bun's native JUnit report to repair missing terminal events on shutdown paths that
+bypass teardown, when live declarations establish their identities.
 Focused runs can omit unstarted declarations; these become skipped only after live
 execution and ancestry establish which subset the report identifies. Ambiguous
 omissions remain reporting errors.
 Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
 duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
-Duplicates under disjoint report ancestries reconcile independently. Equivalent
-candidate sets use status queues even across overlapping ancestry interpretations;
-only genuinely constrained overlaps require layered bipartite assignment.
+Duplicates under disjoint report ancestries reconcile independently. Overlapping
+candidates use capacitated ancestry/outcome classes instead of per-case dense graphs.
+Shared anonymous-suite constraints propagate across sibling declaration groups;
+genuinely ambiguous identities or outcomes remain reporting errors.
 Anonymous describes and nesting beyond the native report's 64-scope ancestry
 window retain their full live hierarchy during reconciliation.
 Ancestry components remain distinct even when suite names contain NUL characters.
@@ -201,6 +216,9 @@ under their owning test file while retaining their original source locations.
 Empty names and declarations without source metadata remain in the live tree.
 Unknown declaration locations, non-file source URLs, and remote file-URL authorities
 are not mapped to local files; local `localhost` authorities are case-insensitive.
+Rediscovery clears stale local metadata when declarations change to unknown or
+virtual sources, including across serialized events; later local metadata restores
+source navigation.
 Remote stack frames do not interrupt ordinary test reporting. Available user-code
 failure frames still provide jump targets.
 Project sources, configuration, and preloads are not rewritten.

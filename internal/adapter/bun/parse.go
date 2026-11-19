@@ -77,6 +77,7 @@ type runParser struct {
 	ready            []*testRecord
 	currentFile      string
 	ownerPrefix      string
+	flush            func(int) error
 	records          map[int]*testRecord
 	declarations     []*testRecord
 	active           map[int]*execution
@@ -125,6 +126,15 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 		var file string
 		if err := json.Unmarshal([]byte(strings.TrimPrefix(params.Message.Text, p.ownerPrefix)), &file); err != nil {
 			return fmt.Errorf("Bun entrypoint metadata: %w", err)
+		}
+		// NUL cannot begin a file path; these nonce-prefixed control records
+		// acknowledge native hook barriers on the same ordered inspector socket.
+		if strings.HasPrefix(file, "\x00") {
+			id, err := strconv.Atoi(file[1:])
+			if err != nil || id <= 0 || p.flush == nil {
+				return fmt.Errorf("invalid Bun inspector flush: %q", file)
+			}
+			return p.flush(id)
 		}
 		return p.beginFile(file)
 	case "Debugger.scriptParsed":
@@ -388,6 +398,11 @@ func (p *runParser) ensure(id, parent, name string, kind event.Kind, loc *event.
 		p.files[id] = loc.File
 	} else {
 		p.files[id] = p.files[parent]
+	}
+	// A source-less declaration replaces metadata from earlier runs. A nil
+	// discovery location would instead preserve the engine's previous source.
+	if loc == nil {
+		loc = &event.Location{}
 	}
 	p.emit(event.NodeDiscovered(id, parent, name, kind, loc))
 }

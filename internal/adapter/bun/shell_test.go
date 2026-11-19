@@ -25,6 +25,58 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			command: `prepare() { bun test; }; prepare`,
 		},
 		{
+			name:    "function after then keeps body opaque",
+			command: `if true; then prepare() { :; bun test; }; fi; vitest --run`,
+		},
+		{
+			name:    "literal command after compound function definition",
+			command: `if true; then prepare() { :; bun test; }; fi; bun test`,
+			want:    true,
+		},
+		{
+			name:    "literal command after function within compound",
+			command: `if true; then prepare() { :; bun test; }; bun test; fi`,
+			want:    true,
+		},
+		{
+			name:    "function after else keeps body opaque",
+			command: `if false; then :; else prepare() { :; bun test; }; fi; vitest --run`,
+		},
+		{
+			name:    "function after loop do keeps body opaque",
+			command: `for mode in native; do prepare() { :; bun test; }; done; vitest --run`,
+		},
+		{
+			name:    "function in conditional keeps body opaque",
+			command: `if prepare() { :; bun test; }; then :; fi; vitest --run`,
+		},
+		{
+			name:    "hyphenated Bash function body is opaque",
+			command: `prepare-tests() { :; bun test; }; vitest --run`,
+		},
+		{
+			name:    "literal command after hyphenated Bash function",
+			command: `prepare-tests() { :; bun test; }; env MODE=native bun test`,
+			want:    true,
+		},
+		{
+			name:    "hyphenated keyword function after compound prefix",
+			command: `if true; then function prepare-tests { :; bun test; }; fi; vitest --run`,
+		},
+		{
+			name:    "hyphenated subshell function remains opaque",
+			command: `prepare-tests() (:; bun test); vitest --run`,
+		},
+		{
+			name:    "hyphenated function name does not allow assignment prefix",
+			command: `TEST-MODE=native bun test`,
+		},
+		{
+			name:    "compound prefix continuation and function header comment",
+			command: "if true; then pre\\\npare-tests() # setup\n{ :; bun test; }; fi; bun test",
+			want:    true,
+		},
+		{
 			name:    "function keyword body is opaque",
 			command: `function prepare { printf ready; bun test; }; vitest --run`,
 		},
@@ -256,6 +308,52 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			name:    "literal command after parameter expansion",
 			command: `echo "${MESSAGE:-"Use npm test; bun test is unsupported"}"; bun test`,
 			want:    true,
+		},
+		{
+			name:    "zsh double quoted parameter default apostrophe",
+			command: `GREETING="${GREETING:-it's ready}" bun test`,
+			want:    true,
+		},
+		{
+			name:    "zsh parameter default cannot supply command evidence",
+			command: `GREETING="${GREETING:-it's ready; bun test}" vitest --run`,
+		},
+		{
+			name:    "literal command after zsh parameter default",
+			command: `echo "${GREETING:-it's ready}"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested parameter word inherits outer double quoting",
+			command: `GREETING="${GREETING:-${OTHER:-it's ready}}" bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested parameter command text stays opaque",
+			command: `echo "${GREETING:-${OTHER:-it's ready; bun test}}" && vitest --run`,
+		},
+		{
+			name:    "command inside parameter word has independent quotes",
+			command: `GREETING="${GREETING:-$(printf '%s' "it's ready")}" bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested command parameter uses its local double quoting",
+			command: `GREETING="${GREETING:-$(printf '%s' "${OTHER:-it's ready}")}" bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested command unquoted parameter does not inherit outer quoting",
+			command: `GREETING="${GREETING:-$(printf '%s' ${OTHER:-'}'})}" bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested command quoted braces and commands stay opaque",
+			command: `GREETING="${GREETING:-$(printf '%s' '}; bun test'; printf ready)}" vitest --run`,
+		},
+		{
+			name:    "unclosed nested command quote is still rejected",
+			command: `GREETING="${GREETING:-$(printf '%s' 'ready)}" bun test`,
 		},
 		{
 			name:    "parameter default hash is not a command comment",

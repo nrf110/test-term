@@ -240,3 +240,64 @@ test("waits for transport loss", () => Promise.withResolvers().promise, 30000);
 		t.Fatalf("socket loss changed completed test: %+v", node)
 	}
 }
+
+func TestRealBunFastGeneratedSuiteStreamsWithoutFinalReport(t *testing.T) {
+	bunPath := requireBun(t)
+	for _, failure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failure-%v", failure), func(t *testing.T) {
+			dir := ownershipProject(t)
+			writeBunFiles(t, dir, map[string]string{
+				"helper.ts": "import {test} from 'bun:test';\n" +
+					"export function define(fail=false){test('same',()=>{if(fail)throw new Error('burst assertion')});}\n",
+				"dense.test.ts": fmt.Sprintf("import {describe} from 'bun:test';import {define} from './helper';\n"+
+					"define();for(let i=0;i<200;i++){const callback=()=>define(%t&&i===199);if(i%%2){describe('(unnamed)',callback);}else{describe(callback);}}\n", failure),
+			})
+			ctx := runContext(t)
+			childCtx, cancel := context.WithCancel(ctx)
+			ioCtx, stopIO := context.WithCancel(context.Background())
+			session := engine.New()
+			r := &inspectorRun{
+				parser: newRunParser(dir, session.Apply), emit: session.Apply,
+				events: make(chan inspectorEvent, 256), ioCtx: ioCtx, stopIO: stopIO, cancel: cancel,
+			}
+			r.parser.ownerPrefix = "__tt_test_burst_owner:"
+			// No JUnit reporter: every result and source below must come from
+			// the live inspector, not successful end-of-run reconstruction.
+			cmd := exec.CommandContext(childCtx, bunPath, "test", "--inspect-wait=127.0.0.1:0")
+			cmd.Dir = dir
+			if err := r.start(cmd); err != nil {
+				cancel()
+				stopIO()
+				t.Fatal(err)
+			}
+			defer r.close()
+			startup, stopStartup := context.WithTimeout(ctx, 10*time.Second)
+			err := r.initialize(startup)
+			stopStartup()
+			if err == nil {
+				err = r.run(ctx)
+			}
+			if err != nil {
+				t.Fatalf("fast native run: %v%s", err, r.stderrDetail())
+			}
+			failed := 0
+			if failure {
+				failed = 1
+			}
+			if sum := session.Summary(); sum.Total != 201 || sum.Passed != 201-failed || sum.Failed != failed || sum.Errored != 0 {
+				t.Fatalf("fast native outcomes were lost: %+v%s", sum, r.stderrDetail())
+			}
+			if suites := ownershipNodesOfKind(session, event.KindSuite); len(suites) != 200 {
+				t.Fatalf("lost generated suite hierarchy: got %d suites", len(suites))
+			}
+			for _, node := range ownershipNodesOfKind(session, event.KindTest) {
+				if node.Location == nil || node.Location.File != filepath.Join(dir, "helper.ts") || node.Location.Line != 2 {
+					t.Fatalf("lost generated declaration source: %+v", node)
+				}
+				if node.Status == event.StatusFail && (node.Failure == nil || !strings.Contains(node.Failure.Message, "burst assertion")) {
+					t.Fatalf("lost final assertion detail: %+v", node)
+				}
+			}
+		})
+	}
+}

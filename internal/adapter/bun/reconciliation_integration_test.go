@@ -160,38 +160,7 @@ describe('\0', () => {
 });
 `,
 	})
-	reportPath := filepath.Join(t.TempDir(), "results.xml")
-	live := engine.New()
-	captured := newRunParser(dir, live.Apply)
-	captured.ownerPrefix = "__tt_control_scope_capture:"
-	ctx := runContext(t)
-	childCtx, cancel := context.WithCancel(ctx)
-	ioCtx, stopIO := context.WithCancel(context.Background())
-	r := &inspectorRun{
-		parser: captured, emit: live.Apply, events: make(chan inspectorEvent, 256),
-		ioCtx: ioCtx, stopIO: stopIO, cancel: cancel,
-	}
-	cmd := exec.CommandContext(childCtx, "bun", "test", "--inspect-wait=127.0.0.1:0", "--reporter=junit", "--reporter-outfile="+reportPath)
-	cmd.Dir = dir
-	if err := r.start(cmd); err != nil {
-		cancel()
-		stopIO()
-		t.Fatal(err)
-	}
-	defer r.close()
-	startup, stopStartup := context.WithTimeout(ctx, 10*time.Second)
-	defer stopStartup()
-	if err := r.initialize(startup); err != nil {
-		t.Fatal(err)
-	}
-	stopStartup()
-	if err := r.run(ctx); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(reportPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	captured, data, live := captureReconciliationRun(t, dir)
 	if err := captured.reconcile(data); err != nil {
 		t.Fatal(err)
 	}
@@ -281,6 +250,109 @@ func TestRealBunFocusedDuplicateDeclarations(t *testing.T) {
 					t.Fatalf("focused rerun lost stable identity %s", id)
 				}
 			}
+		}
+	}
+}
+
+func captureReconciliationRun(t *testing.T, dir string) (*runParser, []byte, *engine.Session) {
+	t.Helper()
+	reportPath := filepath.Join(t.TempDir(), "results.xml")
+	live := engine.New()
+	captured := newRunParser(dir, live.Apply)
+	captured.ownerPrefix = "__tt_reconciliation_capture:"
+	ctx := runContext(t)
+	childCtx, cancel := context.WithCancel(ctx)
+	ioCtx, stopIO := context.WithCancel(context.Background())
+	r := &inspectorRun{
+		parser: captured, emit: live.Apply, events: make(chan inspectorEvent, 256),
+		ioCtx: ioCtx, stopIO: stopIO, cancel: cancel,
+	}
+	cmd := exec.CommandContext(childCtx, "bun", "test", "--inspect-wait=127.0.0.1:0", "--reporter=junit", "--reporter-outfile="+reportPath)
+	cmd.Dir = dir
+	if err := r.start(cmd); err != nil {
+		cancel()
+		stopIO()
+		t.Fatal(err)
+	}
+	defer r.close()
+	startup, stopStartup := context.WithTimeout(ctx, 10*time.Second)
+	defer stopStartup()
+	if err := r.initialize(startup); err != nil {
+		t.Fatal(err)
+	}
+	stopStartup()
+	if err := r.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return captured, data, live
+}
+
+func TestRealBunSharedUnnamedSuiteEvidenceWithLostInspectorTail(t *testing.T) {
+	requireBun(t)
+	dir := ownershipProject(t)
+	writeBunFiles(t, dir, map[string]string{
+		"shared.test.ts": `import {describe,test,expect} from 'bun:test';
+describe('(unnamed)', () => { a(true); b(); });
+describe(() => { a(false); });
+
+
+
+function a(fail: boolean) {
+  test('a', () => { expect(fail).toBe(false); }); }
+function b() { test('b', () => {}); }
+`,
+	})
+	captured, data, live := captureReconciliationRun(t, dir)
+	if err := captured.reconcile(data); err != nil {
+		t.Fatal(err)
+	}
+	if summary := live.Summary(); summary.Total != 3 || summary.Passed != 2 || summary.Failed != 1 || summary.Errored != 0 {
+		t.Fatalf("native shared-suite capture: %+v", summary)
+	}
+	repaired := engine.New()
+	replay := newRunParser(dir, repaired.Apply)
+	enterFile(t, replay, filepath.Join(dir, "shared.test.ts"))
+	for _, record := range captured.declarations {
+		found := *record.found
+		if found.URL == "" {
+			found.URL = captured.scripts[found.ScriptID]
+		}
+		message, err := json.Marshal(struct {
+			Method string      `json:"method"`
+			Params foundRecord `json:"params"`
+		}{"TestReporter.found", found})
+		if err != nil {
+			t.Fatal(err)
+		}
+		feed(t, replay, time.Unix(100, 0), string(message))
+	}
+	if err := replay.reconcile(data); err != nil {
+		t.Fatal(err)
+	}
+	for id, node := range collectNodes(live) {
+		got := repaired.Get(id)
+		if got == nil || got.ParentID != node.ParentID || got.Name != node.Name || got.Kind != node.Kind || got.Status != node.Status {
+			t.Fatalf("shared-suite source/parent/outcome changed after lost tail: captured=%+v repaired=%+v", node, got)
+		}
+	}
+	for _, want := range []struct {
+		suiteLine int
+		name      string
+		line      int
+		status    event.Status
+	}{
+		{2, "a", 8, event.StatusFail},
+		{2, "b", 9, event.StatusPass},
+		{3, "a", 8, event.StatusPass},
+	} {
+		parent := childIdentity("bun:shared.test.ts", "suite", "(unnamed)", want.suiteLine, 1)
+		node := repaired.Get(childIdentity(parent, "test", want.name, want.line, 1))
+		if node == nil || node.Status != want.status || node.ParentID != parent || node.Location == nil || node.Location.File != filepath.Join(dir, "shared.test.ts") || node.Location.Line != want.line {
+			t.Fatalf("native shared-suite evidence did not prove exact owner: %+v, want %+v", node, want)
 		}
 	}
 }

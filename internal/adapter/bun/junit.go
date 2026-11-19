@@ -128,76 +128,9 @@ func (index *junitAncestryIndex) matching(path int) []int {
 }
 
 type junitLineage struct {
-	root *testRecord
-	path int
-}
-
-type junitCaseGroup struct {
-	cases      []*reportCase
-	records    []*testRecord
-	paths      int
-	equivalent bool
-}
-
-// Only declarations admitting multiple report paths connect ancestry buckets.
-// Named A/B duplicates stay independent even when their file/name/line coincide;
-// equivalent candidate sets need no graph even when several paths overlap.
-func partitionJUnitCases(group []*reportCase, records []*testRecord, ancestry map[*testRecord]junitLineage, index *junitAncestryIndex) []junitCaseGroup {
-	paths := make(map[int]int)
-	for _, c := range group {
-		if _, ok := paths[c.parent.ancestry]; !ok {
-			paths[c.parent.ancestry] = len(paths)
-		}
-	}
-	if len(paths) == 1 {
-		return []junitCaseGroup{{cases: group, records: records, paths: 1, equivalent: true}}
-	}
-	parents := make([]int, len(paths))
-	for i := range parents {
-		parents[i] = i
-	}
-	root := func(i int) int {
-		for parents[i] != i {
-			parents[i] = parents[parents[i]]
-			i = parents[i]
-		}
-		return i
-	}
-	recordPaths := make([]struct{ first, count int }, len(records))
-	for i, record := range records {
-		first := -1
-		for _, path := range index.matching(ancestry[record].path) {
-			bucket, ok := paths[path]
-			if !ok {
-				continue
-			}
-			recordPaths[i].count++
-			if first < 0 {
-				first = bucket
-			} else {
-				parents[root(bucket)] = root(first)
-			}
-		}
-		recordPaths[i].first = first
-	}
-	groups := make([]junitCaseGroup, len(paths))
-	for _, bucket := range paths {
-		part := &groups[root(bucket)]
-		part.paths++
-		part.equivalent = true
-	}
-	for _, c := range group {
-		part := &groups[root(paths[c.parent.ancestry])]
-		part.cases = append(part.cases, c)
-	}
-	for i, record := range records {
-		part := &groups[root(recordPaths[i].first)]
-		part.records = append(part.records, record)
-		if recordPaths[i].count != part.paths {
-			part.equivalent = false
-		}
-	}
-	return groups
+	root   *testRecord
+	path   int
+	scopes []*testRecord
 }
 
 // Bun can lose trailing inspector messages, complete duplicate cases out of
@@ -270,7 +203,14 @@ func (p *runParser) reconcile(data []byte) error {
 				path = index.intern(path, name)
 			}
 		}
-		ancestry[record] = junitLineage{root, path}
+		var scopes []*testRecord
+		for current := record; current.found.ParentID != 0 && len(scopes) < 64; {
+			current = p.records[current.found.ParentID]
+			scopes = append(scopes, current)
+		}
+		slices.Reverse(scopes)
+		scopes = slices.DeleteFunc(scopes, func(scope *testRecord) bool { return scope.found.Name == "" })
+		ancestry[record] = junitLineage{root: root, path: path, scopes: scopes}
 	}
 	if err := p.resolve(); err != nil {
 		return err
@@ -321,111 +261,61 @@ func (p *runParser) reconcile(data []byte) error {
 			}
 		}
 	}
-	for key, allCases := range reported {
-		allRecords := live[key]
-		if len(allCases) > len(allRecords) {
-			return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: report has %d cases but inspector has %d matching declarations", key.name, key.file, len(allCases), len(allRecords))
-		}
-		for _, partition := range partitionJUnitCases(allCases, allRecords, ancestry, index) {
-			group, records := partition.cases, partition.records
-			if len(group) > len(records) {
-				return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: distinct live parents cannot own the reported cases", key.name, key.file)
+	// Anonymity belongs to a live suite, not a declaration key. Prove shared
+	// include/omit decisions before validating outcomes, so a distinguishing
+	// sibling can disambiguate otherwise identical helper declarations.
+	constraints := make(map[*testRecord]int8)
+	paths := &junitPathConstraints{index: index, cache: make(map[junitPathPattern][]int)}
+	for {
+		changed := false
+		for key, group := range reported {
+			assignment, err := newJUnitAssignment(key, group, live[key], ancestry, constraints, paths, p.terminal, activeByStable, false)
+			if err != nil {
+				return err
 			}
-			if len(group) == 0 {
-				continue
-			}
-			if len(group) < len(records) {
-				var err error
-				records, err = reportedJUnitSubset(key, partition, ancestry, index, p.terminal, activeByStable)
-				if err != nil {
-					return err
-				}
-				if partition.equivalent {
-					if err := assignEquivalentJUnitCases(key, group, records, p.terminal, activeByStable); err != nil {
-						return err
-					}
+			for j, class := range assignment.records {
+				possible, omitted := assignment.possible(j)
+				if omitted {
 					continue
 				}
-			}
-			if len(group) == 1 {
-				group[0].record = records[0]
-				continue
-			}
-			if partition.equivalent {
-				if err := assignEquivalentJUnitCases(key, group, records, p.terminal, activeByStable); err != nil {
-					return err
-				}
-				continue
-			}
-			candidates := make([][]int, len(group))
-			byPath := make(map[int][]int)
-			for j, record := range records {
-				for _, path := range index.matching(ancestry[record].path) {
-					byPath[path] = append(byPath[path], j)
-				}
-			}
-			for i, c := range group {
-				candidates[i] = append([]int(nil), byPath[c.parent.ancestry]...)
-			}
-			degrees := make([]int, len(records))
-			for _, list := range candidates {
-				for _, j := range list {
-					degrees[j]++
-				}
-			}
-			if _, ok := matchJUnitCases(candidates, len(records)); !ok {
-				return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: distinct live parents cannot own the reported cases", key.name, key.file)
-			}
-			for i, c := range group {
-				compatible := candidates[i][:0]
-				for _, j := range candidates[i] {
-					previous, finished := p.terminal[records[j].stableID]
-					if (degrees[j] == 1 && len(candidates[i]) == 1) || !finished || activeByStable[records[j].stableID] != nil || previous.Status == c.status {
-						compatible = append(compatible, j)
-					}
-				}
-				candidates[i] = compatible
-			}
-			owners, ok := matchJUnitCases(candidates, len(records))
-			if !ok {
-				return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: report conflicts with completed inspector results", key.name, key.file)
-			}
-			components := junitAssignmentComponents(candidates, owners)
-			preserved := make([]bool, len(records))
-			alternatives := make([]int, len(records))
-			for j, record := range records {
-				chosen := owners[j]
-				previous, finished := p.terminal[record.stableID]
-				preserved[j] = finished && activeByStable[record.stableID] == nil && !(degrees[j] == 1 && len(candidates[chosen]) == 1)
-				if preserved[j] && previous.Status != group[chosen].status {
-					return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s", key.name, key.file)
-				}
-			}
-			// Inspect each alternating edge once. Searching every row's entire
-			// candidate list separately for each record is cubic for dense groups.
-			for i, list := range candidates {
-				for _, j := range list {
-					chosen := owners[j]
-					if preserved[j] || components[i] != components[chosen] {
-						continue
-					}
-					alternatives[j]++
-					target := group[chosen]
-					if group[i].status != target.status {
-						return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: missing inspector terminals cannot identify the owning parent", key.name, key.file)
-					}
-					if !sameJUnitFailure(group[i].Failure, target.Failure) || !sameJUnitFailure(group[i].Error, target.Error) {
-						return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
+				for _, record := range class.records {
+					lineage := ancestry[record]
+					pattern := paths.pattern(lineage, constraints)
+					for position, scope := range lineage.scopes {
+						if scope.found.Name != "(unnamed)" || constraints[scope] != 0 {
+							continue
+						}
+						bit := uint64(1) << position
+						keep, drop := pattern, pattern
+						keep.keep |= bit
+						drop.drop |= bit
+						canKeep := intersectsJUnitPaths(paths.matching(keep), possible)
+						canDrop := intersectsJUnitPaths(paths.matching(drop), possible)
+						if !canKeep && !canDrop {
+							return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: conflicting suite ancestry", key.name, key.file)
+						}
+						if canKeep != canDrop {
+							constraints[scope] = -1
+							if canKeep {
+								constraints[scope] = 1
+							}
+							changed = true
+						}
 					}
 				}
 			}
-			for j, record := range records {
-				target := group[owners[j]]
-				if alternatives[j] > 1 {
-					target.Time = 0
-				}
-				target.record, target.preserve = record, preserved[j]
-			}
+		}
+		if !changed {
+			break
+		}
+	}
+	for key, group := range reported {
+		assignment, err := newJUnitAssignment(key, group, live[key], ancestry, constraints, paths, p.terminal, activeByStable, true)
+		if err != nil {
+			return err
+		}
+		if err := assignment.assign(key); err != nil {
+			return err
 		}
 	}
 
@@ -493,83 +383,6 @@ func (p *runParser) reconcile(data []byte) error {
 		p.emit(result)
 	}
 	return nil
-}
-
-// Omission is not another possible outcome for an executed declaration. For
-// equivalent candidate sets, execution evidence must identify the entire subset;
-// otherwise even identical report outcomes cannot identify which leaf ran.
-// Constrained ancestries can additionally prove a subset through their paths.
-func reportedJUnitSubset(key declarationKey, partition junitCaseGroup, ancestry map[*testRecord]junitLineage, index *junitAncestryIndex, terminal map[string]event.Event, active map[string]*execution) ([]*testRecord, error) {
-	group, records := partition.cases, partition.records
-	var executed []*testRecord
-	var optional []int
-	for j, record := range records {
-		if _, finished := terminal[record.stableID]; finished || active[record.stableID] != nil {
-			executed = append(executed, record)
-		} else {
-			optional = append(optional, j)
-		}
-	}
-	unresolved := func() error {
-		return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: report cannot identify omitted declarations", key.name, key.file)
-	}
-	if len(executed) > len(group) {
-		return nil, unresolved()
-	}
-	if len(executed) == len(group) {
-		return executed, nil
-	}
-	if partition.equivalent {
-		return nil, unresolved()
-	}
-
-	// Pad to a perfect matching with omission rows. All omission rows share
-	// their candidate slice; none may own a started or completed declaration.
-	// Alternating components then prove whether any declaration can exchange
-	// a real case for an omission, without enumerating possible subsets.
-	candidates := make([][]int, len(records))
-	for i, c := range group {
-		for j, record := range records {
-			previous, finished := terminal[record.stableID]
-			if finished && active[record.stableID] == nil && previous.Status != c.status {
-				continue
-			}
-			if slices.Contains(index.matching(ancestry[record].path), c.parent.ancestry) {
-				candidates[i] = append(candidates[i], j)
-			}
-		}
-	}
-	for i := len(group); i < len(candidates); i++ {
-		candidates[i] = optional
-	}
-	owners, ok := matchJUnitCases(candidates, len(records))
-	if !ok {
-		return nil, unresolved()
-	}
-	components := junitAssignmentComponents(candidates, owners)
-	realComponents := make(map[int]bool)
-	for i := range group {
-		realComponents[components[i]] = true
-	}
-	for i := len(group); i < len(candidates); i++ {
-		if realComponents[components[i]] {
-			return nil, unresolved()
-		}
-	}
-	selected := make([]*testRecord, 0, len(group))
-	for j, owner := range owners {
-		if owner < len(group) {
-			selected = append(selected, records[j])
-		}
-	}
-	return selected, nil
-}
-
-func sameJUnitFailure(a, b *junitFailure) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
 }
 
 // nativeJUnitName models the decoded attribute written by Bun 1.3.5's escapeXml:
@@ -673,125 +486,6 @@ func junitFileIdentity(root, file string) (string, error) {
 	return abs, err
 }
 
-// Each record must own exactly one report case. Declaration order cannot prove
-// ownership: native JUnit emits in completion order and merges suite names.
-func matchJUnitCases(candidates [][]int, count int) ([]int, bool) {
-	owners := make([]int, count)
-	for i := range owners {
-		owners[i] = -1
-	}
-	assigned := make([]bool, len(candidates))
-	distance := make([]int, len(candidates))
-	cursor := make([]int, len(candidates))
-	queue := make([]int, 0, len(candidates))
-	matched := 0
-	for matched < len(candidates) {
-		queue = queue[:0]
-		for row := range candidates {
-			distance[row] = -1
-			cursor[row] = 0
-			if !assigned[row] {
-				distance[row] = 0
-				queue = append(queue, row)
-			}
-		}
-		// Hopcroft-Karp augments only along shortest alternating paths in
-		// each phase. Dense, nearly equivalent groups must not repeatedly
-		// rematch all their earlier rows through recursive full-list scans.
-		shortest := len(candidates) + 1
-		for next := 0; next < len(queue); next++ {
-			row := queue[next]
-			if distance[row] >= shortest {
-				continue
-			}
-			for _, record := range candidates[row] {
-				owner := owners[record]
-				if owner < 0 {
-					shortest = distance[row] + 1
-				} else if distance[owner] < 0 {
-					distance[owner] = distance[row] + 1
-					queue = append(queue, owner)
-				}
-			}
-		}
-		if shortest > len(candidates) {
-			return nil, false
-		}
-		var assign func(int) bool
-		assign = func(row int) bool {
-			for cursor[row] < len(candidates[row]) {
-				record := candidates[row][cursor[row]]
-				cursor[row]++
-				owner := owners[record]
-				if owner < 0 {
-					if distance[row]+1 != shortest {
-						continue
-					}
-				} else if distance[owner] != distance[row]+1 || !assign(owner) {
-					continue
-				}
-				owners[record] = row
-				assigned[row] = true
-				return true
-			}
-			distance[row] = -1
-			return false
-		}
-		for row := range candidates {
-			if !assigned[row] && assign(row) {
-				matched++
-			}
-		}
-	}
-	return owners, true
-}
-
-// Alternative perfect assignments are exactly alternating cycles. Strongly
-// connected components identify those cycles without enumerating assignments.
-func junitAssignmentComponents(candidates [][]int, owners []int) []int {
-	indices := make([]int, len(candidates))
-	low := make([]int, len(candidates))
-	onStack := make([]bool, len(candidates))
-	component := make([]int, len(candidates))
-	var stack []int
-	next, group := 0, 0
-	var visit func(int)
-	visit = func(row int) {
-		next++
-		indices[row], low[row] = next, next
-		stack = append(stack, row)
-		onStack[row] = true
-		for _, record := range candidates[row] {
-			other := owners[record]
-			if indices[other] == 0 {
-				visit(other)
-				low[row] = min(low[row], low[other])
-			} else if onStack[other] {
-				low[row] = min(low[row], indices[other])
-			}
-		}
-		if low[row] != indices[row] {
-			return
-		}
-		for {
-			last := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			onStack[last] = false
-			component[last] = group
-			if last == row {
-				break
-			}
-		}
-		group++
-	}
-	for row := range candidates {
-		if indices[row] == 0 {
-			visit(row)
-		}
-	}
-	return component
-}
-
 func (c junitCase) status() event.Status {
 	if c.Skipped != nil {
 		return event.StatusSkip
@@ -805,59 +499,428 @@ func (c junitCase) status() event.Status {
 	return event.StatusPass
 }
 
-// When every declaration admits every report path, status queues prove outcomes
-// in linear space and time. This includes ordinary test.each duplicates and
-// equivalent optional-unnamed ancestries; a graph adds no identity information.
-func assignEquivalentJUnitCases(key declarationKey, group []*reportCase, records []*testRecord, terminal map[string]event.Event, active map[string]*execution) error {
-	byStatus := make(map[event.Status][]*reportCase)
-	for _, c := range group {
-		byStatus[c.status] = append(byStatus[c.status], c)
+// Repeated declarations are capacities, not individual graph vertices. A
+// root/helper plus thousands of optional unnamed scopes therefore has only a
+// handful of ancestry/outcome classes, even though its expanded graph is dense.
+type junitPathPattern struct {
+	path       int
+	keep, drop uint64
+}
+
+type junitPathConstraints struct {
+	index *junitAncestryIndex
+	cache map[junitPathPattern][]int
+}
+
+func (paths *junitPathConstraints) pattern(lineage junitLineage, constraints map[*testRecord]int8) junitPathPattern {
+	pattern := junitPathPattern{path: lineage.path}
+	for i, scope := range lineage.scopes {
+		switch constraints[scope] {
+		case 1:
+			pattern.keep |= uint64(1) << i
+		case -1:
+			pattern.drop |= uint64(1) << i
+		}
 	}
-	var pending []*testRecord
+	return pattern
+}
+
+func (paths *junitPathConstraints) matching(pattern junitPathPattern) []int {
+	if matches, ok := paths.cache[pattern]; ok {
+		return matches
+	}
+	var names []string
+	for current := pattern.path; current != 0; current = paths.index.nodes[current].parent {
+		names = append(names, paths.index.nodes[current].name)
+	}
+	slices.Reverse(names)
+	states := []int{0}
+	for i, name := range names {
+		next := make(map[int]bool)
+		bit := uint64(1) << i
+		for _, parent := range states {
+			if name == "(unnamed)" && pattern.keep&bit == 0 {
+				next[parent] = true
+			}
+			if pattern.drop&bit == 0 {
+				if child, ok := paths.index.components[junitAncestryComponent{parent, name}]; ok {
+					next[child] = true
+				}
+			}
+		}
+		states = states[:0]
+		for child := range next {
+			states = append(states, child)
+		}
+	}
+	slices.Sort(states)
+	paths.cache[pattern] = states
+	return states
+}
+
+func intersectsJUnitPaths(a []int, b map[int]bool) bool {
+	for _, path := range a {
+		if b[path] {
+			return true
+		}
+	}
+	return false
+}
+
+type junitRecordClass struct {
+	records  []*testRecord
+	paths    []int
+	status   event.Status
+	finished bool
+	preserve bool
+}
+
+type junitOutcomeKey struct {
+	path           int
+	status         event.Status
+	failure, error junitFailure
+	hasFailure     bool
+	hasError       bool
+	omitted        bool
+}
+
+type junitOutcomeClass struct {
+	key   junitOutcomeKey
+	cases []*reportCase
+	count int
+}
+
+type junitClassEdge struct {
+	row, record int
+	edge        int
+}
+
+type junitAssignment struct {
+	records     []junitRecordClass
+	rows        []junitOutcomeClass
+	edges       []junitClassEdge
+	recordEdges [][]int
+	graph       junitFlow
+	components  []int
+}
+
+func newJUnitAssignment(key declarationKey, cases []*reportCase, records []*testRecord, ancestry map[*testRecord]junitLineage, constraints map[*testRecord]int8, paths *junitPathConstraints, terminal map[string]event.Event, active map[string]*execution, outcomes bool) (*junitAssignment, error) {
+	unresolved := func() error {
+		return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: distinct live parents cannot own the reported cases or omitted declarations", key.name, key.file)
+	}
+	if len(cases) > len(records) {
+		return nil, unresolved()
+	}
+	a := &junitAssignment{}
+	type recordKey struct {
+		pattern  junitPathPattern
+		status   event.Status
+		finished bool
+		executed bool
+	}
+	recordClasses := make(map[recordKey]int)
 	for _, record := range records {
+		pattern := paths.pattern(ancestry[record], constraints)
 		previous, finished := terminal[record.stableID]
-		if !finished || active[record.stableID] != nil {
-			pending = append(pending, record)
+		finished = finished && active[record.stableID] == nil
+		k := recordKey{pattern: pattern, finished: finished}
+		if outcomes && finished {
+			k.status = previous.Status
+		}
+		// An active execution and a completed execution must both be present
+		// in the report, even during structural (status-independent) proof.
+		executed := finished || active[record.stableID] != nil
+		k.executed = executed
+		if !outcomes {
+			k.finished = executed
+		}
+		j, ok := recordClasses[k]
+		if !ok {
+			j = len(a.records)
+			recordClasses[k] = j
+			a.records = append(a.records, junitRecordClass{paths: paths.matching(pattern), status: k.status, finished: executed, preserve: outcomes && finished})
+		}
+		a.records[j].records = append(a.records[j].records, record)
+	}
+	rowClasses := make(map[junitOutcomeKey]int)
+	for _, c := range cases {
+		k := junitOutcomeKey{path: c.parent.ancestry}
+		if outcomes {
+			k.status = c.status
+			if c.Failure != nil {
+				k.failure, k.hasFailure = *c.Failure, true
+			}
+			if c.Error != nil {
+				k.error, k.hasError = *c.Error, true
+			}
+		}
+		i, ok := rowClasses[k]
+		if !ok {
+			i = len(a.rows)
+			rowClasses[k] = i
+			a.rows = append(a.rows, junitOutcomeClass{key: k})
+		}
+		a.rows[i].cases = append(a.rows[i].cases, c)
+		a.rows[i].count++
+	}
+	if len(records) > len(cases) {
+		a.rows = append(a.rows, junitOutcomeClass{key: junitOutcomeKey{omitted: true}, count: len(records) - len(cases)})
+	}
+	// Weighted structural degrees retain the uniquely identified single-case
+	// correction rule, without mistaking a capacity-one chosen flow for proof.
+	caseCounts := make(map[int]int)
+	for _, row := range a.rows {
+		if !row.key.omitted {
+			caseCounts[row.key.path] += row.count
+		}
+	}
+	byPath := make(map[int][]int)
+	recordCounts := make(map[int]int)
+	var optional []int
+	for j, class := range a.records {
+		if !class.finished {
+			optional = append(optional, j)
+		}
+		for _, path := range class.paths {
+			if caseCounts[path] != 0 {
+				byPath[path] = append(byPath[path], j)
+				recordCounts[path] += len(class.records)
+			}
+		}
+	}
+	for j := range a.records {
+		class := &a.records[j]
+		degree, solePath := 0, 0
+		for _, path := range class.paths {
+			if caseCounts[path] > 0 {
+				degree += caseCounts[path]
+				solePath = path
+			}
+		}
+		if degree == 1 && recordCounts[solePath] == 1 {
+			class.preserve = false
+		}
+	}
+	source, sink := len(a.rows)+len(a.records), len(a.rows)+len(a.records)+1
+	a.graph = make(junitFlow, sink+1)
+	a.recordEdges = make([][]int, len(a.records))
+	for i, row := range a.rows {
+		a.graph.add(source, i, row.count)
+		candidates := byPath[row.key.path]
+		if row.key.omitted {
+			candidates = optional
+		}
+		for _, j := range candidates {
+			class := a.records[j]
+			compatible := row.key.omitted || !outcomes || !class.preserve || class.status == row.key.status
+			if compatible {
+				edge := a.graph.add(i, len(a.rows)+j, min(row.count, len(class.records)))
+				a.recordEdges[j] = append(a.recordEdges[j], len(a.edges))
+				a.edges = append(a.edges, junitClassEdge{row: i, record: j, edge: edge})
+			}
+		}
+	}
+	for j, class := range a.records {
+		a.graph.add(len(a.rows)+j, sink, len(class.records))
+	}
+	if a.graph.max(source, sink) != len(records) {
+		if outcomes {
+			return nil, fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: report conflicts with completed inspector results or live ancestry", key.name, key.file)
+		}
+		return nil, unresolved()
+	}
+	a.components = a.graph.components()
+	return a, nil
+}
+
+func (a *junitAssignment) viable(edge junitClassEdge) bool {
+	e := a.graph[edge.row][edge.edge]
+	return e.initial > e.capacity || (e.capacity > 0 && a.components[edge.row] == a.components[len(a.rows)+edge.record])
+}
+
+func (a *junitAssignment) possible(record int) (map[int]bool, bool) {
+	paths := make(map[int]bool)
+	omitted := false
+	for _, index := range a.recordEdges[record] {
+		edge := a.edges[index]
+		if !a.viable(edge) {
 			continue
 		}
-		queue := byStatus[previous.Status]
-		if len(queue) == 0 {
-			return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: report conflicts with completed inspector results", key.name, key.file)
-		}
-		queue[0].record, queue[0].preserve = record, true
-		byStatus[previous.Status] = queue[1:]
-	}
-	var remaining []*reportCase
-	for _, c := range group {
-		if c.record == nil {
-			remaining = append(remaining, c)
+		row := a.rows[edge.row]
+		if row.key.omitted {
+			omitted = true
+		} else {
+			paths[row.key.path] = true
 		}
 	}
-	if len(remaining) > 0 {
-		target := remaining[0]
-		for _, c := range remaining[1:] {
-			if c.status != target.status {
-				return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: missing inspector terminals cannot be assigned in completion order", key.name, key.file)
-			}
+	return paths, omitted
+}
+
+func (a *junitAssignment) assign(key declarationKey) error {
+	possible := make([][]int, len(a.records))
+	for _, edge := range a.edges {
+		if a.viable(edge) {
+			possible[edge.record] = append(possible[edge.record], edge.row)
 		}
-		sameStatus := 0
-		for _, c := range group {
-			if c.status != target.status {
+	}
+	ambiguousTime := make([]bool, len(a.records))
+	for j, rows := range possible {
+		class := a.records[j]
+		var target *junitOutcomeKey
+		count, omitted := 0, false
+		for _, i := range rows {
+			row := &a.rows[i]
+			if row.key.omitted {
+				omitted = true
 				continue
 			}
-			sameStatus++
-			if !sameJUnitFailure(c.Failure, target.Failure) || !sameJUnitFailure(c.Error, target.Error) {
-				return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
+			count += row.count
+			if target != nil && !class.preserve {
+				if target.status != row.key.status {
+					return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: missing inspector terminals cannot identify the owning parent", key.name, key.file)
+				}
+				if target.failure != row.key.failure || target.error != row.key.error || target.hasFailure != row.key.hasFailure || target.hasError != row.key.hasError {
+					return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
+				}
 			}
+			target = &row.key
 		}
-		if sameStatus > 1 {
-			for _, c := range remaining {
+		if omitted && count != 0 {
+			return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: report cannot identify omitted declarations", key.name, key.file)
+		}
+		ambiguousTime[j] = count > 1
+	}
+	recordCursor := make([]int, len(a.records))
+	rowCursor := make([]int, len(a.rows))
+	for _, edge := range a.edges {
+		e := a.graph[edge.row][edge.edge]
+		count := e.initial - e.capacity
+		row, class := &a.rows[edge.row], &a.records[edge.record]
+		for range count {
+			record := class.records[recordCursor[edge.record]]
+			recordCursor[edge.record]++
+			if row.key.omitted {
+				continue
+			}
+			c := row.cases[rowCursor[edge.row]]
+			rowCursor[edge.row]++
+			c.record, c.preserve = record, class.preserve
+			if ambiguousTime[edge.record] {
 				c.Time = 0
 			}
 		}
 	}
-	for i, record := range pending {
-		remaining[i].record = record
-	}
 	return nil
+}
+
+type junitFlowEdge struct {
+	to, reverse, capacity, initial int
+}
+
+type junitFlow [][]junitFlowEdge
+
+func (g junitFlow) add(from, to, capacity int) int {
+	index := len(g[from])
+	reverse := len(g[to])
+	g[from] = append(g[from], junitFlowEdge{to: to, reverse: reverse, capacity: capacity, initial: capacity})
+	g[to] = append(g[to], junitFlowEdge{to: from, reverse: index})
+	return index
+}
+
+func (g junitFlow) max(source, sink int) int {
+	total := 0
+	for {
+		level := make([]int, len(g))
+		for i := range level {
+			level[i] = -1
+		}
+		level[source] = 0
+		queue := []int{source}
+		for next := 0; next < len(queue); next++ {
+			from := queue[next]
+			for _, edge := range g[from] {
+				if edge.capacity > 0 && level[edge.to] < 0 {
+					level[edge.to] = level[from] + 1
+					queue = append(queue, edge.to)
+				}
+			}
+		}
+		if level[sink] < 0 {
+			return total
+		}
+		cursor := make([]int, len(g))
+		var push func(int, int) int
+		push = func(from, capacity int) int {
+			if from == sink {
+				return capacity
+			}
+			for cursor[from] < len(g[from]) {
+				i := cursor[from]
+				edge := g[from][i]
+				if edge.capacity > 0 && level[edge.to] == level[from]+1 {
+					sent := push(edge.to, min(capacity, edge.capacity))
+					if sent > 0 {
+						g[from][i].capacity -= sent
+						g[edge.to][edge.reverse].capacity += sent
+						return sent
+					}
+				}
+				cursor[from]++
+			}
+			return 0
+		}
+		for {
+			sent := push(source, int(^uint(0)>>1))
+			if sent == 0 {
+				break
+			}
+			total += sent
+		}
+	}
+}
+
+// Residual cycles characterize all feasible class exchanges, including edges
+// unused by the chosen flow. Capacity compression does not lose permutations
+// within a class: each member can receive every viable adjacent outcome.
+func (g junitFlow) components() []int {
+	indices, low := make([]int, len(g)), make([]int, len(g))
+	onStack, components := make([]bool, len(g)), make([]int, len(g))
+	var stack []int
+	next, component := 0, 0
+	var visit func(int)
+	visit = func(from int) {
+		next++
+		indices[from], low[from] = next, next
+		stack = append(stack, from)
+		onStack[from] = true
+		for _, edge := range g[from] {
+			if edge.capacity == 0 {
+				continue
+			}
+			if indices[edge.to] == 0 {
+				visit(edge.to)
+				low[from] = min(low[from], low[edge.to])
+			} else if onStack[edge.to] {
+				low[from] = min(low[from], indices[edge.to])
+			}
+		}
+		if low[from] != indices[from] {
+			return
+		}
+		for {
+			last := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			onStack[last], components[last] = false, component
+			if last == from {
+				break
+			}
+		}
+		component++
+	}
+	for from := range g {
+		if indices[from] == 0 {
+			visit(from)
+		}
+	}
+	return components
 }

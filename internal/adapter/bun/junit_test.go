@@ -1494,3 +1494,122 @@ func TestReconcileEntirelyOmittedDeclarations(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileSharedUnnamedSuiteEvidenceAcrossDeclarationKeys(t *testing.T) {
+	for _, distinguishing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("distinguishing-sibling=%v", distinguishing), func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/shared.test.ts")
+			now := time.Unix(100, 0)
+			feed(t, p, now,
+				`{"method":"TestReporter.found","params":{"id":1,"name":"(unnamed)","type":"describe","url":"/PROJECT/shared.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":2,"parentId":1,"name":"a","url":"/PROJECT/shared.test.ts","line":8}}`,
+				`{"method":"TestReporter.found","params":{"id":3,"name":"(unnamed)","type":"describe","url":"/PROJECT/shared.test.ts","line":3}}`,
+				`{"method":"TestReporter.found","params":{"id":4,"parentId":3,"name":"a","url":"/PROJECT/shared.test.ts","line":8}}`)
+			extra := ""
+			if distinguishing {
+				feed(t, p, now,
+					`{"method":"TestReporter.found","params":{"id":5,"parentId":1,"name":"b","url":"/PROJECT/shared.test.ts","line":9}}`)
+				extra = `<testcase name="b" line="9"/>`
+			}
+			// Suite line attributes are deliberately not declaration identities:
+			// native suites may merge. Only b's shared live parent proves S1.
+			report := `<testsuites><testsuite file="shared.test.ts"><testcase name="a" line="8"/><testsuite name="(unnamed)" line="3"><testcase name="a" line="8"><failure message="S1 failure"/></testcase>` + extra + `</testsuite></testsuite></testsuites>`
+			err := p.reconcile([]byte(report))
+			if !distinguishing {
+				if err == nil || !strings.Contains(err.Error(), "ambiguous Bun JUnit outcomes") {
+					t.Fatalf("indistinguishable siblings acquired an outcome: %v", err)
+				}
+				for _, node := range collectNodes(session) {
+					if node.Kind == event.KindTest && node.Status != event.StatusPending {
+						t.Fatalf("ambiguous sibling was completed: %+v", node)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []struct {
+				suiteLine, line int
+				name            string
+				status          event.Status
+			}{
+				{2, 8, "a", event.StatusFail},
+				{2, 9, "b", event.StatusPass},
+				{3, 8, "a", event.StatusPass},
+			} {
+				parent := childIdentity("bun:shared.test.ts", "suite", "(unnamed)", want.suiteLine, 1)
+				id := childIdentity(parent, "test", want.name, want.line, 1)
+				node := session.Get(id)
+				if node == nil || node.ParentID != parent || node.Status != want.status || node.Location == nil || node.Location.File != "/PROJECT/shared.test.ts" || node.Location.Line != want.line {
+					t.Fatalf("shared suite proof changed outcome/source identity: %+v, want %+v", node, want)
+				}
+				if want.status == event.StatusFail && (node.Failure == nil || node.Failure.Message != "S1 failure") {
+					t.Fatalf("shared suite proof lost failure ownership: %+v", node)
+				}
+			}
+		})
+	}
+}
+
+func TestReconcileOverlappingRootAndUnnamedClassesAtNativeScale(t *testing.T) {
+	var rec parserRecorder
+	p := newRunParser("/PROJECT", rec.emit)
+	enterFile(t, p, "/PROJECT/overlapping.test.ts")
+	now := time.Unix(100, 0)
+	const count = 20000
+	feed(t, p, now,
+		`{"method":"TestReporter.found","params":{"id":1,"name":"same","url":"/PROJECT/overlapping.test.ts","line":5}}`)
+	for n := range count {
+		suiteID, testID := n*2+2, n*2+3
+		feed(t, p, now,
+			fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/overlapping.test.ts","line":2}}`, suiteID),
+			fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"same","url":"/PROJECT/overlapping.test.ts","line":5}}`, testID, suiteID))
+	}
+	var report strings.Builder
+	report.WriteString(`<testsuites><testsuite file="overlapping.test.ts"><testcase name="same" line="5" time="0.900"/>`)
+	for range count / 2 {
+		report.WriteString(`<testcase name="same" line="5" time="0.900"/>`)
+	}
+	report.WriteString(`<testsuite name="(unnamed)">`)
+	for range count / 2 {
+		report.WriteString(`<testcase name="same" line="5" time="0.900"/>`)
+	}
+	report.WriteString(`</testsuite></testsuite></testsuites>`)
+	if err := p.reconcile([]byte(report.String())); err != nil {
+		t.Fatal(err)
+	}
+	finished := make(map[string]int, count+1)
+	for _, e := range rec.events {
+		if e.Type == event.TypeNodeFinished {
+			finished[e.NodeID]++
+		}
+	}
+	for n := range count + 1 {
+		parent := "bun:overlapping.test.ts"
+		if n != 0 {
+			parent = childIdentity(parent, "suite", "(unnamed)", 2, n)
+		}
+		id := childIdentity(parent, "test", "same", 5, 1)
+		result, ok := p.terminal[id]
+		if !ok || result.Status != event.StatusPass || result.DurationMs != 0 || result.Failure != nil || finished[id] != 1 {
+			t.Fatalf("overlapping ancestry outcome for %s: %+v, finishes=%d", id, result, finished[id])
+		}
+	}
+	// Completion does not excuse validating the report's full capacities and
+	// status evidence. This report cannot assign its failure to any live pass.
+	conflict := strings.Replace(report.String(), `<testcase name="same" line="5" time="0.900"/>`, `<testcase name="same" line="5"><failure message="unowned"/></testcase>`, 1)
+	if err := p.reconcile([]byte(conflict)); err == nil || !strings.Contains(err.Error(), "ambiguous Bun JUnit outcomes") {
+		t.Fatalf("completed dense partition bypassed report validation: %v", err)
+	}
+	for id, result := range p.terminal {
+		if result.Status != event.StatusPass {
+			t.Fatalf("rejected report overwrote completed outcome %s: %+v", id, result)
+		}
+	}
+	if p.running() || p.unresolved() {
+		t.Fatal("overlapping ancestry repair left unfinished declarations")
+	}
+}

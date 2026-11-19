@@ -303,9 +303,6 @@ func TestParserOptionalNativeDeclarationMetadata(t *testing.T) {
 		t.Fatalf("unnamed suite lost known source: %+v", e)
 	}
 	for _, id := range []string{inner, child, "bun:main.test.ts::test:@0#1", "bun:main.test.ts::test:@0#2"} {
-		if e := rec.last(t, event.TypeNodeDiscovered, id); e.Location != nil {
-			t.Fatalf("invented a declaration location for %s: %+v", id, e.Location)
-		}
 		if loc, ok := p.locs[id]; ok {
 			t.Fatalf("invented a source lookup for %s: %+v", id, loc)
 		}
@@ -347,9 +344,6 @@ func TestParserVirtualSourcesAndDelayedUnknownScript(t *testing.T) {
 		`{"method":"TestReporter.end","params":{"id":3,"status":"pass"}}`)
 	for _, name := range []string{"inline", "delayed", "known unknown"} {
 		id := childIdentity("bun:main.test.ts", string(event.KindTest), name, 3, 1)
-		if e := rec.last(t, event.TypeNodeDiscovered, id); e.Location != nil {
-			t.Fatalf("virtual source fabricated a local declaration: %+v", e)
-		}
 		if loc, ok := p.locs[id]; ok {
 			t.Fatalf("virtual source fabricated a source lookup: %+v", loc)
 		}

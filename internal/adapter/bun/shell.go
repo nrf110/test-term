@@ -91,7 +91,7 @@ func runsBunTests(source string) bool {
 		if !ok {
 			return false
 		}
-		if len(words) == 0 && (word == "function" || shellName(word)) {
+		if shellFunctionPrefix(words) && (word == "function" || shellFunctionName(word)) {
 			end, definition, ok := shellFunctionDefinition(source, end, word == "function")
 			if !ok {
 				return false
@@ -170,7 +170,7 @@ func shellWord(source string, i int) (string, int, bool) {
 			var end int
 			var ok bool
 			if c == '$' {
-				end, ok = shellExpansion(source, next)
+				end, ok = shellExpansion(source, next, quote == '"')
 			} else {
 				end, ok = shellOpaque(source, i+1, '`')
 			}
@@ -194,12 +194,26 @@ func shellWord(source string, i int) (string, int, bool) {
 	return word.String(), i, quote == 0
 }
 
-func shellName(word string) bool {
+// Function names may contain Bash's hyphens; assignment names remain strict.
+func shellFunctionName(word string) bool {
 	if word == "" {
 		return false
 	}
 	for i := range len(word) {
-		if !(word[i] >= 'a' && word[i] <= 'z' || word[i] >= 'A' && word[i] <= 'Z' || word[i] == '_' || i > 0 && word[i] >= '0' && word[i] <= '9') {
+		if !(word[i] >= 'a' && word[i] <= 'z' || word[i] >= 'A' && word[i] <= 'Z' || word[i] == '_' || i > 0 && (word[i] >= '0' && word[i] <= '9' || word[i] == '-')) {
+			return false
+		}
+	}
+	return true
+}
+
+// These reserved words introduce another command without a separator. Retain
+// them for literal command matching while recognizing a following definition.
+func shellFunctionPrefix(words []string) bool {
+	for _, word := range words {
+		switch word {
+		case "if", "then", "elif", "else", "while", "until", "do":
+		default:
 			return false
 		}
 	}
@@ -225,7 +239,7 @@ func shellFunctionDefinition(source string, i int, keyword bool) (int, bool, boo
 	i = skipSpace(i)
 	if keyword {
 		name, end, ok := shellWord(source, i)
-		if !ok || !shellName(name) {
+		if !ok || !shellFunctionName(name) {
 			return end, true, false
 		}
 		i = skipSpace(end)
@@ -256,7 +270,7 @@ func shellFunctionDefinition(source string, i int, keyword bool) (int, bool, boo
 		return end, true, ok
 	}
 	if i < len(source) && source[i] == '{' && shellTokenEnd(source, i+1) {
-		end, ok := shellOpaqueScope(source, i+1, '}', shellFunction)
+		end, ok := shellOpaqueScope(source, i+1, '}', shellFunction, false)
 		return end, true, ok
 	}
 	return i, true, false
@@ -276,13 +290,13 @@ func shellTokenEnd(source string, i int) bool {
 	return i == len(source) || strings.ContainsRune(" \t\n;&|()<>", rune(source[i]))
 }
 
-func shellExpansion(source string, open int) (int, bool) {
+func shellExpansion(source string, open int, doubleQuoted bool) (int, bool) {
 	if source[open] == '{' {
-		return shellOpaque(source, open+1, '}')
+		return shellOpaqueScope(source, open+1, '}', shellParameter, doubleQuoted)
 	}
 	second := shellContinuationEnd(source, open+1)
 	if second < len(source) && source[second] == '(' {
-		end, ok := shellOpaqueScope(source, second+1, ')', shellArithmetic)
+		end, ok := shellOpaqueScope(source, second+1, ')', shellArithmetic, false)
 		end = shellContinuationEnd(source, end)
 		if !ok || end >= len(source) || source[end] != ')' {
 			return end, false
@@ -315,14 +329,10 @@ func shellCompoundStart(source string, i int) bool {
 // Command scopes reject unsupported compound grammar and heredocs instead of
 // guessing where they end. Arithmetic and parameter contents are not commands.
 func shellOpaque(source string, i int, close byte) (int, bool) {
-	scope := shellCommand
-	if close == '}' {
-		scope = shellParameter
-	}
-	return shellOpaqueScope(source, i, close, scope)
+	return shellOpaqueScope(source, i, close, shellCommand, false)
 }
 
-func shellOpaqueScope(source string, i int, close byte, scope shellScope) (int, bool) {
+func shellOpaqueScope(source string, i int, close byte, scope shellScope, doubleQuoted bool) (int, bool) {
 	var quote byte
 	// Continuations do not create word boundaries; escaped characters and
 	// quoted or expanded words do not turn a following hash into a comment.
@@ -331,7 +341,7 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope) (int, 
 	for i < len(source) {
 		c := source[i]
 		next := shellContinuationEnd(source, i+1)
-		if quote == 0 && c == '$' {
+		if quote == 0 && !doubleQuoted && c == '$' {
 			if next < len(source) && source[next] == '\'' {
 				end, ok := shellANSIQuote(source, next+1, nil)
 				if !ok {
@@ -378,7 +388,7 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope) (int, 
 			var end int
 			var ok bool
 			if c == '$' {
-				end, ok = shellExpansion(source, next)
+				end, ok = shellExpansion(source, next, doubleQuoted || quote == '"')
 			} else if c == '`' {
 				end, ok = shellOpaque(source, i+1, '`')
 			} else {
@@ -386,7 +396,7 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope) (int, 
 				if scope == shellArithmetic {
 					nestedScope = shellArithmetic
 				}
-				end, ok = shellOpaqueScope(source, i+1, ')', nestedScope)
+				end, ok = shellOpaqueScope(source, i+1, ')', nestedScope, false)
 			}
 			i = end
 			if !ok {
@@ -413,7 +423,9 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope) (int, 
 			commandStart = false
 		}
 		wordBoundary = quote == 0 && strings.ContainsRune(" \t\n;|&()<>", rune(c))
-		if c == '\'' || c == '"' {
+		// In a double-quoted parameter word, apostrophes remain literal.
+		// Nested command scopes start fresh instead of inheriting this context.
+		if c == '"' || c == '\'' && !doubleQuoted {
 			if quote == 0 {
 				quote = c
 			} else if quote == c {
@@ -460,7 +472,7 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 				return doc, start, false
 			}
 			if start < len(source) && (source[start] == '(' || source[start] == '{') {
-				end, ok := shellExpansion(source, start)
+				end, ok := shellExpansion(source, start, false)
 				if !ok || strings.ContainsAny(source[start:end], "'\"`\\") {
 					return doc, end, false
 				}

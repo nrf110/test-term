@@ -31,6 +31,12 @@ type inspectorEvent struct {
 	kind   string
 }
 
+type inspectorRequest struct {
+	ID     int    `json:"id"`
+	Method string `json:"method"`
+	Params any    `json:"params,omitempty"`
+}
+
 type outputSink struct {
 	ctx    context.Context
 	events chan<- inspectorEvent
@@ -65,6 +71,7 @@ type inspectorRun struct {
 	stdout       string
 	line         string
 	endpoint     string
+	nextRequest  int
 }
 
 // Run streams native inspector results. Selected leaves and suites rerun their
@@ -378,12 +385,10 @@ func (r *inspectorRun) initialize(ctx context.Context) error {
 		{"Runtime.evaluate", map[string]any{"expression": fmt.Sprintf(entrypointObserver, r.parser.ownerPrefix)}},
 		{"Inspector.initialized", nil},
 	}
+	r.nextRequest = len(commands)
+	r.parser.flush = r.flush
 	for i, c := range commands {
-		request := struct {
-			ID     int    `json:"id"`
-			Method string `json:"method"`
-			Params any    `json:"params,omitempty"`
-		}{i + 1, c.method, c.params}
+		request := inspectorRequest{i + 1, c.method, c.params}
 		if err := wsjson.Write(ctx, conn, request); err != nil {
 			return err
 		}
@@ -428,6 +433,16 @@ func (r *inspectorRun) initialize(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// A native hook remains pending until every preceding declaration/result has
+// crossed the inspector socket. Release it only from the serialized coordinator.
+func (r *inspectorRun) flush(id int) error {
+	r.nextRequest++
+	params := struct {
+		Expression string `json:"expression"`
+	}{fmt.Sprintf("this[%q](%d)", r.parser.ownerPrefix, id)}
+	return wsjson.Write(r.ioCtx, r.conn, inspectorRequest{r.nextRequest, "Runtime.evaluate", params})
 }
 
 func (r *inspectorRun) run(ctx context.Context) error {

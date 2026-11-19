@@ -693,6 +693,9 @@ func TestDetectBunLongComparisonOptions(t *testing.T) {
 		{"comparison before real evidence", `let a=0;function unused(){return import("vitest",` + comparisons + `);}require("bun:test");`, true},
 		{"long erased assertion callee", `const value=(` + assertions + `)('bun:test');`, true},
 		{"long assertion argument is not direct callee", `f(` + assertions + `)('bun:test');`, false},
+		{"long erased module argument", `require('bun:test'` + strings.Repeat(" as string", 10000) + `);`, true},
+		{"long erased module argument preserves runtime suffix", `require('bun:test'` + strings.Repeat(" as string", 10000) + `+'other');`, false},
+		{"deep erased module groups", `require(` + strings.Repeat("(", 10000) + `'bun:test'` + strings.Repeat(" as string)", 10000) + `);`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -875,6 +878,110 @@ func TestDetectBunExpressionBoundaryEvidence(t *testing.T) {
 			writeBunFiles(t, root, map[string]string{
 				"package.json":  `{}`,
 				"case.test.cjs": tc.source,
+			})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDetectBunEvidenceReviewBoundaries(t *testing.T) {
+	// Detection inspects these accepted source forms without executing them.
+	// Pair native module loads with opaque text and changed runtime expressions.
+	cases := []struct {
+		name   string
+		source string
+		ext    string
+		want   bool
+	}{
+		{"bitwise complement is runtime", `const a=(require < ~1,1 > ('bun:test'));`, ".ts", false},
+		{"less equal is runtime", `const b=(require < 0 <= 1,1 > ('bun:test'));`, ".ts", false},
+		{"runtime operator preserves later evidence", `const a=(require < ~1,1 > ('vitest'));require('bun:test');`, ".ts", true},
+		{"negative literal type", `require<-1 | 1>('bun:test');`, ".ts", true},
+		{"conditional type", `require<1 extends number ? 1 : 0>('bun:test');`, ".ts", true},
+		{"asserted module literal", `const {test}=require('bun:test' as string);test('native',()=>{});`, ".ts", true},
+		{"satisfies grouped module literal", `const {test}=await import(('bun:test' satisfies string));test('native',()=>{});`, ".ts", true},
+		{"non-null module literal", `require('bun:test'!);`, ".ts", true},
+		{"nested erased module wrappers", `require((('bun:test'! as string) satisfies string)!);`, ".tsx", true},
+		{"prefix asserted module literal", `require(<string>('bun:test'));`, ".ts", true},
+		{"nested prefix asserted module literal", `import((<string>(<unknown>'bun:test')));`, ".ts", true},
+		{"prefix assertion preserves runtime module suffix", `require(<string>('bun:test'+'other'));`, ".ts", false},
+		{"erased module with options", `import(('bun:test' as string),{});`, ".ts", true},
+		{"erased module retains argument boundary", `import(('bun:test' as string),{},{});`, ".ts", false},
+		{"assertion does not erase concatenation", `require(('bun:test' as string)+'other');`, ".ts", false},
+		{"assertion does not erase comma", `require(('bun:test' as string,'vitest'));`, ".ts", false},
+		{"assertion does not erase conditional", `require(('bun:test' as string)?'vitest':'other');`, ".ts", false},
+		{"assertion does not erase member", `require(('bun:test' as string).value);`, ".ts", false},
+		{"assertion does not erase call", `require(('bun:test' as string)());`, ".ts", false},
+		{"asserted nonnative literal", `require('vitest' as 'bun:test');`, ".ts", false},
+		{"module assertion is TypeScript only", `require('bun:test' as string);`, ".cjs", false},
+		{"pending ordinary parameters", `function f(await=8,ratio=await/2){return require('bun:test');}f().test('native',()=>{});`, ".cjs", true},
+		{"ordinary parameters inside async function", `async function outer(){function f(await=8,ratio=await/2){require('bun:test');}}`, ".cjs", true},
+		{"parameter inner async function", `function f(value=async function(){await /require('bun:test')/.test('');}){}`, ".cjs", false},
+		{"parameter inner generator function", `function f(value=function*(){yield /require('bun:test')/;}){}`, ".cjs", false},
+		{"TSX generic opening trivia", `const load=< /* parameter */ T extends unknown>(value:T)=>require('bun:test');const closing='</T>';const {test}=load(0);test('native',()=>{});`, ".tsx", true},
+		{"TSX generic opening line trivia", "const load=< // parameter\nT extends unknown>(value:T)=>require('bun:test');const closing='</T>';", ".tsx", true},
+		{"TSX commented tag text", `const view=< /* tag */ T>require('bun:test')</T>;`, ".tsx", false},
+		{"private async method", `class X{async #f(){await /require('bun:test')/.test('');}}`, ".cjs", false},
+		{"private async generator method", `class X{async *#f(){await /require('bun:test')/.test('');yield /require('bun:test')/;}}`, ".cjs", false},
+		{"private ordinary method shadows async", `async function outer(){class X{#f(){const await=8;return await/2;}}require('bun:test');}`, ".cjs", true},
+		{"private async method does not taint next member", `class X{async #f(){} g(){const await=8;return await/2;}}require('bun:test');`, ".cjs", true},
+		{"conditional decimal", `const ratio=true?.3:function(){} /2;require('bun:test').test('native',()=>{});`, ".cjs", true},
+		{"conditional decimal regexp operand", `const value=true?.3:/require('bun:test')/.test('');`, ".cjs", false},
+		{"optional chain remains member access", `loader?.require('bun:test');`, ".cjs", false},
+		{"standalone ASI block", "0\n{}\n/require('bun:test')/.test('');", ".cjs", false},
+		{"commented standalone ASI block", "0/*\n*/{}\n/require('bun:test')/.test('');", ".cjs", false},
+		{"standalone ASI block in function", "function f(){0\n{}\n/require('bun:test')/.test('');}", ".cjs", false},
+		{"ASI block retains following evidence", "0\n{}\n/require('vitest')/.test('');require('bun:test');", ".cjs", true},
+		{"operand object keeps division", "const ratio=\n{}\n/2;require('bun:test');", ".cjs", true},
+		{"generator template interpolation", "function* gen(){return `${yield /require('bun:test')/}`;}", ".cjs", false},
+		{"ordinary template interpolation", "function f(){const await=8;return `${await/2}`;}require('bun:test').test('native',()=>{});", ".cjs", true},
+		{"nested generator template interpolation", "function* gen(){return `${`${yield /require('bun:test')/}`}`;}", ".cjs", false},
+		{"async template interpolation", "async function f(){return `${await /require('bun:test')/.test('')}`;}", ".cjs", false},
+		{"template inner ordinary function", "async function f(){return `${function(){const await=8;return await/2;}}`;}require('bun:test');", ".cjs", true},
+		{"template inner async function", "function f(){return `${async function(){await /require('bun:test')/.test('');}}`;}", ".cjs", false},
+		{"template inner ordinary arrow", "function* f(){return `${()=>{const yield=8;return yield/require('bun:test');}}`;}", ".cjs", true},
+		{"JSX expression inherits generator", `function* gen(){return <Code>{yield /require('bun:test')/}</Code>;}`, ".tsx", false},
+		{"JSX expression inherits ordinary scope", `function f(){const await=8;return <Code>{await/2}</Code>;}require('bun:test');`, ".tsx", true},
+		{"JSX expression inner async function", `function f(){return <Code>{async()=>await /require('bun:test')/.test('')}</Code>;}`, ".tsx", false},
+		{"JSX expression inner ordinary function", `async function f(){return <Code>{function(){const await=8;return await/2;}}</Code>;}require('bun:test');`, ".tsx", true},
+		{"const generic TSX", `const load=<const T extends unknown>(value:T)=>require('bun:test');const closing='</const>';const {test}=load(0);test('native',()=>{});`, ".tsx", true},
+		{"const generic TSX trivia", `const load=< /* modifier */ const /* parameter */ T extends unknown>(value:T)=>require('bun:test');const closing='</const>';`, ".tsx", true},
+		{"const generic TSX comma", `const load=<const T,>(value:T)=>require('bun:test');const closing='</const>';`, ".tsx", true},
+		{"const JSX tag remains opaque", `const view=<const>require('bun:test')</const>;`, ".tsx", false},
+		{"computed runtime type-candidate callee", `const a=(require < Math['random'](),1 > ('bun:test'));`, ".ts", false},
+		{"grouped runtime type-candidate callee", `const b=(require < (Math.random)(),1 > ('bun:test'));`, ".ts", false},
+		{"nested grouped runtime type-candidate callee", `const b=(require < ((Math.random))(),1 > ('bun:test'));`, ".ts", false},
+		{"indexed access type remains valid", `require<Native['module']>('bun:test');`, ".ts", true},
+		{"grouped function type remains valid", `require<((name:string)=>unknown)>('bun:test');`, ".ts", true},
+		{"computed type member remains valid", `require<{[Symbol.iterator](): Iterator<unknown>}>('bun:test');`, ".ts", true},
+		{"async generic arrow", `const f=async <T,>()=>await /require('bun:test')/.test('');`, ".ts", false},
+		{"async return-typed arrow", `const g=async ():Promise<boolean>=>await /require('bun:test')/.test('');`, ".ts", false},
+		{"async generic typed arrow", `const g=async <T,>():Promise<boolean>=>await /require('bun:test')/.test('');`, ".tsx", false},
+		{"async typed block arrow", `const g=async ():Promise<boolean>=>{return await /require('bun:test')/.test('');};`, ".ts", false},
+		{"async typed arrow retains executable argument", `const g=async ():Promise<unknown>=>await require('bun:test');`, ".ts", true},
+		{"ordinary generic arrow keeps division", `const f=<T,>()=>{const await=8;return await/2;};require('bun:test');`, ".ts", true},
+		{"async identifier call is not a function scope", `function f(){const await=8;const async=(x)=>x;async(await/2);}require('bun:test');`, ".cjs", true},
+		{"async identifier conditional call", `function f(){const await=8;const async=()=>8;return true?async():await/2;}require('bun:test');`, ".ts", true},
+		{"computed async object method", `const obj={async ['f'](){await /require('bun:test')/.test('');}};`, ".cjs", false},
+		{"computed async class method", `class X{async ['f'](){await /require('bun:test')/.test('');}}`, ".cjs", false},
+		{"computed async generator method", `const obj={async *['f'](){await /require('bun:test')/.test('');yield /require('bun:test')/;}};`, ".cjs", false},
+		{"computed member key remains executable", `const obj={async [require('bun:test').name](){}};`, ".cjs", true},
+		{"computed ordinary method shadows async", `async function outer(){const obj={['f'](){const await=8;return await/2;}};require('bun:test');}`, ".cjs", true},
+		{"concise arrow ASI restores outer async", "async function f(){const g=()=>0\n await /require('bun:test')/.test('');}", ".cjs", false},
+		{"concise arrow comment ASI restores outer async", "async function f(){const g=()=>0/*\n*/ await /require('bun:test')/.test('');}", ".cjs", false},
+		{"concise arrow ASI restores outer generator", "function* f(){const g=()=>0\n yield /require('bun:test')/;}", ".cjs", false},
+		{"concise arrow ASI before standalone block", "async function f(){const g=()=>0\n{}\n await /require('bun:test')/.test('');}", ".cjs", false},
+		{"concise arrow division continues across newline", "function f(){const await=8;const g=()=>await\n/2;}require('bun:test');", ".cjs", true},
+		{"concise arrow assertion continues across newline", "const f=async()=>8\nas number /2;require('bun:test');", ".ts", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":       `{}`,
+				"case.test" + tc.ext: tc.source,
 			})
 			if _, got := New().Detect(root); got != tc.want {
 				t.Fatalf("Detect = %v; want %v", got, tc.want)

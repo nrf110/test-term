@@ -84,7 +84,7 @@ func importsBunTests(source, filename string) bool {
 			}
 		}
 		if token.text != "export" && j < len(tokens) && tokens[j].kind == 'p' && tokens[j].text == "(" {
-			if end := evidenceModuleArgumentEnd(tokens, j+1); end > 0 && end < len(tokens) &&
+			if end := evidenceModuleArgumentEnd(tokens, types, j+1, typescript); end > 0 && end < len(tokens) &&
 				moduleCallEnds(tokens, types.arguments, end, token.text == "import") {
 				return true
 			}
@@ -126,25 +126,43 @@ func importsBunTests(source, filename string) bool {
 	return false
 }
 
-// Only balanced parentheses around the literal are transparent. Walk each
-// argument's opening and closing groups once, without rescanning suffixes or
-// allocating a delimiter stack; commas and other expressions fail in place.
-func evidenceModuleArgumentEnd(tokens []evidenceToken, i int) int {
+// Balanced groups, erased assertions, and postfix non-null assertions preserve
+// a module literal's value. The type cache skips assertions once, without
+// rescanning nested groups or accepting runtime expressions around the literal.
+func evidenceModuleArgumentEnd(tokens []evidenceToken, types evidenceTypes, i int, typescript bool) int {
 	depth := 0
-	for i < len(tokens) && tokens[i].kind == 'p' && tokens[i].text == "(" {
-		depth++
-		i++
+	for i < len(tokens) {
+		if tokens[i].kind == 'p' && tokens[i].text == "(" {
+			depth++
+			i++
+		} else if typescript && tokens[i].text == "<" && tokens[i].operand && i < len(types.arguments) && types.arguments[i] > i {
+			i = types.arguments[i] + 1
+		} else {
+			break
+		}
 	}
 	if i >= len(tokens) || tokens[i].kind != 's' || tokens[i].text != "bun:test" {
 		return 0
 	}
 	i++
-	for depth > 0 {
-		if i >= len(tokens) || tokens[i].kind != 'p' || tokens[i].text != ")" {
-			return 0
+	for i < len(tokens) {
+		switch {
+		case typescript && tokens[i].text == "!" && !tokens[i].lineBefore:
+			i++
+		case typescript && i < len(types.assertions) && types.assertions[i] > i+1:
+			i = types.assertions[i]
+		case depth > 0 && tokens[i].kind == 'p' && tokens[i].text == ")":
+			depth--
+			i++
+		default:
+			if depth != 0 {
+				return 0
+			}
+			return i
 		}
-		depth--
-		i++
+	}
+	if depth != 0 {
+		return 0
 	}
 	return i
 }
@@ -388,7 +406,7 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 			if !mapped && !(token.text == "-" && evidenceNegativeType(tokens, i)) {
 				invalid++
 			}
-		case "*", "/", "%", "^", "&&", "||", "??", "!", "++", "--", "?.":
+		case "*", "/", "%", "^", "~", "<=", "&&", "||", "??", "!", "++", "--", "?.":
 			invalid++
 		}
 	}
@@ -449,7 +467,17 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 }
 
 func evidenceRuntimeTypeCall(tokens []evidenceToken, i int) bool {
-	if i == 0 || tokens[i-1].kind != 'i' || tokens[i-1].property {
+	if i == 0 {
+		return false
+	}
+	previous := tokens[i-1]
+	if previous.kind != 'i' {
+		// A completed grouped expression or computed access followed by
+		// arguments is a runtime call, not a grouped/function type.
+		// Computed type-member declarations are marked by the scanner.
+		return (previous.text == ")" || previous.text == "]") && !previous.property
+	}
+	if previous.property {
 		return false
 	}
 	switch tokens[i-1].text {
@@ -526,6 +554,7 @@ type evidenceParen struct {
 	generator    bool
 	async        bool
 	declaration  bool
+	scopeOrder   int
 }
 
 // Objects and function/class expressions end an expression; statement blocks
@@ -547,6 +576,7 @@ type evidenceBrace struct {
 	async           bool
 	methodAsync     bool
 	decorator       bool
+	scopeOrder      int
 }
 
 // A member name can be an identifier or a literal. At a class-body newline,
@@ -584,9 +614,9 @@ func markEvidenceMember(braces []evidenceBrace, parens, brackets, angles int, to
 	token.property = true
 	brace.fieldType = false
 	brace.initialized = false
+	brace.methodAsync = brace.methodHead && brace.methodAsync ||
+		len(tokens) > 0 && tokens[len(tokens)-1].text == "async" && !token.lineBefore
 	brace.methodHead = true
-	brace.methodAsync = len(tokens) > 0 && tokens[len(tokens)-1].text == "async" && !token.lineBefore ||
-		len(tokens) > 1 && tokens[len(tokens)-1].text == "*" && tokens[len(tokens)-2].text == "async" && !tokens[len(tokens)-1].lineBefore
 	return true
 }
 
@@ -612,7 +642,8 @@ type evidenceDecorator struct {
 
 type evidenceArrow struct {
 	evidenceConditional
-	async bool
+	async      bool
+	scopeOrder int
 }
 
 // A function's parameter list can be followed by a nested return type before
@@ -626,6 +657,7 @@ type evidenceFunctionBody struct {
 	returnType   bool
 	generator    bool
 	async        bool
+	arrow        bool
 }
 
 type evidenceTypeAlias struct {
@@ -642,6 +674,7 @@ type evidenceTypeAlias struct {
 type evidenceInstantiation struct {
 	evidenceConditional
 	invalid int
+	async   bool
 }
 
 func identifierStart(c byte) bool {
@@ -764,6 +797,45 @@ func evidenceTypeContinues(previous, next string, needsOperand bool) bool {
 type evidenceMode struct {
 	jsx        bool
 	typescript bool
+	scope      evidenceScope
+}
+
+// Scope order distinguishes nested parameter lists, concise arrows, and
+// function bodies even when they share delimiter depths. Expression containers
+// inherit this lexical goal, while any inner function establishes a newer one.
+type evidenceScope struct {
+	order     int
+	async     bool
+	generator bool
+}
+
+func evidenceCurrentMode(mode evidenceMode, braces []evidenceBrace, parens []evidenceParen, arrows []evidenceArrow) evidenceMode {
+	scope := mode.scope
+	if scope.order == 0 {
+		scope.async = true // top-level await
+	}
+	for i := len(braces) - 1; i >= 0; i-- {
+		if b := braces[i]; b.functionBody {
+			if b.scopeOrder > scope.order {
+				scope = evidenceScope{order: b.scopeOrder, async: b.async, generator: b.generator}
+			}
+			break
+		}
+	}
+	for i := len(parens) - 1; i >= 0; i-- {
+		if p := parens[i]; p.scopeOrder > 0 {
+			if p.scopeOrder > scope.order {
+				scope = evidenceScope{order: p.scopeOrder, async: p.async, generator: p.generator}
+			}
+			break
+		}
+	}
+	if n := len(arrows); n > 0 && arrows[n-1].scopeOrder > scope.order {
+		a := arrows[n-1]
+		scope = evidenceScope{order: a.scopeOrder, async: a.async}
+	}
+	mode.scope = scope
+	return mode
 }
 
 // Template and JSX text are opaque, but their expression containers contain
@@ -776,6 +848,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 	var conditionals []evidenceConditional
 	var decorators []evidenceDecorator
 	var arrows []evidenceArrow // concise bodies have no function brace
+	scopeOrder := mode.scope.order
 	bracketDepth := 0
 	canStartRegexp := true
 	statementExpected := !stopAtBrace
@@ -864,7 +937,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			}
 		}
 		if mode.jsx && c == '<' && canStartRegexp && !(mode.typescript && evidenceGenericArrow(source[i:])) {
-			if expressions, consumed, ok := scanJSXEvidence(source[i:], mode); ok {
+			if expressions, consumed, ok := scanJSXEvidence(source[i:], evidenceCurrentMode(mode, braces, parens, arrows)); ok {
 				tokens = append(tokens, evidenceToken{kind: 'x'})
 				tokens = append(tokens, expressions...)
 				tokens = append(tokens, evidenceToken{kind: 'x'})
@@ -880,7 +953,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 		lineBefore = false
 		switch {
 		case c == '`':
-			tokens, i, _ = scanEvidenceTemplate(source, i, mode, tokens)
+			tokens, i, _ = scanEvidenceTemplate(source, i, evidenceCurrentMode(mode, braces, parens, arrows), tokens)
 			token.kind = 'x'
 			canStartRegexp = false
 			statementExpected = false
@@ -947,6 +1020,18 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			}
 			if token.lineBefore && len(tokens) > 0 {
 				previous := tokens[len(tokens)-1].text
+				// An identifier cannot continue a completed concise body except
+				// for infix/type operators. ASI restores the enclosing scope.
+				if !canStartRegexp && token.text != "as" && token.text != "satisfies" && token.text != "in" && token.text != "instanceof" {
+					for len(arrows) > 0 {
+						top := arrows[len(arrows)-1]
+						if top.braceDepth != len(braces) || top.parenDepth != len(parens) || top.bracketDepth != bracketDepth {
+							break
+						}
+						arrows = arrows[:len(arrows)-1]
+						statementExpected = true
+					}
+				}
 				for _, annotation := range []*evidenceTypeAlias{&typeAlias, &variable} {
 					if annotation.stage == 't' && annotation.braceDepth == len(braces) &&
 						annotation.parenDepth == len(parens) && annotation.bracketDepth == bracketDepth &&
@@ -1052,29 +1137,12 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			case "return", "throw", "case", "default", "delete", "void", "typeof", "new", "in", "instanceof", "else", "do":
 				canStartRegexp = true
 			case "await":
-				canStartRegexp = true // top-level await
-				functionDepth := 0
-				for j := len(braces) - 1; j >= 0; j-- {
-					if braces[j].functionBody {
-						canStartRegexp = braces[j].async
-						functionDepth = j + 1
-						break
-					}
-				}
-				if n := len(arrows); n > 0 && arrows[n-1].braceDepth >= functionDepth {
-					canStartRegexp = arrows[n-1].async
-				}
+				canStartRegexp = evidenceCurrentMode(mode, braces, parens, arrows).scope.async
 			case "of":
 				canStartRegexp = !canStartRegexp && len(parens) > 0 && parens[len(parens)-1].forLoop &&
 					len(tokens) > 0 && tokens[len(tokens)-1].text != "const" && tokens[len(tokens)-1].text != "let" && tokens[len(tokens)-1].text != "var"
 			case "yield":
-				canStartRegexp = false
-				for j := len(braces) - 1; j >= 0; j-- {
-					if braces[j].functionBody {
-						canStartRegexp = braces[j].generator
-						break
-					}
-				}
+				canStartRegexp = evidenceCurrentMode(mode, braces, parens, arrows).scope.generator
 				if canStartRegexp {
 					restrictedStatement = 1 // yield cannot take an operand across a newline
 				}
@@ -1123,7 +1191,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			if token.text == "." && i+1 < len(source) && source[i] == '.' && source[i+1] == '.' {
 				i += 2
 				token.text = source[start:i]
-			} else if i < len(source) && (token.text == "+" && source[i] == '+' || token.text == "-" && source[i] == '-' || token.text == "?" && (source[i] == '.' || source[i] == '?') || token.text == "=" && source[i] == '>' || token.text == "&" && source[i] == '&' || token.text == "|" && source[i] == '|' || token.text == "<" && (source[i] == '=' || source[i] == '<')) {
+			} else if i < len(source) && (token.text == "+" && source[i] == '+' || token.text == "-" && source[i] == '-' || token.text == "?" && (source[i] == '.' && !(i+1 < len(source) && source[i+1] >= '0' && source[i+1] <= '9') || source[i] == '?') || token.text == "=" && source[i] == '>' || token.text == "&" && source[i] == '&' || token.text == "|" && source[i] == '|' || token.text == "<" && (source[i] == '=' || source[i] == '<')) {
 				i++
 				token.text = source[start:i]
 			}
@@ -1175,6 +1243,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				case "*":
 					if brace.memberHead {
 						brace.methodGenerator = true
+						brace.methodAsync = len(tokens) > 0 && tokens[len(tokens)-1].text == "async" && !token.lineBefore
 					}
 				case "#":
 					markEvidenceMember(braces, len(parens), bracketDepth, typeAngles, tokens, &token, canStartRegexp)
@@ -1187,6 +1256,8 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 						brace.fieldType = false
 					}
 					brace.methodHead = brace.memberHead
+					brace.methodAsync = brace.methodHead && (brace.methodAsync ||
+						len(tokens) > 0 && tokens[len(tokens)-1].text == "async" && !token.lineBefore)
 					brace.memberHead = false
 				}
 			}
@@ -1231,7 +1302,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				functionGenerator = true
 			}
 			switch token.text {
-			case "*", "/", "%", "^", "&&", "||", "??", "!", "++", "--":
+			case "*", "/", "%", "^", "~", "<=", "&&", "||", "??", "!", "++", "--":
 				instantiationInvalid++
 			case ";", "=", "+", "-":
 				if n := len(instantiations); n > 0 {
@@ -1274,7 +1345,8 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			case "(":
 				paren := evidenceParen{functionBody: pendingFunction && functionAngleDepth == typeAngles, declaration: functionDeclaration, generator: functionGenerator, async: functionAsync}
 				if !paren.functionBody {
-					paren.async = len(tokens) > 0 && tokens[len(tokens)-1].text == "async" && !token.lineBefore
+					paren.async = len(tokens) > 0 && !token.lineBefore &&
+						(tokens[len(tokens)-1].text == "async" || tokens[len(tokens)-1].text == ">" && tokens[len(tokens)-1].async)
 				}
 				if memberLevel && braces[len(braces)-1].methodHead {
 					paren.functionBody = true
@@ -1287,6 +1359,10 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				}
 				if paren.functionBody {
 					pendingFunction = false
+				}
+				if paren.functionBody {
+					scopeOrder++
+					paren.scopeOrder = scopeOrder
 				}
 				if len(tokens) > 0 {
 					paren.control = tokens[len(tokens)-1].control
@@ -1308,11 +1384,33 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					token.async = paren.async
 					canStartRegexp = paren.control
 					statementExpected = paren.control
-					if paren.functionBody {
-						functionBodies = append(functionBodies, evidenceFunctionBody{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth, angleDepth: typeAngles, declaration: paren.declaration, generator: paren.generator, async: paren.async})
+					next := skipJSXTrivia(source, i)
+					arrowHead := paren.async && next < len(source) &&
+						(strings.HasPrefix(source[next:], "=>") || mode.typescript && source[next] == ':' &&
+							!(len(conditionals) > 0 && conditionals[len(conditionals)-1] == (evidenceConditional{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth})))
+					if paren.functionBody || arrowHead {
+						functionBodies = append(functionBodies, evidenceFunctionBody{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth, angleDepth: typeAngles, declaration: paren.declaration, generator: paren.generator && paren.functionBody, async: paren.async, arrow: !paren.functionBody})
 					}
 				}
 			case "{":
+				// A bare block cannot continue an expression statement across
+				// a newline. Object literals in operands and arrow bodies still
+				// retain their expression context.
+				statementLevel := len(parens) == 0 && bracketDepth == 0
+				if n := len(braces); n > 0 {
+					b := braces[n-1]
+					statementLevel = b.statement && b.parenDepth == len(parens) && b.bracketDepth == bracketDepth
+				}
+				if token.lineBefore && !canStartRegexp && statementLevel && !bodyPending {
+					statementExpected = true
+					for len(arrows) > 0 {
+						a := arrows[len(arrows)-1]
+						if a.braceDepth != len(braces) || a.parenDepth != len(parens) || a.bracketDepth != bracketDepth {
+							break
+						}
+						arrows = arrows[:len(arrows)-1]
+					}
+				}
 				brace := evidenceBrace{statement: statementExpected, regexpAfter: statementExpected}
 				typeLiteral := bodyPending && functionBodies[bodyIndex].returnType && canStartRegexp
 				functionBody := bodyPending && !typeLiteral
@@ -1333,6 +1431,10 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				if n := len(classes); n > 0 && !functionBody && classes[n-1].braceDepth == len(braces) && classes[n-1].parenDepth == len(parens) && classes[n-1].bracketDepth == bracketDepth && classes[n-1].angleDepth == typeAngles {
 					brace = evidenceBrace{statement: true, regexpAfter: classes[n-1].declaration, classBody: classes[n-1].classBody}
 					classes = classes[:n-1]
+				}
+				if brace.functionBody {
+					scopeOrder++
+					brace.scopeOrder = scopeOrder
 				}
 				brace.parenDepth = len(parens)
 				brace.bracketDepth = bracketDepth
@@ -1358,7 +1460,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				methodHeader := memberLevel && braces[len(braces)-1].methodHead
 				fieldType := memberLevel && braces[len(braces)-1].fieldType
 				if mode.typescript && !canStartRegexp && typeAngles == 0 && !typeAssertion && !pendingFunction && !bodyPending && !classHeader && !methodHeader && !fieldType && typeAlias.stage == 0 && variable.stage != 't' {
-					instantiations = append(instantiations, evidenceInstantiation{evidenceConditional: evidenceConditional{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth}, invalid: instantiationInvalid})
+					instantiations = append(instantiations, evidenceInstantiation{evidenceConditional: evidenceConditional{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth}, invalid: instantiationInvalid, async: len(tokens) > 0 && tokens[len(tokens)-1].text == "async" && !token.lineBefore})
 				}
 				if mode.typescript && (typeAngles > 0 || typeAssertion || pendingFunction || bodyPending || classHeader || methodHeader || fieldType || typeAlias.stage != 0 || variable.stage == 't') {
 					typeAngles++
@@ -1378,6 +1480,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					top := instantiations[n-1]
 					if top.braceDepth == len(braces) && top.parenDepth == len(parens) && top.bracketDepth == bracketDepth {
 						canStartRegexp = top.invalid != instantiationInvalid
+						token.async = top.async && top.invalid == instantiationInvalid
 						instantiations = instantiations[:n-1]
 					}
 				}
@@ -1416,6 +1519,10 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				if bracketDepth > 0 {
 					bracketDepth--
 				}
+				if n := len(braces); n > 0 {
+					b := braces[n-1]
+					token.property = b.methodHead && b.parenDepth == len(parens) && b.bracketDepth == bracketDepth && b.angleDepth == typeAngles
+				}
 				canStartRegexp = false
 				statementExpected = false
 			case "!":
@@ -1426,8 +1533,13 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			case "=>":
 				token.async = len(tokens) > 0 && tokens[len(tokens)-1].async ||
 					len(tokens) > 1 && tokens[len(tokens)-1].kind == 'i' && tokens[len(tokens)-2].text == "async" && !tokens[len(tokens)-1].lineBefore
+				if bodyPending && functionBodies[bodyIndex].arrow && !canStartRegexp {
+					token.async = functionBodies[bodyIndex].async
+					functionBodies = functionBodies[:bodyIndex]
+				}
 				if next := skipJSXTrivia(source, i); next < len(source) && source[next] != '{' {
-					arrows = append(arrows, evidenceArrow{evidenceConditional: evidenceConditional{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth}, async: token.async})
+					scopeOrder++
+					arrows = append(arrows, evidenceArrow{evidenceConditional: evidenceConditional{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth}, async: token.async, scopeOrder: scopeOrder})
 				}
 				canStartRegexp = true
 				statementExpected = false
@@ -1499,9 +1611,15 @@ func scanEvidenceNumber(source string, i int) int {
 // disambiguates a generic arrow from JSX. Make that decision at the opening
 // syntax, not by searching ahead for a closing tag that may occur in a string.
 func evidenceGenericArrow(source string) bool {
-	name, i := scanJSXName(source, 1)
+	name, i := scanJSXName(source, skipJSXTrivia(source, 1))
 	if name == "" {
 		return false
+	}
+	if name == "const" {
+		name, i = scanJSXName(source, skipJSXTrivia(source, i))
+		if name == "" {
+			return false
+		}
 	}
 	i = skipJSXTrivia(source, i)
 	if i < len(source) && source[i] == ',' {
