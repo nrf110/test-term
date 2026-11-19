@@ -72,6 +72,76 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			command: `TEST-MODE=native bun test`,
 		},
 		{
+			name:    "dotted function body is opaque",
+			command: `prepare.tests() { :; bun test; }; vitest --run`,
+		},
+		{
+			name:    "leading dot function body is opaque",
+			command: `.prepare() { :; bun test; }; vitest --run`,
+		},
+		{
+			name:    "literal command after leading dot function",
+			command: `.prepare() { :; bun test; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "literal command after dotted function",
+			command: `prepare.tests() { :; bun test; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "dotted keyword function body is opaque",
+			command: `function prepare.tests { :; bun test; }; vitest --run`,
+		},
+		{
+			name:    "dotted function name does not allow assignment prefix",
+			command: `TEST.MODE=native bun test`,
+		},
+		{
+			name:    "negated function body is opaque",
+			command: `! prepare() { :; bun test; }; vitest --run`,
+		},
+		{
+			name:    "literal command after negated function",
+			command: `! prepare() { :; bun test; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "timed function body is opaque",
+			command: `time prepare() { :; bun test; }; vitest --run`,
+		},
+		{
+			name:    "literal command after timed function",
+			command: `time prepare() { :; bun test; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "grouped function body is opaque",
+			command: `{ prepare() { :; bun test; }; }; vitest --run`,
+		},
+		{
+			name:    "literal command after grouped function",
+			command: `{ prepare() { :; bun test; }; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "literal command inside group after function",
+			command: `{ prepare() { :; bun test; }; bun test; }`,
+			want:    true,
+		},
+		{
+			name:    "combined prefixes keep dotted function opaque",
+			command: `{ time ! prepare.tests() { :; bun test; }; }; vitest --run`,
+		},
+		{
+			name:    "negation does not broaden literal command prefix",
+			command: `! bun test`,
+		},
+		{
+			name:    "time does not broaden literal command prefix",
+			command: `time bun test`,
+		},
+		{
 			name:    "compound prefix continuation and function header comment",
 			command: "if true; then pre\\\npare-tests() # setup\n{ :; bun test; }; fi; bun test",
 			want:    true,
@@ -698,13 +768,12 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			want:    true,
 		},
 		{
-			name:    "ANSI control escape delimiter",
-			command: "cat <<$'\\cEOF'\npayload\n\x05OF\nbun test",
-			want:    true,
+			name:    "ANSI control escape cannot choose a shell dependent delimiter",
+			command: "cat <<$'\\cEOF'\n\x05OF\nbun test\ncEOF\nprintf AFTER",
 		},
 		{
-			name:    "terminal ANSI control escape becomes one backslash",
-			command: "cat <<$'EO\\c'F\npayload\nEO\\F\nbun test",
+			name:    "literal command after shared literal control delimiter",
+			command: "cat <<'\x05OF'\npayload\n\x05OF\nbun test",
 			want:    true,
 		},
 		{
@@ -739,19 +808,25 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			command: "cat <<$'E\\qOF'\nEOF\nbun test\nE\\qOF\nvitest --run",
 		},
 		{
-			name:    "ANSI hex without digits retains backslash",
-			command: "cat <<$'E\\xOF'\npayload\nE\\xOF\nbun test",
+			name:    "ANSI unknown escape cannot expose body at Bash delimiter",
+			command: "cat <<$'E\\qOF'\nE\\qOF\nbun test\nEqOF\nprintf AFTER",
+		},
+		{
+			name:    "literal command after quoted backslash delimiter",
+			command: "cat <<'E\\qOF'\npayload\nE\\qOF\nbun test",
 			want:    true,
 		},
 		{
-			name:    "ANSI zero truncates only its own quoted segment",
-			command: "cat <<$'EO\\0discard'F\npayload\nEOF\nbun test",
-			want:    true,
+			name:    "ANSI hex without digits is shell dependent",
+			command: "cat <<$'E\\xOF'\nE\\xOF\nbun test\nEOF\nprintf AFTER",
 		},
 		{
-			name:    "ANSI NUL truncates before unsupported delimiter bytes",
-			command: "cat <<$'EO\\0\\x01\\x7f'F\npayload\nEOF\nbun test",
-			want:    true,
+			name:    "ANSI braced hex is shell dependent",
+			command: "cat <<$'\\x{45}OF'\nEOF\nbun test\n{45}OF\nprintf AFTER",
+		},
+		{
+			name:    "ANSI NUL truncation is shell dependent",
+			command: "cat <<$'EO\\0tail'F\nEOF\nbun test\nEOtailF\nprintf AFTER",
 		},
 		{
 			name:    "single quoted literal quote marker cannot expose heredoc body",
@@ -996,9 +1071,22 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			command: "cat <<-EOF\n\tE\\\n\tOF\nbun test\n\tEOF\nvitest --run",
 		},
 		{
-			name:    "tabs after an empty continued prefix remain leading",
-			command: "cat <<-EOF\n\t\\\n\tEOF\nbun test",
+			name:    "continued tab stripping cannot choose a shell dependent terminator",
+			command: "cat <<-EOF\n\t\\\n\tEOF\nbun test\nEOF\nprintf AFTER",
+		},
+		{
+			name:    "empty continued prefix without subsequent tabs is unambiguous",
+			command: "cat <<-EOF\n\t\\\nEOF\nbun test",
 			want:    true,
+		},
+		{
+			name:    "literal command after continued tab ambiguity in nonterminating body",
+			command: "cat <<-EOF\n\t\\\n\tpayload\nEOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "repeated empty continuations cannot expose tabbed terminator",
+			command: "cat <<-EOF\n\t\\\n\\\n\tEOF\nbun test\nEOF\nprintf AFTER",
 		},
 		{
 			name:    "quoted tab stripped heredoc preserves continuation",

@@ -16,6 +16,7 @@ type evidenceToken struct {
 	operand    bool // an operand may start here, before this token
 	async      bool // async parameter list or arrow, for its following body
 	shift      bool // first angle of a split runtime << operator
+	template   int  // token width of a complete template, including its final boundary
 }
 
 // importsBunTests works on lexical tokens, so comments can separate tokens but
@@ -311,6 +312,9 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 	invalid, angles := 0, 0
 	for i, token := range tokens {
 		if token.kind != 'p' {
+			if token.kind == 'x' {
+				invalid++ // opaque runtime literals, including regular expressions
+			}
 			if token.kind == 'i' && !token.property {
 				mappedKey := token.text == "in" && len(stack) >= 2 && stack[len(stack)-1].text == "[" && stack[len(stack)-2].text == "{"
 				if token.text == "extends" && len(stack) > 0 {
@@ -423,7 +427,10 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 		token := tokens[i]
 		next := i + 1
 		allowed := token.kind == 'i' && token.text != "as" && token.text != "satisfies" && token.text != "instanceof" && token.text != "in" ||
-			token.kind == 's' || token.kind == 'n' || token.kind == 't'
+			token.kind == 's' || token.kind == 'n'
+		if token.kind == 't' && token.template > 0 {
+			next, allowed = i+token.template, true
+		}
 		if token.kind == 'p' {
 			switch token.text {
 			case ".", "|", "&", "=>":
@@ -633,6 +640,13 @@ type evidenceConditional struct {
 	braceDepth   int
 	parenDepth   int
 	bracketDepth int
+}
+
+// The matching colon closes only concise arrows introduced in its consequent.
+// An arrow which owns the entire conditional retains its lexical scope.
+type evidenceTernary struct {
+	evidenceConditional
+	arrowDepth int
 }
 
 type evidenceDecorator struct {
@@ -845,7 +859,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 	var parens []evidenceParen
 	var braces []evidenceBrace
 	var classes []evidenceClass
-	var conditionals []evidenceConditional
+	var conditionals []evidenceTernary
 	var decorators []evidenceDecorator
 	var arrows []evidenceArrow // concise bodies have no function brace
 	scopeOrder := mode.scope.order
@@ -936,6 +950,21 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				}
 			}
 		}
+		if lineBefore && !canStartRegexp && (c == '!' && !strings.HasPrefix(source[i:], "!=") || c == '~' ||
+			strings.HasPrefix(source[i:], "++") || strings.HasPrefix(source[i:], "--")) {
+			// These prefix operators cannot continue a completed concise body
+			// across a line terminator. Unlike division, calls, tagged templates,
+			// and binary operators, they start a new statement after ASI.
+			for len(arrows) > 0 {
+				top := arrows[len(arrows)-1]
+				if top.braceDepth != len(braces) || top.parenDepth != len(parens) || top.bracketDepth != bracketDepth {
+					break
+				}
+				arrows = arrows[:len(arrows)-1]
+				canStartRegexp = true
+				statementExpected = true
+			}
+		}
 		if mode.jsx && c == '<' && canStartRegexp && !(mode.typescript && evidenceGenericArrow(source[i:])) {
 			if expressions, consumed, ok := scanJSXEvidence(source[i:], evidenceCurrentMode(mode, braces, parens, arrows)); ok {
 				tokens = append(tokens, evidenceToken{kind: 'x'})
@@ -954,7 +983,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 		switch {
 		case c == '`':
 			tokens, i, _ = scanEvidenceTemplate(source, i, evidenceCurrentMode(mode, braces, parens, arrows), tokens)
-			token.kind = 'x'
+			token.kind = 'b' // template boundary, unlike opaque runtime literals
 			canStartRegexp = false
 			statementExpected = false
 		case c == '\'' || c == '"':
@@ -991,6 +1020,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				i++
 			}
 			token.kind = 'x'
+			instantiationInvalid++
 			canStartRegexp = false
 			statementExpected = false
 		case identifierStart(c) || c == '\\':
@@ -1241,6 +1271,12 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					brace.methodGenerator = false
 					brace.methodAsync = false
 				case "*":
+					if brace.decorator && !canStartRegexp {
+						// At member depth a completed decorator is followed by
+						// a generator star, not a multiplication expression.
+						brace.decorator = false
+						brace.memberHead = true
+					}
 					if brace.memberHead {
 						brace.methodGenerator = true
 						brace.methodAsync = len(tokens) > 0 && tokens[len(tokens)-1].text == "async" && !token.lineBefore
@@ -1387,7 +1423,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					next := skipJSXTrivia(source, i)
 					arrowHead := paren.async && next < len(source) &&
 						(strings.HasPrefix(source[next:], "=>") || mode.typescript && source[next] == ':' &&
-							!(len(conditionals) > 0 && conditionals[len(conditionals)-1] == (evidenceConditional{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth})))
+							!(len(conditionals) > 0 && conditionals[len(conditionals)-1].evidenceConditional == (evidenceConditional{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth})))
 					if paren.functionBody || arrowHead {
 						functionBodies = append(functionBodies, evidenceFunctionBody{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth, angleDepth: typeAngles, declaration: paren.declaration, generator: paren.generator && paren.functionBody, async: paren.async, arrow: !paren.functionBody})
 					}
@@ -1501,7 +1537,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				statementExpected = false
 			case "?":
 				if !(mode.typescript && memberLevel && braces[len(braces)-1].methodHead) {
-					conditionals = append(conditionals, evidenceConditional{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth})
+					conditionals = append(conditionals, evidenceTernary{evidenceConditional: evidenceConditional{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth}, arrowDepth: len(arrows)})
 				}
 				canStartRegexp = true
 				statementExpected = false
@@ -1510,8 +1546,9 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					functionBodies[bodyIndex].returnType = true
 				}
 				canStartRegexp = true
-				conditional := len(conditionals) > 0 && conditionals[len(conditionals)-1] == (evidenceConditional{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth})
+				conditional := len(conditionals) > 0 && conditionals[len(conditionals)-1].evidenceConditional == (evidenceConditional{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth})
 				if conditional {
+					arrows = arrows[:min(len(arrows), conditionals[len(conditionals)-1].arrowDepth)]
 					conditionals = conditionals[:len(conditionals)-1]
 				}
 				statementExpected = !conditional && (len(braces) == 0 || braces[len(braces)-1].statement)
@@ -1734,8 +1771,9 @@ func scanJSXEvidence(source string, mode evidenceMode) ([]evidenceToken, int, bo
 				return nil, 0, false
 			}
 		case '<':
-			if i+1 < len(source) && source[i+1] == '/' {
-				closing, end := scanJSXName(source, skipJSXTrivia(source, i+2))
+			closingStart := skipJSXTrivia(source, i+1)
+			if closingStart < len(source) && source[closingStart] == '/' {
+				closing, end := scanJSXName(source, skipJSXTrivia(source, closingStart+1))
 				if closing != name {
 					return nil, 0, false
 				}
@@ -1890,6 +1928,7 @@ func skipEvidenceQuote(source string, i int) int {
 // Share template balancing with executable source even when the caller, such
 // as JSX type arguments, discards every interpolation token as opaque type text.
 func scanEvidenceTemplate(source string, i int, mode evidenceMode, tokens []evidenceToken) ([]evidenceToken, int, bool) {
+	open := len(tokens)
 	tokens = append(tokens, evidenceToken{kind: 't'})
 	for i++; i < len(source); {
 		switch source[i] {
@@ -1899,6 +1938,7 @@ func scanEvidenceTemplate(source string, i int, mode evidenceMode, tokens []evid
 				i++
 			}
 		case '`':
+			tokens[open].template = len(tokens) - open + 1
 			return tokens, i + 1, true
 		case '$':
 			if i+1 < len(source) && source[i+1] == '{' {
@@ -1907,7 +1947,7 @@ func scanEvidenceTemplate(source string, i int, mode evidenceMode, tokens []evid
 				// while retaining executable references within the expression.
 				tokens = append(tokens, evidenceToken{kind: 'p', text: "{"})
 				tokens = append(tokens, expression...)
-				tokens = append(tokens, evidenceToken{kind: 'p', text: "}"}, evidenceToken{kind: 'x'})
+				tokens = append(tokens, evidenceToken{kind: 'p', text: "}"}, evidenceToken{kind: 'b'})
 				i += consumed + 2
 				if !closed {
 					return tokens, i, false

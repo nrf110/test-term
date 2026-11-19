@@ -194,13 +194,13 @@ func shellWord(source string, i int) (string, int, bool) {
 	return word.String(), i, quote == 0
 }
 
-// Function names may contain Bash's hyphens; assignment names remain strict.
+// Function names may contain dots and hyphens; assignment names remain strict.
 func shellFunctionName(word string) bool {
 	if word == "" {
 		return false
 	}
 	for i := range len(word) {
-		if !(word[i] >= 'a' && word[i] <= 'z' || word[i] >= 'A' && word[i] <= 'Z' || word[i] == '_' || i > 0 && (word[i] >= '0' && word[i] <= '9' || word[i] == '-')) {
+		if !(word[i] >= 'a' && word[i] <= 'z' || word[i] >= 'A' && word[i] <= 'Z' || word[i] == '_' || word[i] == '.' || i > 0 && (word[i] >= '0' && word[i] <= '9' || word[i] == '-')) {
 			return false
 		}
 	}
@@ -212,7 +212,7 @@ func shellFunctionName(word string) bool {
 func shellFunctionPrefix(words []string) bool {
 	for _, word := range words {
 		switch word {
-		case "if", "then", "elif", "else", "while", "until", "do":
+		case "if", "then", "elif", "else", "while", "until", "do", "!", "time", "{":
 		default:
 			return false
 		}
@@ -550,8 +550,8 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 	return doc, i, hasDelimiter && quote == 0
 }
 
-// shellANSIQuote locates Bash $'...' quoting without interpreting shell syntax.
-// A non-nil delimiter also decodes shared Bash escapes for heredoc matching;
+// shellANSIQuote locates $'...' quoting without interpreting shell syntax.
+// A non-nil delimiter decodes only shared Bash/zsh escapes for heredoc matching;
 // ordinary words retain their opaque spelling and need only the closing quote.
 func shellANSIQuote(source string, start int, delimiter *strings.Builder) (int, bool) {
 	end := start
@@ -590,8 +590,8 @@ func shellANSIQuote(source string, start int, delimiter *strings.Builder) (int, 
 				c = '\t'
 			case 'v':
 				c = '\v'
-			case 'u', 'U':
-				// Unicode escapes differ between the baseline and newer Bash.
+			case 'u', 'U', 'c':
+				// Unicode and control escapes differ across shells or versions.
 				// Reject the header instead of guessing where its body ends.
 				return end + 1, false
 			case '\\', '\'', '"', '?':
@@ -602,13 +602,12 @@ func shellANSIQuote(source string, start int, delimiter *strings.Builder) (int, 
 					i++
 				}
 			case 'x':
-				braced := i < end && source[i] == '{'
-				if braced {
-					i++
+				if i < end && source[i] == '{' {
+					return end + 1, false
 				}
 				digits := 0
 				value := byte(0)
-				for i < end && (braced || digits < 2) {
+				for i < end && digits < 2 {
 					digit, ok := shellHexDigit(source[i])
 					if !ok {
 						break
@@ -617,33 +616,18 @@ func shellANSIQuote(source string, start int, delimiter *strings.Builder) (int, 
 					i++
 					digits++
 				}
-				if braced && i < end && source[i] == '}' {
-					i++
+				if digits == 0 {
+					return end + 1, false
 				}
-				if digits == 0 && !braced {
-					delimiter.WriteByte('\\')
-				} else {
-					c = value
-				}
-			case 'c':
-				if i < end {
-					if source[i] == '?' || source[i] == '\\' {
-						// Control-? and control-backslash differ across Bash versions.
-						return end + 1, false
-					}
-					c = source[i] & 0x1f
-					i++
-				} else {
-					c = '\\'
-				}
+				c = value
 			default:
-				delimiter.WriteByte('\\')
+				// Bash retains the backslash for unknown escapes; zsh does not.
+				return end + 1, false
 			}
 		}
-		// Shell strings cannot contain NUL. The rest of this quoted segment
-		// vanishes, while subsequent concatenated delimiter parts remain.
+		// Bash truncates at NUL, while zsh can retain it in the delimiter.
 		if c == 0 {
-			return end + 1, true
+			return end + 1, false
 		}
 		// Bash's internal quote markers alter these delimiter bytes on the
 		// baseline. Reject them rather than match a premature body terminator.
@@ -676,6 +660,8 @@ func (doc shellHeredoc) skipBody(source string, i int) (int, bool) {
 	for i < len(source) {
 		matched := 0
 		stripTabs := stripLeadingTabs
+		firstLine := true
+		ambiguousTabs := false
 		for {
 			end := strings.IndexByte(source[i:], '\n')
 			next := len(source)
@@ -697,9 +683,11 @@ func (doc shellHeredoc) skipBody(source string, i int) (int, bool) {
 			if continued {
 				line = line[:len(line)-1]
 			}
-			// Continuations join physical lines before delimiter matching and
-			// <<- tab stripping; only the logical line's leading tabs vanish.
+			// Bash can strip tabs again after an empty continued prefix;
+			// zsh strips only the first physical line. Reject a terminator
+			// relying on that difference, not unrelated continued body text.
 			if stripTabs {
+				ambiguousTabs = ambiguousTabs || !firstLine && strings.HasPrefix(line, "\t")
 				line = strings.TrimLeft(line, "\t")
 				stripTabs = len(line) == 0
 			}
@@ -711,12 +699,13 @@ func (doc shellHeredoc) skipBody(source string, i int) (int, bool) {
 				}
 			}
 			i = next
+			firstLine = false
 			if !continued {
 				break
 			}
 		}
 		if matched == len(doc.delimiter) {
-			return i, true
+			return i, !ambiguousTabs
 		}
 	}
 	return i, false

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -354,5 +355,145 @@ function b() { test('b', () => {}); }
 		if node == nil || node.Status != want.status || node.ParentID != parent || node.Location == nil || node.Location.File != filepath.Join(dir, "shared.test.ts") || node.Location.Line != want.line {
 			t.Fatalf("native shared-suite evidence did not prove exact owner: %+v, want %+v", node, want)
 		}
+	}
+}
+
+func TestRealBunExternalPrefixRootAndSelectedFiles(t *testing.T) {
+	requireBun(t)
+	for _, externalName := range []string{"project-other", "other"} {
+		t.Run(externalName, func(t *testing.T) {
+			base := ownershipProject(t)
+			dir := filepath.Join(base, "project")
+			external := filepath.Join(base, externalName)
+			writeBunFiles(t, dir, map[string]string{
+				"bunfig.toml":   "[test]\nroot = '../" + externalName + "'\n",
+				"local.test.ts": "import {test} from 'bun:test'; test('not in configured root', () => {});\n",
+			})
+			writeBunFiles(t, external, map[string]string{
+				"outside.test.ts":      "import {test} from 'bun:test';\ntest('outside', () => {});\n",
+				"control\x01&.test.ts": "import {test} from 'bun:test';\ntest('outside control', () => {});\n",
+			})
+			a := New()
+			session := engine.New()
+			if err := a.Discover(runContext(t), dir, session.Apply); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Run(runContext(t), dir, adapter.Selection{}, session.Apply); err != nil {
+				t.Fatalf("configured external-root run: %v", err)
+			}
+			if node := session.Get(runtimeID); node != nil {
+				t.Fatalf("external report prefix produced diagnostic: %+v", node)
+			}
+			if summary := session.Summary(); summary.Total != 2 || summary.Passed != 2 || summary.Errored != 0 {
+				t.Fatalf("external root outcomes: %+v", summary)
+			}
+			for name, file := range map[string]string{"outside": "outside.test.ts", "outside control": "control\x01&.test.ts"} {
+				node := named(t, session, name)
+				fileID := "bun:../" + externalName + "/" + file
+				wantFile := filepath.Join(external, file)
+				loc, ok := a.Locate(node.ID)
+				if node.ParentID != fileID || node.Location == nil || node.Location.File != wantFile || !ok || loc.File != wantFile {
+					t.Fatalf("native report prefix changed physical ownership/navigation: node=%+v loc=%+v found=%v", node, loc, ok)
+				}
+				selected := engine.New()
+				if err := a.Run(runContext(t), dir, adapter.Selection{NodeIDs: []string{node.ID}}, selected.Apply); err != nil {
+					t.Fatalf("selected external file: %v", err)
+				}
+				if diagnostic := selected.Get(runtimeID); diagnostic != nil {
+					t.Fatalf("selected external report produced diagnostic: %+v", diagnostic)
+				}
+				if summary := selected.Summary(); summary.Total != 1 || summary.Passed != 1 || summary.Errored != 0 {
+					t.Fatalf("selected external file broadened or lost outcome: %+v", summary)
+				}
+				got := selected.Get(node.ID)
+				if got == nil || got.Status != event.StatusPass || got.ParentID != fileID || got.Location == nil || got.Location.File != wantFile {
+					t.Fatalf("selected external file lost stable source identity: %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestRealBunCompletedSharedUnnamedEvidenceWithLostInspectorTail(t *testing.T) {
+	requireBun(t)
+	dir := ownershipProject(t)
+	writeBunFiles(t, dir, map[string]string{
+		"shared.test.ts": `import {describe,test,expect} from 'bun:test';
+function cases(fail: boolean) {
+  test.concurrent('a', () => { expect(fail).toBe(false); });
+  test.concurrent('b', async () => { await Bun.sleep(50); expect(fail).toBe(false); });
+}
+describe('(unnamed)', () => cases(true));
+describe(() => cases(false));
+`,
+	})
+	captured, data, live := captureReconciliationRun(t, dir)
+	if err := captured.reconcile(data); err != nil {
+		t.Fatal(err)
+	}
+	if summary := live.Summary(); summary.Total != 4 || summary.Passed != 2 || summary.Failed != 2 || summary.Errored != 0 {
+		t.Fatalf("native completed shared-suite capture: %+v", summary)
+	}
+	repaired := engine.New()
+	replay := newRunParser(dir, repaired.Apply)
+	enterFile(t, replay, filepath.Join(dir, "shared.test.ts"))
+	now := time.Unix(100, 0)
+	for _, record := range captured.declarations {
+		found := *record.found
+		if found.URL == "" {
+			found.URL = captured.scripts[found.ScriptID]
+		}
+		message, err := json.Marshal(struct {
+			Method string      `json:"method"`
+			Params foundRecord `json:"params"`
+		}{"TestReporter.found", found})
+		if err != nil {
+			t.Fatal(err)
+		}
+		feed(t, replay, now, string(message))
+	}
+	// Preserve the immediate a results, but lose both delayed b terminals.
+	// They share declaration keys and inspector ancestry; a's completed
+	// statuses must prove the common suite's include/omit choice for b too.
+	completed := make(map[string]event.Event)
+	for _, record := range captured.declarations {
+		if record.kind != event.KindTest {
+			continue
+		}
+		feed(t, replay, now, fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, record.found.ID))
+		if record.found.Name != "a" {
+			continue
+		}
+		result := captured.terminal[record.stableID]
+		if result.Status.Failing() {
+			message, err := json.Marshal(map[string]any{
+				"method": "LifecycleReporter.error",
+				"params": map[string]any{"message": result.Failure.Message},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			feed(t, replay, now, string(message))
+		}
+		feed(t, replay, now.Add(125*time.Millisecond),
+			fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":%q}}`, record.found.ID, result.Status))
+		completed[record.stableID] = replay.terminal[record.stableID]
+	}
+	if err := replay.reconcile(data); err != nil {
+		t.Fatal(err)
+	}
+	for id, node := range collectNodes(live) {
+		got := repaired.Get(id)
+		if got == nil || got.ParentID != node.ParentID || got.Name != node.Name || got.Kind != node.Kind || got.Status != node.Status || !reflect.DeepEqual(got.Location, node.Location) {
+			t.Fatalf("completed shared-suite evidence lost native identity/outcome: captured=%+v repaired=%+v", node, got)
+		}
+	}
+	for id, result := range completed {
+		if !reflect.DeepEqual(replay.terminal[id], result) {
+			t.Fatalf("completed a detail/duration changed: before=%+v after=%+v", result, replay.terminal[id])
+		}
+	}
+	if summary := repaired.Summary(); summary.Total != 4 || summary.Passed != 2 || summary.Failed != 2 || summary.Errored != 0 || replay.running() || replay.unresolved() {
+		t.Fatalf("completed shared-suite evidence did not recover b outcomes: %+v", summary)
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"math"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -266,47 +265,52 @@ func (p *runParser) reconcile(data []byte) error {
 	// sibling can disambiguate otherwise identical helper declarations.
 	constraints := make(map[*testRecord]int8)
 	paths := &junitPathConstraints{index: index, cache: make(map[junitPathPattern][]int)}
-	for {
-		changed := false
-		for key, group := range reported {
-			assignment, err := newJUnitAssignment(key, group, live[key], ancestry, constraints, paths, p.terminal, activeByStable, false)
-			if err != nil {
-				return err
-			}
-			for j, class := range assignment.records {
-				possible, omitted := assignment.possible(j)
-				if omitted {
-					continue
+	// Settle structural evidence first, including uniquely identified result
+	// corrections. Then propagate feasible completed-status ancestry across
+	// declaration keys before assigning any missing outcomes.
+	for _, outcomes := range []bool{false, true} {
+		for {
+			changed := false
+			for key, group := range reported {
+				assignment, err := newJUnitAssignment(key, group, live[key], ancestry, constraints, paths, p.terminal, activeByStable, outcomes)
+				if err != nil {
+					return err
 				}
-				for _, record := range class.records {
-					lineage := ancestry[record]
-					pattern := paths.pattern(lineage, constraints)
-					for position, scope := range lineage.scopes {
-						if scope.found.Name != "(unnamed)" || constraints[scope] != 0 {
-							continue
-						}
-						bit := uint64(1) << position
-						keep, drop := pattern, pattern
-						keep.keep |= bit
-						drop.drop |= bit
-						canKeep := intersectsJUnitPaths(paths.matching(keep), possible)
-						canDrop := intersectsJUnitPaths(paths.matching(drop), possible)
-						if !canKeep && !canDrop {
-							return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: conflicting suite ancestry", key.name, key.file)
-						}
-						if canKeep != canDrop {
-							constraints[scope] = -1
-							if canKeep {
-								constraints[scope] = 1
+				for j, class := range assignment.records {
+					possible, omitted := assignment.possible(j)
+					if omitted {
+						continue
+					}
+					for _, record := range class.records {
+						lineage := ancestry[record]
+						pattern := paths.pattern(lineage, constraints)
+						for position, scope := range lineage.scopes {
+							if scope.found.Name != "(unnamed)" || constraints[scope] != 0 {
+								continue
 							}
-							changed = true
+							bit := uint64(1) << position
+							keep, drop := pattern, pattern
+							keep.keep |= bit
+							drop.drop |= bit
+							canKeep := intersectsJUnitPaths(paths.matching(keep), possible)
+							canDrop := intersectsJUnitPaths(paths.matching(drop), possible)
+							if !canKeep && !canDrop {
+								return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: conflicting suite ancestry", key.name, key.file)
+							}
+							if canKeep != canDrop {
+								constraints[scope] = -1
+								if canKeep {
+									constraints[scope] = 1
+								}
+								changed = true
+							}
 						}
 					}
 				}
 			}
-		}
-		if !changed {
-			break
+			if !changed {
+				break
+			}
 		}
 	}
 	for key, group := range reported {
@@ -466,12 +470,11 @@ func (p *runParser) nativeJUnitFile(file string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	rel, err := filepath.Rel(root, file)
-	if err != nil {
-		return "", err
-	}
-	if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		file = rel
+	// Bun strips the working-directory string prefix, even when it ends in
+	// the middle of a sibling directory's name (project-other -> -other).
+	// This is only a report comparison key; live ownership stays physical.
+	if strings.HasPrefix(file, root) {
+		file = strings.TrimPrefix(strings.TrimPrefix(file, root), "/")
 	}
 	return junitFileIdentity(p.root, nativeJUnitName(file))
 }

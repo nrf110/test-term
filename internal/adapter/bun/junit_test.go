@@ -775,6 +775,146 @@ func TestReconcileAnonymousAndExplicitUnnamedParents(t *testing.T) {
 	}
 }
 
+func TestReconcileCompletedSiblingEvidenceAcrossDeclarationKeys(t *testing.T) {
+	for _, scenario := range []struct {
+		name                           string
+		completed                      int
+		omitSecondB, startB, wantError bool
+	}{
+		{name: "both-a-completed", completed: 3, startB: true},
+		{name: "first-a-completed", completed: 1, startB: true},
+		{name: "second-a-completed", completed: 2, startB: true},
+		{name: "no-completed-evidence", startB: true, wantError: true},
+		{name: "focused-b-omission", completed: 3, omitSecondB: true},
+		{name: "executed-b-cannot-be-omitted", completed: 3, omitSecondB: true, startB: true, wantError: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session := engine.New()
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+			enterFile(t, p, "/PROJECT/shared.test.ts")
+			now := time.Unix(100, 0)
+			feed(t, p, now,
+				`{"method":"TestReporter.found","params":{"id":1,"type":"describe","name":"(unnamed)","url":"/PROJECT/shared.test.ts","line":3}}`,
+				`{"method":"TestReporter.found","params":{"id":2,"type":"describe","name":"(unnamed)","url":"/PROJECT/shared.test.ts","line":4}}`,
+				`{"method":"TestReporter.found","params":{"id":3,"parentId":1,"name":"a","url":"/PROJECT/shared.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":4,"parentId":1,"name":"b","url":"/PROJECT/shared.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":5,"parentId":2,"name":"a","url":"/PROJECT/shared.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":6,"parentId":2,"name":"b","url":"/PROJECT/shared.test.ts","line":2}}`,
+				`{"method":"TestReporter.start","params":{"id":3}}`)
+			if scenario.completed&1 != 0 {
+				feed(t, p, now, `{"method":"LifecycleReporter.error","params":{"message":"original live a failure"}}`)
+				feed(t, p, now.Add(125*time.Millisecond), `{"method":"TestReporter.end","params":{"id":3,"status":"fail"}}`)
+			}
+			if scenario.startB {
+				feed(t, p, now, `{"method":"TestReporter.start","params":{"id":4}}`)
+			}
+			feed(t, p, now, `{"method":"TestReporter.start","params":{"id":5}}`)
+			if scenario.completed&2 != 0 {
+				feed(t, p, now.Add(250*time.Millisecond), `{"method":"TestReporter.end","params":{"id":5,"status":"pass"}}`)
+			}
+			if scenario.startB {
+				feed(t, p, now, `{"method":"TestReporter.start","params":{"id":6}}`)
+			}
+			rootB := `<testcase name="b" line="2" time="0.500"/>`
+			if scenario.omitSecondB {
+				rootB = ""
+			}
+			report := `<testsuites><testsuite file="shared.test.ts"><testsuite name="(unnamed)"><testcase name="a" line="2"><failure type="AssertionError"/></testcase><testcase name="b" line="2" time="0.375"><failure message="recovered b failure"/></testcase></testsuite><testcase name="a" line="2"/>` + rootB + `</testsuite></testsuites>`
+			before := len(rec.events)
+			err := p.reconcile([]byte(report))
+			if scenario.wantError {
+				if err == nil || !strings.Contains(err.Error(), "Bun JUnit") {
+					t.Fatalf("accepted unproven outcomes or an executed omission: %v", err)
+				}
+				if len(rec.events) != before {
+					t.Fatalf("rejected reconciliation changed live results: %+v", rec.events[before:])
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, suiteLine := range []int{3, 4} {
+				parent := childIdentity("bun:shared.test.ts", "suite", "(unnamed)", suiteLine, 1)
+				aID := childIdentity(parent, "test", "a", 2, 1)
+				bID := childIdentity(parent, "test", "b", 2, 1)
+				a, b := session.Get(aID), session.Get(bID)
+				wantA, wantB := event.StatusFail, event.StatusFail
+				if i == 1 {
+					wantA, wantB = event.StatusPass, event.StatusPass
+					if scenario.omitSecondB {
+						wantB = event.StatusSkip
+					}
+				}
+				if a == nil || b == nil || a.Status != wantA || b.Status != wantB || a.ParentID != parent || b.ParentID != parent {
+					t.Fatalf("shared completed evidence assigned wrong parent/outcome: a=%+v b=%+v", a, b)
+				}
+				if scenario.completed&(1<<i) != 0 {
+					if a.DurationMs != int64((i+1)*125) {
+						t.Fatalf("completed a duration changed: %+v", a)
+					}
+					if i == 0 && (a.Failure == nil || a.Failure.Message != "original live a failure") {
+						t.Fatalf("completed a detail changed: %+v", a.Failure)
+					}
+					finishes := 0
+					for _, e := range rec.events {
+						if e.Type == event.TypeNodeFinished && e.NodeID == aID {
+							finishes++
+						}
+					}
+					if finishes != 1 {
+						t.Fatalf("completed a received %d terminals", finishes)
+					}
+				}
+				if i == 0 && (b.Failure == nil || b.Failure.Message != "recovered b failure" || b.DurationMs != 375) {
+					t.Fatalf("missing b failure was not repaired: %+v", b)
+				}
+			}
+			if p.running() || p.unresolved() {
+				t.Fatalf("shared completed evidence left unfinished records")
+			}
+		})
+	}
+}
+
+func TestReconcileNativeExternalFilePrefixes(t *testing.T) {
+	for _, scenario := range []struct {
+		name, file, attr, fileID string
+	}{
+		{"inside-root", "/PROJECT/inside.test.ts", "inside.test.ts", "bun:inside.test.ts"},
+		{"sibling-prefix", "/PROJECT-other/outside.test.ts", "-other/outside.test.ts", "bun:../PROJECT-other/outside.test.ts"},
+		{"ordinary-outside", "/OTHER/outside.test.ts", "/OTHER/outside.test.ts", "bun:../OTHER/outside.test.ts"},
+		{"sibling-control", "/PROJECT-other/x\x01&.test.ts", "&#1;-other/x\x01&amp;.test.ts", "bun:../PROJECT-other/x\x01&.test.ts"},
+		{"outside-control", "/OTHER/x\x01&.test.ts", "&#1;/OTHER/x\x01&amp;.test.ts", "bun:../OTHER/x\x01&.test.ts"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, scenario.file)
+			message, err := json.Marshal(map[string]any{
+				"method": "TestReporter.found",
+				"params": map[string]any{"id": 1, "name": "native", "url": scenario.file, "line": 2},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			feed(t, p, time.Unix(100, 0), string(message))
+			report := `<testsuites><testsuite file="` + scenario.attr + `"><testcase name="native" line="2"/></testsuite></testsuites>`
+			if err := p.reconcile([]byte(report)); err != nil {
+				t.Fatal(err)
+			}
+			node := session.Get(childIdentity(scenario.fileID, "test", "native", 2, 1))
+			if node == nil || node.Status != event.StatusPass || node.ParentID != scenario.fileID || node.Location == nil || node.Location.File != scenario.file {
+				t.Fatalf("report serialization changed physical identity: %+v", node)
+			}
+			if p.hadDiagnostic || p.running() || p.unresolved() {
+				t.Fatalf("native external report left unresolved state")
+			}
+		})
+	}
+}
+
 func TestReconcileEquivalentAncestriesAtNativeScale(t *testing.T) {
 	for _, scenario := range []struct {
 		complete, constrained bool

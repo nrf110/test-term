@@ -55,14 +55,25 @@ func (a *Adapter) Detect(dir string) (adapter.Detection, bool) {
 		return adapter.Detection{}, false
 	}
 	root := abs
-	for candidate := abs; ; candidate = filepath.Dir(candidate) {
+	for candidate, physical := abs, ""; ; {
 		if projectMarker(candidate, "package.json") || projectMarker(candidate, "bunfig.toml") {
 			root = candidate
 			break
 		}
-		if filepath.Dir(candidate) == candidate {
+		if physical == "" {
+			physical = identityPath(candidate)
+		}
+		physicalParent := filepath.Dir(physical)
+		if physicalParent == physical {
 			break
 		}
+		// Retain the supplied spelling when its lexical parent is also the
+		// filesystem parent; a symlink or link/.. can make them differ.
+		parent := filepath.Dir(candidate)
+		if identityPath(parent) != physicalParent {
+			parent = physicalParent
+		}
+		candidate, physical = parent, physicalParent
 	}
 	if packageRunsBunTests(root) {
 		return adapter.Detection{RootDir: root}, true
@@ -87,7 +98,7 @@ func (a *Adapter) Detect(dir string) (adapter.Detection, bool) {
 }
 
 func projectMarker(dir, name string) bool {
-	return checkProjectMarker(filepath.Join(dir, name)) == nil
+	return checkProjectMarker(joinPath(dir, name)) == nil
 }
 
 func checkProjectMarker(path string) error {
@@ -102,7 +113,7 @@ func checkProjectMarker(path string) error {
 }
 
 func packageRunsBunTests(root string) bool {
-	path := filepath.Join(root, "package.json")
+	path := joinPath(root, "package.json")
 	if checkProjectMarker(path) != nil {
 		return false
 	}
@@ -139,7 +150,7 @@ func readTestConfig(root string) (bunConfig, error) {
 	var config bunConfig
 	// Struct decoding is case-insensitive, unlike Bun's exact test/root keys.
 	var document map[string]any
-	path := filepath.Join(root, "bunfig.toml")
+	path := joinPath(root, "bunfig.toml")
 	err := checkProjectMarker(path)
 	if err == nil {
 		_, err = toml.DecodeFile(path, &document)

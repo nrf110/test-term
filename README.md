@@ -103,15 +103,16 @@ components. Backslash-newline continuations preserve expansion openers and logic
 comment boundaries, and can join `&&` and `||` command prefixes. Continued `<<`
 operators inside opaque command scopes conservatively provide no script evidence.
 Arithmetic expansions distinguish shifts from heredocs. Function bodies stay opaque,
-including compound-prefixed definitions and hyphenated names; unsupported compound
-function bodies and command substitutions (including `case` statements) provide no
-script evidence.
+including dotted/hyphenated names and definitions after negation, `time`, or grouping
+prefixes; unsupported compound function bodies and command substitutions (including
+`case` statements) provide no script evidence.
 Carriage returns remain literal shell-word bytes, not separators. Backtick-shaped
-heredoc delimiters remain literal. ANSI-C delimiter escapes shared by Bash 3.2 and
-newer are decoded; locale-translated delimiters, ambiguous SOH/DEL bytes, and
-version-dependent Unicode or control-escape forms provide no script evidence.
+heredoc delimiters remain literal. ANSI-C delimiter escapes are decoded only when
+Bash 3.2 and zsh agree; locale-translated delimiters, ambiguous SOH/DEL bytes, and
+shell-dependent escape forms conservatively provide no script evidence.
 Quoted SOH/DEL delimiters remain unsupported regardless of quote style.
-Tab-prefixed `<<-` delimiters and terminal ANSI-C `\c` escapes follow native matching.
+Tab-stripped heredocs retain unambiguous continuation boundaries; shell-dependent
+continued terminators provide no script evidence.
 Double-quoted parameter defaults retain their enclosing quote context, including
 zsh's literal apostrophes; nested command substitutions have independent quoting.
 Executable JSX expressions, constrained and `const` TSX generic arrows (including
@@ -123,18 +124,19 @@ types), BOM-prefixed imports, escaped module specifiers, quoted namespace export
 and generic dynamic import options are recognized using the source file's lexical
 mode. Bun-accepted legacy escapes are recognized in strict and module sources as
 well as CommonJS.
-Literal module arguments may also use balanced parentheses and erased assertions.
-JSX qualified names and self-closing tags accept native tag trivia without
-exposing literal child text as executable evidence.
+Literal module arguments may also use balanced parentheses and erased assertions,
+including complete template-literal types. JSX qualified names, self-closing tags,
+and closing tags accept native trivia without exposing literal child text as code.
 JSX and template expression containers preserve argument boundaries. Type-argument
 and erased-assertion lookahead is shared across call matching instead of repeatedly
 scanning comparison suffixes. Runtime calls (including computed and grouped callees),
-conditionals, and runtime-only operators cannot masquerade as type arguments;
+conditionals, runtime-only operators, and regexp literals cannot masquerade as type arguments;
 instantiation expressions preserve `instanceof`, XOR, template-tag, `<=`, and `<<`
 continuations. Direct `require` calls may include Bun's ignored extra arguments;
 dynamic imports retain their own argument boundaries. Conditional assertions and
 defaulted generic function assertions preserve executable module calls.
-Member-decorator expressions remain executable evidence.
+Member-decorator expressions remain executable evidence, while decorated generator
+bodies retain generator context.
 Regular expressions remain distinct from division after ASI declarations,
 TypeScript aliases and variable annotations, generic interface/class declarations,
 decorated or modified class declarations, typed function/method bodies (including
@@ -144,7 +146,8 @@ restricted statements (including generator `yield`), prefix updates, superclass
 arrays, `for await` loops, class static blocks, conditionals, catch blocks, and member
 calls, including private members. Parameter defaults, template interpolations,
 private/computed async methods, and generic/typed arrows preserve function context.
-Concise arrows and standalone blocks honor ASI. Contextual `of`, `yield`, and
+Concise arrows and standalone blocks honor ASI, including punctuation-led statements;
+conditional colons restore enclosing arrow scopes. Contextual `of`, `yield`, and
 `await`, decimal conditionals, optional TypeScript members, multi-binding annotations,
 assertion types, and `extends` operands preserve regexp/division context. Standalone
 `namespace` and `module` identifiers do not introduce declarations. Unicode line endings, JSX delimiter trivia,
@@ -159,8 +162,9 @@ from the physical project directory, including projects opened through symlinks;
 missing or dangling configured roots produce discovery errors. A matching test
 file can itself be the configured root. macOS case aliases resolve to the same
 physical identities and source locations. Existing symlink prefixes resolve before
-parent (`..`) components are collapsed, including mapped sources that do not exist
-on disk and configured roots. File IDs escape `%`
+parent (`..`) components are collapsed, including project marker lookups, nearest
+project boundaries, mapped sources that do not exist on disk, and configured roots.
+File IDs escape `%`
 and `:` without changing displayed filenames, keeping raw paths distinct from
 generated suite/test IDs. Symlink entrypoints retain their runnable filenames for
 selected reruns, independently of their canonical source locations.
@@ -194,8 +198,9 @@ duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
 Duplicates under disjoint report ancestries reconcile independently. Overlapping
 candidates use capacitated ancestry/outcome classes instead of per-case dense graphs.
-Shared anonymous-suite constraints propagate across sibling declaration groups;
-genuinely ambiguous identities or outcomes remain reporting errors.
+Shared anonymous-suite constraints propagate across sibling declaration groups using
+structural and completed-outcome evidence; genuinely ambiguous identities or
+outcomes remain reporting errors.
 Anonymous describes and nesting beyond the native report's 64-scope ancestry
 window retain their full live hierarchy during reconciliation.
 Ancestry components remain distinct even when suite names contain NUL characters.
@@ -207,6 +212,9 @@ Control-bearing entrypoint paths are matched against their native XML
 representation without changing runnable file identities or source locations.
 JUnit file attributes remain raw filesystem paths: literal `file:/` names and
 percent-bearing filenames are not URL-decoded.
+Bun's working-directory string-prefix stripping, including external sibling paths,
+is reproduced only for report comparison; physical ownership and source locations
+remain unchanged.
 A passive JSC loader observer installed through the inspector identifies the
 native entrypoint before evaluation. It covers cached helpers, direct `Bun.jest`
 calls, and extensionless paths that bypass Bun's plugin dispatch.

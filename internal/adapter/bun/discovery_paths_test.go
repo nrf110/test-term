@@ -171,3 +171,92 @@ func TestRealBunSymlinkParentSourceURL(t *testing.T) {
 		}
 	}
 }
+
+func TestBunProjectMarkersPreserveSymlinkParents(t *testing.T) {
+	cases := []struct {
+		name         string
+		files        map[string]string
+		detected     bool
+		suppliedRoot bool
+		discover     bool
+	}{
+		{
+			name: "configuration",
+			files: map[string]string{
+				"base/actual/bunfig.toml":          "[test]\nroot = 'tests'\n",
+				"base/actual/tests/wanted.test.ts": "import {test} from 'bun:test'; test('wanted',()=>{});",
+				"base/actual/other.test.ts":        "import {test} from 'bun:test'; test('unwanted',()=>{});",
+			},
+			detected: true, suppliedRoot: true, discover: true,
+		},
+		{
+			name: "package",
+			files: map[string]string{
+				"base/actual/package.json": bunScriptPackage(t, "bun test"),
+			},
+			detected: true, suppliedRoot: true,
+		},
+		{
+			name: "nearest non-native boundary",
+			files: map[string]string{
+				"base/actual/package.json": "{}",
+				"package.json":             bunScriptPackage(t, "bun test"),
+			},
+		},
+		{
+			name: "do not visit the symlink target child",
+			files: map[string]string{
+				"base/actual/dir/package.json": bunScriptPackage(t, "bun test"),
+			},
+		},
+		{
+			name: "physical ancestor",
+			files: map[string]string{
+				"base/actual/dir/package.json": "{}",
+				"package.json":                 bunScriptPackage(t, "bun test"),
+			},
+			detected: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := canonicalPath(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeBunFiles(t, root, map[string]string{
+				"package.json":         "{}",
+				"base/actual/dir/keep": "",
+			})
+			writeBunFiles(t, root, tc.files)
+			if err := os.Symlink("actual/dir", filepath.Join(root, "base", "link")); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(root)
+			absolute := joinPath(root, "base/link/..")
+			for _, supplied := range []string{absolute, "base/link/.."} {
+				a := New()
+				detection, detected := a.Detect(supplied)
+				wantRoot := root
+				if tc.suppliedRoot {
+					wantRoot = absolute
+				}
+				if detected != tc.detected || detected && detection.RootDir != wantRoot {
+					t.Fatalf("Detect(%q) = %+v, %v; want root %q, detected=%v", supplied, detection, detected, wantRoot, tc.detected)
+				}
+				if !tc.discover {
+					continue
+				}
+				var nodes []event.Event
+				if err := a.Discover(context.Background(), supplied, func(e event.Event) { nodes = append(nodes, e) }); err != nil {
+					t.Fatal(err)
+				}
+				wantFile := filepath.Join(root, "base", "actual", "tests", "wanted.test.ts")
+				if len(nodes) != 1 || nodes[0].NodeID != "bun:tests/wanted.test.ts" || nodes[0].NodeKind != event.KindFile ||
+					nodes[0].Location == nil || nodes[0].Location.File != wantFile {
+					t.Fatalf("Discover(%q) ignored the physical project's test.root: %+v", supplied, nodes)
+				}
+			}
+		})
+	}
+}
