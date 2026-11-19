@@ -8,15 +8,17 @@ import (
 )
 
 type evidenceToken struct {
-	kind       byte // identifier, string, number, template boundary, punctuation, or opaque literal
-	text       string
-	control    bool
-	lineBefore bool
-	property   bool
-	operand    bool // an operand may start here, before this token
-	async      bool // async parameter list or arrow, for its following body
-	shift      bool // first angle of a split runtime << operator
-	template   int  // token width of a complete template, including its final boundary
+	kind          byte // identifier, string, number, template boundary, punctuation, or opaque literal
+	text          string
+	control       bool
+	lineBefore    bool
+	property      bool
+	operand       bool // an operand may start here, before this token
+	async         bool // async parameter list or arrow, for its following body
+	shift         bool // first angle of a split runtime << operator
+	template      int  // token width of a complete template, including its final boundary
+	interpolation bool // opening punctuation for a template's expression/type
+	functionBody  bool // declared function/method implementation, not a type literal
 }
 
 // importsBunTests works on lexical tokens, so comments can separate tokens but
@@ -315,6 +317,9 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 			if token.kind == 'x' {
 				invalid++ // opaque runtime literals, including regular expressions
 			}
+			if token.kind == 't' && evidenceRuntimeTypeTag(tokens, i) {
+				invalid++
+			}
 			if token.kind == 'i' && !token.property {
 				mappedKey := token.text == "in" && len(stack) >= 2 && stack[len(stack)-1].text == "[" && stack[len(stack)-2].text == "{"
 				if token.text == "extends" && len(stack) > 0 {
@@ -338,6 +343,9 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 			// Calls are expressions, unlike grouped types, function type
 			// parameters, and the import() form of a type query.
 			if token.text == "(" && evidenceRuntimeTypeCall(tokens, i) {
+				invalid++
+			}
+			if token.text == "{" && token.functionBody {
 				invalid++
 			}
 			if hasAssertions || types.arguments != nil {
@@ -428,7 +436,7 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 		next := i + 1
 		allowed := token.kind == 'i' && token.text != "as" && token.text != "satisfies" && token.text != "instanceof" && token.text != "in" ||
 			token.kind == 's' || token.kind == 'n'
-		if token.kind == 't' && token.template > 0 {
+		if token.kind == 't' && token.template > 0 && !evidenceRuntimeTypeTag(tokens, i) {
 			next, allowed = i+token.template, true
 		}
 		if token.kind == 'p' {
@@ -494,6 +502,24 @@ func evidenceRuntimeTypeCall(tokens []evidenceToken, i int) bool {
 	return true
 }
 
+// A template can stand alone as a literal type, but cannot be applied to a
+// preceding type. Adjacent expression endings instead make it a runtime tag.
+func evidenceRuntimeTypeTag(tokens []evidenceToken, i int) bool {
+	if i == 0 {
+		return false
+	}
+	previous := tokens[i-1]
+	if previous.kind == 'i' {
+		switch previous.text {
+		case "as", "satisfies", "keyof", "readonly", "extends", "infer", "is":
+			return false
+		}
+		return true
+	}
+	return previous.kind == 's' || previous.kind == 'n' || previous.kind == 'b' ||
+		previous.text == ")" || previous.text == "]" || previous.text == "}" || previous.text == ">"
+}
+
 // Contextual names are valid types on their own. Unary expression operands
 // cannot follow them in a type; type operators and delimiters still can.
 func evidenceRuntimeTypeOperand(tokens []evidenceToken, i int) bool {
@@ -516,6 +542,9 @@ func evidenceRuntimeTypeOperand(tokens []evidenceToken, i int) bool {
 func evidenceNegativeType(tokens []evidenceToken, i int) bool {
 	if i == 0 || i+1 >= len(tokens) || tokens[i+1].kind != 'n' {
 		return false
+	}
+	if tokens[i-1].interpolation {
+		return true
 	}
 	switch tokens[i-1].text {
 	case "<", ",", "|", "&", "(", "[", ":", "=", "?", "=>", "extends", "in", "as", "satisfies":
@@ -950,11 +979,13 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				}
 			}
 		}
-		if lineBefore && !canStartRegexp && (c == '!' && !strings.HasPrefix(source[i:], "!=") || c == '~' ||
+		literalStart := c == '\'' || c == '"' || c >= '0' && c <= '9' ||
+			c == '.' && i+1 < len(source) && source[i+1] >= '0' && source[i+1] <= '9'
+		if lineBefore && !canStartRegexp && (literalStart || c == '!' && !strings.HasPrefix(source[i:], "!=") || c == '~' ||
 			strings.HasPrefix(source[i:], "++") || strings.HasPrefix(source[i:], "--")) {
-			// These prefix operators cannot continue a completed concise body
-			// across a line terminator. Unlike division, calls, tagged templates,
-			// and binary operators, they start a new statement after ASI.
+			// Literals and these prefix operators cannot continue a completed
+			// concise body across a line terminator. Division, calls, tagged
+			// templates, and binary operators can still continue its expression.
 			for len(arrows) > 0 {
 				top := arrows[len(arrows)-1]
 				if top.braceDepth != len(braces) || top.parenDepth != len(parens) || top.bracketDepth != bracketDepth {
@@ -982,7 +1013,11 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 		lineBefore = false
 		switch {
 		case c == '`':
+			open := len(tokens)
 			tokens, i, _ = scanEvidenceTemplate(source, i, evidenceCurrentMode(mode, braces, parens, arrows), tokens)
+			if evidenceRuntimeTypeTag(tokens, open) {
+				instantiationInvalid++
+			}
 			token.kind = 'b' // template boundary, unlike opaque runtime literals
 			canStartRegexp = false
 			statementExpected = false
@@ -1097,7 +1132,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			}
 			if token.lineBefore && !canStartRegexp && statementLevel {
 				switch token.text {
-				case "function", "class", "async", "export", "const", "let", "var", "if", "while", "for", "switch", "try":
+				case "function", "class", "async", "export", "const", "let", "var", "if", "while", "for", "switch", "try", "return", "debugger", "break", "continue":
 					statementExpected = true
 				}
 				if mode.typescript && (token.text == "interface" || token.text == "enum" || token.text == "namespace" || token.text == "module" || token.text == "declare" || token.text == "abstract") {
@@ -1390,6 +1425,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					paren.generator = braces[len(braces)-1].methodGenerator
 					paren.async = braces[len(braces)-1].methodAsync
 					braces[len(braces)-1].methodGenerator = false
+					braces[len(braces)-1].methodAsync = false
 					braces[len(braces)-1].memberHead = false
 					braces[len(braces)-1].methodHead = false
 				}
@@ -1471,6 +1507,10 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				if brace.functionBody {
 					scopeOrder++
 					brace.scopeOrder = scopeOrder
+				}
+				token.functionBody = functionBody
+				if functionBody {
+					instantiationInvalid++
 				}
 				brace.parenDepth = len(parens)
 				brace.bracketDepth = bracketDepth
@@ -1945,7 +1985,7 @@ func scanEvidenceTemplate(source string, i int, mode evidenceMode, tokens []evid
 				expression, consumed, closed := scanModuleEvidence(source[i+2:], mode, true)
 				// Keep interpolation punctuation nested for import() options,
 				// while retaining executable references within the expression.
-				tokens = append(tokens, evidenceToken{kind: 'p', text: "{"})
+				tokens = append(tokens, evidenceToken{kind: 'p', text: "{", interpolation: true})
 				tokens = append(tokens, expression...)
 				tokens = append(tokens, evidenceToken{kind: 'p', text: "}"}, evidenceToken{kind: 'b'})
 				i += consumed + 2

@@ -6,11 +6,12 @@ import (
 )
 
 func TestDetectBunShellOpaqueInput(t *testing.T) {
-	cases := []struct {
+	type scriptCase struct {
 		name    string
 		command string
 		want    bool
-	}{
+	}
+	cases := []scriptCase{
 		{
 			name:    "uninvoked function statements are opaque",
 			command: `prepare() { printf ready; bun test; }; vitest --run`,
@@ -94,6 +95,15 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			command: `function prepare.tests { :; bun test; }; vitest --run`,
 		},
 		{
+			name:    "nonidentifier keyword function body is opaque",
+			command: `function prepare:tests { :; bun test; }; vitest --run`,
+		},
+		{
+			name:    "literal command after nonidentifier keyword function",
+			command: `function prepare:tests { :; bun test; }; bun test`,
+			want:    true,
+		},
+		{
 			name:    "dotted function name does not allow assignment prefix",
 			command: `TEST.MODE=native bun test`,
 		},
@@ -114,6 +124,28 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			name:    "literal command after timed function",
 			command: `time prepare() { :; bun test; }; bun test`,
 			want:    true,
+		},
+		{
+			name:    "portable timed function body is opaque",
+			command: `time -p prepare() { :; bun test; }; vitest --run`,
+		},
+		{
+			name:    "literal command after portable timed function",
+			command: `time -p prepare() { :; bun test; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "combined portable time and negation keep function opaque",
+			command: `{ time -p ! prepare:tests() { :; bun test; }; }; vitest --run`,
+		},
+		{
+			name:    "literal command after combined portable timed function",
+			command: `{ time -p ! prepare:tests() { :; bun test; }; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "portable time does not broaden literal command prefix",
+			command: `time -p bun test`,
 		},
 		{
 			name:    "grouped function body is opaque",
@@ -321,6 +353,20 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 		{
 			name:    "literal command after backtick substitution",
 			command: "echo `printf '%s' 'Use npm test; bun test is unsupported'` || bun test",
+			want:    true,
+		},
+		{
+			name:    "ANSI spelling cannot swallow native backtick terminator",
+			command: "printf \"%s\\n\" `printf \"%s\" \"$'\"`; printf '%s\\n' 'hello`; bun test; # end'",
+		},
+		{
+			name:    "literal command after backtick and quoted ANSI spelling",
+			command: "printf \"%s\\n\" `printf \"%s\" \"$'\"`; printf '%s\\n' 'hello`; bun test; # end'; bun test",
+			want:    true,
+		},
+		{
+			name:    "literal command after backtick containing ANSI quote",
+			command: "printf '%s\\n' `printf '%s' $'hello'`; bun test",
 			want:    true,
 		},
 		{
@@ -1293,6 +1339,29 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			name:    "redirection is not a supported command prefix",
 			command: "<input bun test",
 		},
+	}
+	// Direct function headers use shell-word grammar, not assignment-name
+	// grammar. Exercise both their opaque scopes and real following commands.
+	for _, name := range []string{"prepare:tests", "123prepare", "prepare+tests", "@prepare", "-prepare"} {
+		cases = append(cases,
+			scriptCase{
+				name:    "nonidentifier function body " + name,
+				command: name + `() { :; bun test; }; vitest --run`,
+			},
+			scriptCase{
+				name:    "literal command after nonidentifier function " + name,
+				command: name + `() { :; bun test; }; bun test`,
+				want:    true,
+			},
+			scriptCase{
+				name:    "unsupported compound function body " + name,
+				command: name + `() if true; then :; bun test; fi; vitest --run`,
+			},
+			scriptCase{
+				name:    "nonidentifier assignment remains invalid " + name,
+				command: name + `=native bun test`,
+			},
+		)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

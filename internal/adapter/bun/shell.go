@@ -91,7 +91,9 @@ func runsBunTests(source string) bool {
 		if !ok {
 			return false
 		}
-		if shellFunctionPrefix(words) && (word == "function" || shellFunctionName(word)) {
+		if shellFunctionPrefix(words) {
+			// A shell word followed by () is a definition header, even when
+			// its name is not a portable identifier. Its body is never evidence.
 			end, definition, ok := shellFunctionDefinition(source, end, word == "function")
 			if !ok {
 				return false
@@ -194,25 +196,17 @@ func shellWord(source string, i int) (string, int, bool) {
 	return word.String(), i, quote == 0
 }
 
-// Function names may contain dots and hyphens; assignment names remain strict.
-func shellFunctionName(word string) bool {
-	if word == "" {
-		return false
-	}
-	for i := range len(word) {
-		if !(word[i] >= 'a' && word[i] <= 'z' || word[i] >= 'A' && word[i] <= 'Z' || word[i] == '_' || word[i] == '.' || i > 0 && (word[i] >= '0' && word[i] <= '9' || word[i] == '-')) {
-			return false
-		}
-	}
-	return true
-}
-
 // These reserved words introduce another command without a separator. Retain
 // them for literal command matching while recognizing a following definition.
 func shellFunctionPrefix(words []string) bool {
-	for _, word := range words {
+	for i := 0; i < len(words); i++ {
+		word := words[i]
 		switch word {
-		case "if", "then", "elif", "else", "while", "until", "do", "!", "time", "{":
+		case "time":
+			if i+1 < len(words) && words[i+1] == "-p" {
+				i++
+			}
+		case "if", "then", "elif", "else", "while", "until", "do", "!", "{":
 		default:
 			return false
 		}
@@ -239,7 +233,7 @@ func shellFunctionDefinition(source string, i int, keyword bool) (int, bool, boo
 	i = skipSpace(i)
 	if keyword {
 		name, end, ok := shellWord(source, i)
-		if !ok || !shellFunctionName(name) {
+		if !ok || name == "" {
 			return end, true, false
 		}
 		i = skipSpace(end)
@@ -341,18 +335,6 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 	for i < len(source) {
 		c := source[i]
 		next := shellContinuationEnd(source, i+1)
-		if quote == 0 && !doubleQuoted && c == '$' {
-			if next < len(source) && source[next] == '\'' {
-				end, ok := shellANSIQuote(source, next+1, nil)
-				if !ok {
-					return end, false
-				}
-				wordBoundary = false
-				commandStart = false
-				i = end
-				continue
-			}
-		}
 		if c == '\\' && quote != '\'' {
 			if i+1 == len(source) {
 				return i, false
@@ -364,12 +346,26 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 			i += 2
 			continue
 		}
+		// Backticks terminate before parsing the inner command's quotes,
+		// including $' spellings. Other scopes retain their own quote state.
 		if close == '`' {
 			if c == '`' {
 				return i + 1, true
 			}
 			i++
 			continue
+		}
+		if quote == 0 && !doubleQuoted && c == '$' {
+			if next < len(source) && source[next] == '\'' {
+				end, ok := shellANSIQuote(source, next+1, nil)
+				if !ok {
+					return end, false
+				}
+				wordBoundary = false
+				commandStart = false
+				i = end
+				continue
+			}
 		}
 		if quote == 0 && c == close {
 			if scope != shellFunction || wordBoundary && shellTokenEnd(source, i+1) {

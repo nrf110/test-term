@@ -497,3 +497,57 @@ describe(() => cases(false));
 		t.Fatalf("completed shared-suite evidence did not recover b outcomes: %+v", summary)
 	}
 }
+
+func TestRealBunSharedSuiteCountEvidenceWithLostInspectorTail(t *testing.T) {
+	requireBun(t)
+	dir := ownershipProject(t)
+	writeBunFiles(t, dir, map[string]string{
+		"counts.test.ts": `import {describe,test} from 'bun:test';
+function register(n, fail) { for(let i=0;i<n;i++) test('same',()=>{if(fail)throw new Error('one failure');}); }
+describe(()=>register(2,false));
+describe('(unnamed)',()=>register(1,true));
+`,
+	})
+	captured, data, live := captureReconciliationRun(t, dir)
+	if err := captured.reconcile(data); err != nil {
+		t.Fatal(err)
+	}
+	if summary := live.Summary(); summary.Total != 3 || summary.Passed != 2 || summary.Failed != 1 || summary.Errored != 0 {
+		t.Fatalf("native shared-suite count capture: %+v", summary)
+	}
+	repaired := engine.New()
+	replay := newRunParser(dir, repaired.Apply)
+	enterFile(t, replay, filepath.Join(dir, "counts.test.ts"))
+	now := time.Unix(100, 0)
+	firstTest := 0
+	for _, record := range captured.declarations {
+		found := *record.found
+		if found.URL == "" {
+			found.URL = captured.scripts[found.ScriptID]
+		}
+		message, err := json.Marshal(struct {
+			Method string      `json:"method"`
+			Params foundRecord `json:"params"`
+		}{"TestReporter.found", found})
+		if err != nil {
+			t.Fatal(err)
+		}
+		feed(t, replay, now, string(message))
+		if firstTest == 0 && record.kind == event.KindTest {
+			firstTest = found.ID
+		}
+	}
+	feed(t, replay, now, fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, firstTest))
+	if err := replay.reconcile(data); err != nil {
+		t.Fatal(err)
+	}
+	for id, node := range collectNodes(live) {
+		got := repaired.Get(id)
+		if got == nil || got.ParentID != node.ParentID || got.Name != node.Name || got.Kind != node.Kind || got.Status != node.Status || !reflect.DeepEqual(got.Location, node.Location) {
+			t.Fatalf("count evidence changed native identity/outcome after lost tail: captured=%+v repaired=%+v", node, got)
+		}
+	}
+	if summary := repaired.Summary(); summary.Total != 3 || summary.Passed != 2 || summary.Failed != 1 || summary.Errored != 0 || replay.running() || replay.unresolved() {
+		t.Fatalf("shared-suite counts did not repair pass/pass/fail: %+v", summary)
+	}
+}

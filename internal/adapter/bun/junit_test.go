@@ -1753,3 +1753,213 @@ func TestReconcileOverlappingRootAndUnnamedClassesAtNativeScale(t *testing.T) {
 		t.Fatal("overlapping ancestry repair left unfinished declarations")
 	}
 }
+
+func TestReconcileSharedUnnamedSuiteCardinalities(t *testing.T) {
+	repeated := make([]int, 32)
+	for i := range repeated {
+		repeated[i] = 2
+	}
+	for _, scenario := range []struct {
+		name        string
+		counts      []int
+		root        int
+		fail        []bool
+		wantError   string
+		sameOutcome bool
+		bareFailure bool
+	}{
+		{name: "two-root-pass-one-nested-fail", counts: []int{2, 1}, root: 2, fail: []bool{false, true}, bareFailure: true},
+		{name: "three-root-pass-two-nested-fail", counts: []int{3, 2}, root: 3, fail: []bool{false, true}},
+		{name: "joint-count-evidence", counts: []int{2, 3, 4}, root: 5, fail: []bool{false, false, true}},
+		{name: "equal-counts-remain-ambiguous", counts: []int{2, 2}, root: 2, wantError: "ambiguous Bun JUnit outcomes"},
+		{name: "different-subsets-remain-ambiguous", counts: []int{1, 2, 3}, root: 3, wantError: "ambiguous Bun JUnit outcomes"},
+		{name: "one-suite-cannot-split-identical-outcomes", counts: []int{2}, root: 1, sameOutcome: true, wantError: "Bun JUnit"},
+		{name: "siblings-cannot-split-identical-outcomes", counts: []int{2, 2}, root: 3, sameOutcome: true, wantError: "Bun JUnit"},
+		{name: "repeated-classes-cannot-split-identical-outcomes", counts: repeated, root: 31, sameOutcome: true, wantError: "Bun JUnit"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var rec parserRecorder
+			session := engine.New()
+			p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+			enterFile(t, p, "/PROJECT/counts.test.ts")
+			now := time.Unix(100, 0)
+			for i := range scenario.counts {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/counts.test.ts","line":%d}}`, i+1, i+3))
+			}
+			nextID := len(scenario.counts) + 1
+			total := 0
+			for i, count := range scenario.counts {
+				for range count {
+					feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"same","url":"/PROJECT/counts.test.ts","line":2}}`, nextID, i+1))
+					nextID++
+					total++
+				}
+			}
+			// The exact confirmed replay retains only this first execution
+			// start; neither terminal order nor later starts identify parents.
+			feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, len(scenario.counts)+1))
+			var report strings.Builder
+			report.WriteString(`<testsuites><testsuite file="counts.test.ts">`)
+			for range scenario.root {
+				report.WriteString(`<testcase name="same" line="2"/>`)
+			}
+			report.WriteString(`<testsuite name="(unnamed)">`)
+			for n := scenario.root; n < total; n++ {
+				report.WriteString(`<testcase name="same" line="2">`)
+				if !scenario.sameOutcome {
+					if scenario.bareFailure {
+						report.WriteString(`<failure type="AssertionError"/>`)
+					} else {
+						report.WriteString(`<failure type="AssertionError" message="nested failure"/>`)
+					}
+				}
+				report.WriteString(`</testcase>`)
+			}
+			report.WriteString(`</testsuite></testsuite></testsuites>`)
+			before := len(rec.events)
+			err := p.reconcile([]byte(report.String()))
+			if scenario.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), scenario.wantError) {
+					t.Fatalf("accepted unproven shared-suite outcomes: %v", err)
+				}
+				if len(rec.events) != before {
+					t.Fatalf("rejected report changed live outcomes: %+v", rec.events[before:])
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, count := range scenario.counts {
+				parent := childIdentity("bun:counts.test.ts", "suite", "(unnamed)", i+3, 1)
+				for occurrence := 1; occurrence <= count; occurrence++ {
+					node := session.Get(childIdentity(parent, "test", "same", 2, occurrence))
+					want := event.StatusPass
+					if scenario.fail[i] {
+						want = event.StatusFail
+					}
+					if node == nil || node.ParentID != parent || node.Status != want || node.Location == nil || node.Location.File != "/PROJECT/counts.test.ts" || node.Location.Line != 2 {
+						t.Fatalf("shared suite count lost identity/outcome: %+v, want %s", node, want)
+					}
+					message := "nested failure"
+					if scenario.bareFailure {
+						message = "Bun test failed"
+					}
+					if want == event.StatusFail && (node.Failure == nil || node.Failure.Message != message) {
+						t.Fatalf("nested failure detail lost: %+v", node)
+					}
+				}
+			}
+			if p.running() || p.unresolved() {
+				t.Fatal("shared-suite count repair left unfinished declarations")
+			}
+		})
+	}
+}
+
+func TestReconcileSharedSuiteCountsPropagateAcrossKeysAndFocus(t *testing.T) {
+	for _, scenario := range []struct {
+		name                            string
+		omitRootB, startRootB, complete bool
+	}{
+		{name: "missing-tail"},
+		{name: "completed-detail-precedence", complete: true},
+		{name: "focused-sibling-omission", omitRootB: true},
+		{name: "executed-sibling-cannot-be-omitted", omitRootB: true, startRootB: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var rec parserRecorder
+			session := engine.New()
+			p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+			enterFile(t, p, "/PROJECT/counts.test.ts")
+			now := time.Unix(100, 0)
+			feed(t, p, now,
+				`{"method":"TestReporter.found","params":{"id":1,"name":"(unnamed)","type":"describe","url":"/PROJECT/counts.test.ts","line":3}}`,
+				`{"method":"TestReporter.found","params":{"id":2,"name":"(unnamed)","type":"describe","url":"/PROJECT/counts.test.ts","line":4}}`,
+				`{"method":"TestReporter.found","params":{"id":3,"parentId":1,"name":"same","url":"/PROJECT/counts.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":4,"parentId":1,"name":"same","url":"/PROJECT/counts.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":5,"parentId":2,"name":"same","url":"/PROJECT/counts.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":6,"parentId":1,"name":"b","url":"/PROJECT/counts.test.ts","line":8}}`,
+				`{"method":"TestReporter.found","params":{"id":7,"parentId":2,"name":"b","url":"/PROJECT/counts.test.ts","line":8}}`,
+				`{"method":"TestReporter.start","params":{"id":3}}`)
+			if scenario.startRootB {
+				feed(t, p, now, `{"method":"TestReporter.start","params":{"id":6}}`)
+			}
+			var completed event.Event
+			if scenario.complete {
+				feed(t, p, now,
+					`{"method":"TestReporter.start","params":{"id":7}}`,
+					`{"method":"LifecycleReporter.error","params":{"message":"original completed detail"}}`)
+				feed(t, p, now.Add(125*time.Millisecond), `{"method":"TestReporter.end","params":{"id":7,"status":"fail"}}`)
+				completed = p.terminal[p.records[7].stableID]
+			}
+			rootB := `<testcase name="b" line="8"/>`
+			if scenario.omitRootB {
+				rootB = ""
+			}
+			report := `<testsuites><testsuite file="counts.test.ts"><testcase name="same" line="2"/><testcase name="same" line="2"/>` + rootB +
+				`<testsuite name="(unnamed)"><testcase name="same" line="2"><failure/></testcase><testcase name="b" line="8" time="0.900"><failure message="report detail"/></testcase></testsuite></testsuite></testsuites>`
+			before := len(rec.events)
+			err := p.reconcile([]byte(report))
+			if scenario.startRootB {
+				if err == nil || !strings.Contains(err.Error(), "Bun JUnit") || len(rec.events) != before {
+					t.Fatalf("executed sibling omission was not rejected atomically: err=%v events=%+v", err, rec.events[before:])
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, protocolID := range []int{3, 4, 5, 6, 7} {
+				record := p.records[protocolID]
+				want := event.StatusPass
+				if protocolID == 5 || protocolID == 7 {
+					want = event.StatusFail
+				} else if protocolID == 6 && scenario.omitRootB {
+					want = event.StatusSkip
+				}
+				if node := session.Get(record.stableID); node == nil || node.Status != want {
+					t.Fatalf("count evidence did not propagate across declaration keys: %+v, want %s", node, want)
+				}
+			}
+			if scenario.complete && !reflect.DeepEqual(completed, p.terminal[p.records[7].stableID]) {
+				t.Fatalf("count inference replaced completed details: before=%+v after=%+v", completed, p.terminal[p.records[7].stableID])
+			}
+		})
+	}
+}
+
+func TestReconcileSharedSiblingCapacitiesAtNativeScale(t *testing.T) {
+	p := newRunParser("/PROJECT", func(event.Event) {})
+	enterFile(t, p, "/PROJECT/counts.test.ts")
+	now := time.Unix(100, 0)
+	const suites = 10000
+	for i := range suites {
+		suite := i*3 + 1
+		feed(t, p, now,
+			fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/counts.test.ts","line":3}}`, suite),
+			fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"same","url":"/PROJECT/counts.test.ts","line":2}}`, suite+1, suite),
+			fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"same","url":"/PROJECT/counts.test.ts","line":2}}`, suite+2, suite))
+	}
+	var report strings.Builder
+	report.WriteString(`<testsuites><testsuite file="counts.test.ts">`)
+	for i := range suites * 2 {
+		if i == suites {
+			report.WriteString(`<testsuite name="(unnamed)">`)
+		}
+		report.WriteString(`<testcase name="same" line="2" time="0.900"/>`)
+	}
+	report.WriteString(`</testsuite></testsuite></testsuites>`)
+	if err := p.reconcile([]byte(report.String())); err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range p.declarations {
+		if record.kind != event.KindTest {
+			continue
+		}
+		result, ok := p.terminal[record.stableID]
+		if !ok || result.Status != event.StatusPass || result.Failure != nil || result.DurationMs != 0 {
+			t.Fatalf("shared sibling capacities lost a concrete outcome: %s %+v", record.stableID, result)
+		}
+	}
+}

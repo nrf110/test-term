@@ -305,12 +305,28 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 	return err
 }
 
-// Bun reports canonical entrypoints, even for file symlinks. Recover an eligible
-// filename lazily when a selected runtime-only target has lost its test suffix.
-// Ordinary selections use their cached paths without another filesystem walk.
+// Bun reports canonical entrypoints, even for file symlinks. Validate cached
+// runnable aliases before use, and recover missing test-suffixed aliases lazily.
+// Ordinary selections never require another filesystem walk.
 func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []string) error {
 	var missing map[string]bool
-	for _, file := range files {
+	for i, file := range files {
+		a.mu.RLock()
+		alias := a.entrypoints[file]
+		a.mu.RUnlock()
+		if alias != "" {
+			if info, err := os.Stat(alias); err == nil && info.Mode().IsRegular() {
+				if target, err := canonicalPath(alias); err == nil && target == file {
+					files[i] = alias
+					continue
+				}
+			}
+			a.mu.Lock()
+			if a.entrypoints[file] == alias {
+				delete(a.entrypoints, file)
+			}
+			a.mu.Unlock()
+		}
 		if !testFileRe.MatchString(filepath.Base(file)) {
 			if missing == nil {
 				missing = make(map[string]bool)

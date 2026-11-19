@@ -103,9 +103,9 @@ components. Backslash-newline continuations preserve expansion openers and logic
 comment boundaries, and can join `&&` and `||` command prefixes. Continued `<<`
 operators inside opaque command scopes conservatively provide no script evidence.
 Arithmetic expansions distinguish shifts from heredocs. Function bodies stay opaque,
-including dotted/hyphenated names and definitions after negation, `time`, or grouping
-prefixes; unsupported compound function bodies and command substitutions (including
-`case` statements) provide no script evidence.
+including non-identifier shell-word names and definitions after negation, `time`
+(including `time -p`), or grouping prefixes; unsupported compound function bodies
+and command substitutions (including `case` statements) provide no script evidence.
 Carriage returns remain literal shell-word bytes, not separators. Backtick-shaped
 heredoc delimiters remain literal. ANSI-C delimiter escapes are decoded only when
 Bash 3.2 and zsh agree; locale-translated delimiters, ambiguous SOH/DEL bytes, and
@@ -115,6 +115,7 @@ Tab-stripped heredocs retain unambiguous continuation boundaries; shell-dependen
 continued terminators provide no script evidence.
 Double-quoted parameter defaults retain their enclosing quote context, including
 zsh's literal apostrophes; nested command substitutions have independent quoting.
+ANSI-shaped text inside backtick substitutions cannot hide their closing backtick.
 Executable JSX expressions, constrained and `const` TSX generic arrows (including
 opening comments), TypeScript angle,
 non-null and compound type assertions, asserted direct `require` callees, and
@@ -125,12 +126,14 @@ and generic dynamic import options are recognized using the source file's lexica
 mode. Bun-accepted legacy escapes are recognized in strict and module sources as
 well as CommonJS.
 Literal module arguments may also use balanced parentheses and erased assertions,
-including complete template-literal types. JSX qualified names, self-closing tags,
+including complete template-literal types with negative numeric interpolations.
+JSX qualified names, self-closing tags,
 and closing tags accept native trivia without exposing literal child text as code.
 JSX and template expression containers preserve argument boundaries. Type-argument
 and erased-assertion lookahead is shared across call matching instead of repeatedly
 scanning comparison suffixes. Runtime calls (including computed and grouped callees),
-conditionals, runtime-only operators, and regexp literals cannot masquerade as type arguments;
+tagged templates, method implementations, conditionals, runtime-only operators, and
+regexp literals cannot masquerade as type arguments;
 instantiation expressions preserve `instanceof`, XOR, template-tag, `<=`, and `<<`
 continuations. Direct `require` calls may include Bun's ignored extra arguments;
 dynamic imports retain their own argument boundaries. Conditional assertions and
@@ -142,11 +145,12 @@ TypeScript aliases and variable annotations, generic interface/class declaration
 decorated or modified class declarations, typed function/method bodies (including
 string/numeric/private names, function-typed fields, and computed-method ASI
 boundaries), ambient signatures,
-restricted statements (including generator `yield`), prefix updates, superclass
-arrays, `for await` loops, class static blocks, conditionals, catch blocks, and member
-calls, including private members. Parameter defaults, template interpolations,
-private/computed async methods, and generic/typed arrows preserve function context.
-Concise arrows and standalone blocks honor ASI, including punctuation-led statements;
+restricted statements (including generator `yield`) and `debugger` after ASI, prefix
+updates, superclass arrays, `for await` loops, class static blocks, conditionals,
+catch blocks, and member calls, including private members. Parameter defaults,
+template interpolations, private/computed async methods, and generic/typed arrows
+preserve function context; neighboring methods reset their async state independently.
+Concise arrows and standalone blocks honor ASI, including literal- and punctuation-led statements;
 conditional colons restore enclosing arrow scopes. Contextual `of`, `yield`, and
 `await`, decimal conditionals, optional TypeScript members, multi-binding annotations,
 assertion types, and `extends` operands preserve regexp/division context. Standalone
@@ -167,7 +171,8 @@ project boundaries, mapped sources that do not exist on disk, and configured roo
 File IDs escape `%`
 and `:` without changing displayed filenames, keeping raw paths distinct from
 generated suite/test IDs. Symlink entrypoints retain their runnable filenames for
-selected reruns, independently of their canonical source locations.
+selected reruns, independently of their canonical source locations. Cached aliases
+are revalidated before selection, so removed or retargeted links cannot redirect reruns.
 Only regular test files and symlinks to regular files are runnable. FIFOs, sockets,
 and other special files are ignored, including when configured as the file root.
 Project markers must also be regular files or symlinks to them. Special
@@ -198,9 +203,10 @@ duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
 Duplicates under disjoint report ancestries reconcile independently. Overlapping
 candidates use capacitated ancestry/outcome classes instead of per-case dense graphs.
-Shared anonymous-suite constraints propagate across sibling declaration groups using
-structural and completed-outcome evidence; genuinely ambiguous identities or
-outcomes remain reporting errors.
+Each shared anonymous suite keeps one include/omit decision across all its children,
+including duplicate declarations sharing a name and line. Structural, cardinality,
+and completed-outcome constraints propagate across declaration groups; genuinely
+ambiguous identities or outcomes remain reporting errors.
 Anonymous describes and nesting beyond the native report's 64-scope ancestry
 window retain their full live hierarchy during reconciliation.
 Ancestry components remain distinct even when suite names contain NUL characters.

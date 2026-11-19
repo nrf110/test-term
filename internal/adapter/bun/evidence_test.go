@@ -1036,6 +1036,74 @@ func TestDetectBunEvidenceReviewBoundaries(t *testing.T) {
 	}
 }
 
+func TestDetectBunEvidenceGrammarBoundaries(t *testing.T) {
+	// These native-valid pairs distinguish erased type syntax from executable
+	// expressions, and restore lexical scope only at actual ASI boundaries.
+	cases := []struct {
+		name   string
+		source string
+		ext    string
+		want   bool
+	}{
+		{"negative template interpolation type", "const {test}=require<`${-1}`>(\"bun:test\");test(\"native\",()=>{});", ".ts", true},
+		{"negative template interpolation union", "const {test}=require<`x${-1 | -2}`>(\"bun:test\");test(\"native\",()=>{});", ".ts", true},
+		{"negative runtime operand is not a type", `const value=(require < -Number(1),1 > ('bun:test'));console.log(value);`, ".ts", false},
+		{"tagged template comparison is not a type", "const value=(require < String.raw`ordinary`,1 > (\"bun:test\"));console.log(value);", ".ts", false},
+		{"tagged template interpolation is runtime", "const value=(require < String.raw`x${-1}`,1 > ('bun:test'));console.log(value);", ".ts", false},
+		{"tagged comparison restores regexp goal", "const value=(require < String.raw`ordinary`,1 > /require('bun:test')/.test(''));console.log(value);", ".ts", false},
+		{"template type operator remains erased", "require<keyof `ordinary`>('bun:test').test('native',()=>{});", ".ts", true},
+		{"object method implementation is runtime", `const value=(require < {valueOf(){return 1;}},1 > ('bun:test'));console.log(value);`, ".ts", false},
+		{"generic object method implementation is runtime", `const value=(require < {valueOf<T>(){return 1;}},1 > ('bun:test'));console.log(value);`, ".ts", false},
+		{"computed object method implementation is runtime", `const value=(require < {['valueOf'](){return 1;}},1 > ('bun:test'));console.log(value);`, ".ts", false},
+		{"method comparison restores regexp goal", `const value=(require < {valueOf(){return 1;}},1 > /require('bun:test')/.test(''));console.log(value);`, ".ts", false},
+		{"method implementation retains executable load", `const value=(require < {valueOf(){require('bun:test').test('native',()=>{});return 1;}},1 > ('ordinary'));console.log(value);`, ".ts", true},
+		{"object method signature with object return", `require<{valueOf(): {value:number}}>('bun:test').test('native',()=>{});`, ".ts", true},
+		{"generic object method signature", `require<{valueOf<T>():T}>('bun:test').test('native',()=>{});`, ".ts", true},
+		{"function type object return is not implementation", `require<()=>{value:number}>('bun:test').test('native',()=>{});`, ".ts", true},
+		{"method signature returning function type", `require<{valueOf():()=>{value:number}}>('bun:test').test('native',()=>{});`, ".ts", true},
+		{"object property generic function type", `require<{valueOf:<T>()=>{value:T}}>('bun:test').test('native',()=>{});`, ".ts", true},
+		{"async method does not taint computed sibling", `class X{async f(){} ['g'](){const await=8;return await/2;}}require('bun:test').test('native',()=>{});`, ".cjs", true},
+		{"async method does not taint computed parameters", `class X{async f(){} ['g'](await=8,ratio=await/2){return ratio;}}require('bun:test').test('native',()=>{});`, ".cjs", true},
+		{"private async method does not taint computed sibling", `class X{async #f(){} ['g'](){const await=8;return await/2;}}require('bun:test').test('native',()=>{});`, ".cjs", true},
+		{"async generator does not taint computed sibling", `class X{async *f(){} ['g'](){const await=8;return await/2;}}require('bun:test').test('native',()=>{});`, ".cjs", true},
+		{"following async computed method retains scope", `class X{async f(){} async ['g'](){await /require('bun:test')/.test('');}}`, ".cjs", false},
+		{"numeric ASI restores enclosing async scope", "async function f(){const g=()=>0\n0/await /require('bun:test')/.test('');}", ".cjs", false},
+		{"string ASI restores enclosing async scope", "async function f(){const g=()=>0\n'0'/await /require('bun:test')/.test('');}", ".cjs", false},
+		{"fraction ASI restores enclosing async scope", "async function f(){const g=()=>0\n.5/await /require('bun:test')/.test('');}", ".cjs", false},
+		{"commented literal ASI restores enclosing scope", "async function f(){const g=()=>0/*\n*/\"0\"/await /require('bun:test')/.test('');}", ".cjs", false},
+		{"literal ASI closes nested concise arrows", "async function f(){const g=()=>()=>0\n\"0\"/await /require('bun:test')/.test('');}", ".cjs", false},
+		{"literal ASI retains executable await operand", "async function f(){const g=()=>0\n0/await require('bun:test');}", ".cjs", true},
+		{"unfinished arrow retains literal continuation", "async function f(){const g=()=>0+\n1/await /require('bun:test')/2;}", ".cjs", true},
+		{"division continues concise arrow across newline", "async function f(){const g=()=>0\n/await /require('bun:test')/2;}", ".cjs", true},
+		{"call continues concise arrow across newline", "async function f(){const g=()=>0\n(await/require('bun:test'));}", ".cjs", true},
+		{"computed access continues concise arrow", "async function f(){const g=()=>[0]\n[await/require('bun:test')];}", ".cjs", true},
+		{"tagged template continues concise arrow", "async function f(){const g=()=>String.raw\n`${await/require('bun:test')}`;}", ".cjs", true},
+		{"tagged template retains actual async arrow scope", "function f(){const g=async()=>String.raw\n`${await /require('bun:test')/}`;}", ".cjs", false},
+		{"debugger after expression ASI", "0\ndebugger\n/require('bun:test')/.test('');", ".cjs", false},
+		{"return after expression ASI", "function f(){0\nreturn\n{}\n/require('bun:test')/.test('');}", ".cjs", false},
+		{"break after expression ASI", "while(false){0\nbreak\n{}\n/require('bun:test')/.test('');}", ".cjs", false},
+		{"continue after expression ASI", "while(false){0\ncontinue\n{}\n/require('bun:test')/.test('');}", ".cjs", false},
+		{"labeled break after expression ASI", "outer:while(false){0\nbreak outer\n{}\n/require('bun:test')/.test('');}", ".cjs", false},
+		{"labeled continue after expression ASI", "outer:while(false){0\ncontinue outer\n{}\n/require('bun:test')/.test('');}", ".cjs", false},
+		{"return retains same-line object division", "function f(){0\nreturn {valueOf:()=>8}/require('bun:test');}", ".cjs", true},
+		{"debugger ASI retains following load", "0\ndebugger\n/require('other')/.test('');require('bun:test').test('native',()=>{});", ".cjs", true},
+		{"restricted keyword property names stay expressions", "const obj={return:8,debugger:8,break:8,continue:8};obj.\ndebugger/2;require('bun:test').test('native',()=>{});", ".cjs", true},
+		{"restricted keyword type members stay types", "type Control={\nreturn(): {value:number};\ndebugger: number;\nbreak: number;\ncontinue: number;};require<Control>('bun:test').test('native',()=>{});", ".ts", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":       `{}`,
+				"case.test" + tc.ext: tc.source,
+			})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func BenchmarkBunComparisonEvidence(b *testing.B) {
 	for _, count := range []int{1000, 10000} {
 		b.Run(strconv.Itoa(count), func(b *testing.B) {

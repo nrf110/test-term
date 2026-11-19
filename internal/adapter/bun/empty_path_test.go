@@ -456,3 +456,86 @@ func TestRealBunRuntimeOnlyAliasSelections(t *testing.T) {
 		}
 	}
 }
+
+func TestRealBunChangedEntrypointAliases(t *testing.T) {
+	requireBun(t)
+	cases := []struct {
+		name        string
+		source      string
+		retarget    bool
+		replacement bool
+		rediscover  bool
+	}{
+		{name: "removed after rediscovery", source: "actual.test.ts", rediscover: true},
+		{name: "retargeted without rediscovery", source: "actual.test.ts", retarget: true},
+		{name: "replacement for extensionless target", source: "source", retarget: true, replacement: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json": "{}",
+				tc.source:      "import {test} from 'bun:test';test('actual',()=>{});",
+			})
+			alias := filepath.Join(root, "z.test.ts")
+			if err := os.Symlink(tc.source, alias); err != nil {
+				t.Fatal(err)
+			}
+			a := New()
+			ctx := runContext(t)
+			if err := a.Discover(ctx, root, func(event.Event) {}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(alias); err != nil {
+				t.Fatal(err)
+			}
+			if tc.retarget {
+				writeBunFiles(t, root, map[string]string{
+					"other.ts": "import {test} from 'bun:test';test('other',()=>{});",
+				})
+				if err := os.Symlink("other.ts", alias); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.replacement {
+				if err := os.Symlink(tc.source, filepath.Join(root, "replacement.test.ts")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.rediscover {
+				if err := a.Discover(ctx, root, func(event.Event) {}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			full := engine.New()
+			if err := a.Run(ctx, root, adapter.Selection{}, full.Apply); err != nil {
+				t.Fatal(err)
+			}
+			count := 1
+			if tc.retarget {
+				count++
+			}
+			if sum := full.Summary(); sum.Total != count || sum.Passed != count {
+				t.Fatalf("full run after alias change: %+v", sum)
+			}
+			declaration := named(t, full, "actual")
+			physical, err := filepath.EvalSymlinks(filepath.Join(root, tc.source))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{declaration.ParentID, declaration.ID} {
+				selected := engine.New()
+				if err := a.Run(ctx, root, adapter.Selection{NodeIDs: []string{id}}, selected.Apply); err != nil {
+					t.Fatal(err)
+				}
+				if sum := selected.Summary(); sum.Total != 1 || sum.Passed != 1 {
+					t.Fatalf("selection %q after alias change: %+v", id, sum)
+				}
+				n := named(t, selected, "actual")
+				if n.ID != declaration.ID || n.ParentID != declaration.ParentID || n.Location == nil || n.Location.File != physical {
+					t.Fatalf("alias change altered selected source or identity: %+v", n)
+				}
+			}
+		})
+	}
+}
