@@ -104,8 +104,9 @@ comment boundaries, and can join `&&` and `||` command prefixes. Continued `<<`
 operators inside opaque command scopes conservatively provide no script evidence.
 Arithmetic expansions distinguish shifts from heredocs. Function bodies stay opaque,
 including non-identifier shell-word names and definitions after negation, `time`
-(including `time -p`), or grouping prefixes; unsupported compound function bodies
-and command substitutions (including `case` statements) provide no script evidence.
+(including `time -p`), grouping prefixes, and zsh command modifiers such as `noglob`
+and `command`; unsupported compound function bodies and command substitutions
+(including `case` statements) provide no script evidence.
 Carriage returns remain literal shell-word bytes, not separators. Backtick-shaped
 heredoc delimiters remain literal. ANSI-C delimiter escapes are decoded only when
 Bash 3.2 and zsh agree; locale-translated delimiters, ambiguous SOH/DEL bytes, and
@@ -127,12 +128,15 @@ mode. Bun-accepted legacy escapes are recognized in strict and module sources as
 well as CommonJS.
 Literal module arguments may also use balanced parentheses and erased assertions,
 including complete template-literal types with negative numeric interpolations.
+Negative literal types after `keyof`, newline-separated `void` members, and optional
+generic method signatures are recognized.
 JSX qualified names, self-closing tags,
 and closing tags accept native trivia without exposing literal child text as code.
 JSX and template expression containers preserve argument boundaries. Type-argument
 and erased-assertion lookahead is shared across call matching instead of repeatedly
 scanning comparison suffixes. Runtime calls (including computed and grouped callees),
-tagged templates, method implementations, conditionals, runtime-only operators, and
+tagged templates, class expressions, method implementations, conditionals,
+runtime-only operators, and
 regexp literals cannot masquerade as type arguments;
 instantiation expressions preserve `instanceof`, XOR, template-tag, `<=`, and `<<`
 continuations. Direct `require` calls may include Bun's ignored extra arguments;
@@ -144,12 +148,14 @@ Regular expressions remain distinct from division after ASI declarations,
 TypeScript aliases and variable annotations, generic interface/class declarations,
 decorated or modified class declarations, typed function/method bodies (including
 string/numeric/private names, function-typed fields, and computed-method ASI
-boundaries), ambient signatures,
+boundaries), ambient signatures with or without return annotations,
 restricted statements (including generator `yield`) and `debugger` after ASI, prefix
-updates, superclass arrays, `for await` loops, class static blocks, conditionals,
+updates, superclass arrays, `for await` loops, `using` loop bindings, class static
+blocks, conditionals,
 catch blocks, and member calls, including private members. Parameter defaults,
 template interpolations, private/computed async methods, and generic/typed arrows
 preserve function context; neighboring methods reset their async state independently.
+Erased function-type arrows do not introduce runtime scope.
 Concise arrows and standalone blocks honor ASI, including literal- and punctuation-led statements;
 conditional colons restore enclosing arrow scopes. Contextual `of`, `yield`, and
 `await`, decimal conditionals, optional TypeScript members, multi-binding annotations,
@@ -160,9 +166,11 @@ while genuine command prefixes after them still count.
 
 Discovery lists test files without executing them and honors the case-sensitive
 `scripts` property in `package.json` and `[test].root` keys in `bunfig.toml`,
-matching Bun's handling of unknown keys. Non-string script entries do not suppress
-valid native-test commands in other entries. Relative `test.root` values resolve
-from the physical project directory, including projects opened through symlinks;
+matching Bun's handling of unknown keys. Package manifests accept comments, trailing
+commas, and a leading UTF-8 BOM without changing quoted script contents. Non-string
+script entries do not suppress valid native-test commands in other entries.
+Relative `test.root` values resolve from the physical project directory, including
+projects opened through symlinks;
 missing or dangling configured roots produce discovery errors. A matching test
 file can itself be the configured root. macOS case aliases resolve to the same
 physical identities and source locations. Existing symlink prefixes resolve before
@@ -207,6 +215,8 @@ Each shared anonymous suite keeps one include/omit decision across all its child
 including duplicate declarations sharing a name and line. Structural, cardinality,
 and completed-outcome constraints propagate across declaration groups; genuinely
 ambiguous identities or outcomes remain reporting errors.
+Contradictory targets for one shared live lineage are rejected before enumerating
+scope subsets, keeping deeply nested sibling reconciliation bounded for that case.
 Anonymous describes and nesting beyond the native report's 64-scope ancestry
 window retain their full live hierarchy during reconciliation.
 Ancestry components remain distinct even when suite names contain NUL characters.

@@ -1363,6 +1363,19 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			},
 		)
 	}
+	for _, prefix := range []string{"noglob", "nocorrect", "command", "builtin", "exec", "command -p", "command --", "exec -a helper", "noglob command", "time -p noglob command"} {
+		cases = append(cases,
+			scriptCase{
+				name:    "command modified function " + prefix,
+				command: prefix + ` prepare() { :; bun test; }; vitest --run`,
+			},
+			scriptCase{
+				name:    "real command after modified function " + prefix,
+				command: prefix + ` prepare() { :; bun test; }; bun test`,
+				want:    true,
+			},
+		)
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()

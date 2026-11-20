@@ -1963,3 +1963,103 @@ func TestReconcileSharedSiblingCapacitiesAtNativeScale(t *testing.T) {
 		}
 	}
 }
+
+func TestReconcileDeepSharedLineageTargets(t *testing.T) {
+	for _, scenario := range []struct {
+		name          string
+		halfDepth     int
+		counts        []int
+		nested        int
+		nestedFailure bool
+		wantError     string
+	}{
+		{name: "native-equivalent-three-passes", halfDepth: 15, counts: []int{2, 1}, nested: 2},
+		{name: "alternate-flow-proves-failure-owners", halfDepth: 15, counts: []int{2, 1}, nested: 2, nestedFailure: true},
+		{name: "equal-capacities-remain-ambiguous", halfDepth: 3, counts: []int{2, 2}, nested: 2, nestedFailure: true, wantError: "ambiguous Bun JUnit outcomes"},
+		{name: "one-lineage-cannot-split", halfDepth: 3, counts: []int{2}, nested: 1, wantError: "Bun JUnit"},
+		{name: "disjoint-lineages-can-differ", halfDepth: 15, counts: []int{1, 1}, nested: 1},
+		{name: "disjoint-failure-owners-remain-ambiguous", halfDepth: 3, counts: []int{1, 1}, nested: 1, nestedFailure: true, wantError: "ambiguous Bun JUnit outcomes"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session := engine.New()
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+			enterFile(t, p, "/PROJECT/deep-counts.test.ts")
+			now := time.Unix(100, 0)
+			nextID := 1
+			addScopes := func(parent, count int) int {
+				for range count {
+					feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/deep-counts.test.ts","line":3}}`, nextID, parent))
+					parent = nextID
+					nextID++
+				}
+				return parent
+			}
+			outer := addScopes(0, scenario.halfDepth)
+			var tests [][]int
+			total := 0
+			for _, count := range scenario.counts {
+				parent := addScopes(outer, scenario.halfDepth)
+				var ids []int
+				for range count {
+					feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"same","url":"/PROJECT/deep-counts.test.ts","line":2}}`, nextID, parent))
+					ids = append(ids, nextID)
+					nextID++
+					total++
+				}
+				tests = append(tests, ids)
+			}
+			// The two concrete branches share an interned path, but each
+			// branch's siblings must all use the same report target.
+			var report strings.Builder
+			report.WriteString(`<testsuites><testsuite file="deep-counts.test.ts">`)
+			report.WriteString(strings.Repeat(`<testsuite name="(unnamed)">`, scenario.halfDepth))
+			for range total - scenario.nested {
+				report.WriteString(`<testcase name="same" line="2"/>`)
+			}
+			report.WriteString(`<testsuite name="(unnamed)">`)
+			for range scenario.nested {
+				report.WriteString(`<testcase name="same" line="2">`)
+				if scenario.nestedFailure {
+					report.WriteString(`<failure message="nested assertion"/>`)
+				}
+				report.WriteString(`</testcase>`)
+			}
+			report.WriteString(strings.Repeat(`</testsuite>`, scenario.halfDepth+2))
+			report.WriteString(`</testsuites>`)
+			before := len(rec.events)
+			err := p.reconcile([]byte(report.String()))
+			if scenario.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), scenario.wantError) {
+					t.Fatalf("unproven lineage assignment: %v", err)
+				}
+				if len(rec.events) != before {
+					t.Fatalf("rejected report changed outcomes: %+v", rec.events[before:])
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for branch, ids := range tests {
+				want := event.StatusPass
+				if scenario.nestedFailure && branch == 0 {
+					want = event.StatusFail
+				}
+				for _, id := range ids {
+					record := p.records[id]
+					node := session.Get(record.stableID)
+					if node == nil || node.Status != want || node.ParentID != p.records[record.found.ParentID].stableID {
+						t.Fatalf("coupled report lost concrete owner/outcome: %+v, want %s", node, want)
+					}
+					if want == event.StatusFail && (node.Failure == nil || node.Failure.Message != "nested assertion") {
+						t.Fatalf("coupled report lost failure detail: %+v", node)
+					}
+				}
+			}
+			if p.running() || p.unresolved() {
+				t.Fatal("coupled report left unfinished declarations")
+			}
+		})
+	}
+}

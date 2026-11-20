@@ -188,6 +188,46 @@ func TestDetectBunNativeEvidence(t *testing.T) {
 	}
 }
 
+func TestDetectBunPackageJSONExtensions(t *testing.T) {
+	cases := []struct {
+		name, manifest string
+		want           bool
+	}{
+		{"trailing commas", `{"scripts":{"test":"bun test",},}`, true},
+		{"line comments", "{// native tests\n\"scripts\":{\"test\":\"bun test\"}}", true},
+		{"block comments", `{/* native tests */"scripts":{"test":"bun test"}}`, true},
+		{"leading BOM", "\xef\xbb\xbf{\"scripts\":{\"test\":\"bun test\"}}", true},
+		{"combined extensions", "\xef\xbb\xbf{/* scripts */\"scripts\":{\"test\":\"bun test\",// trailing\n},}", true},
+		{"trailing array comma", `{"files":["helper.ts",],"scripts":{"test":"bun test",},}`, true},
+		{"comments around trailing commas", `{"scripts":{"test":"bun test",/* trailing */},/* root */}`, true},
+		{"comment-shaped string", `{"url":"https://example.test/*literal*/","scripts":{"test":"bun test"},}`, true},
+		{"escaped quotes stay quoted", `{"scripts":{"test":"printf '%s' \"// bun test /*\"; printf done"},}`, false},
+		{"quoted command stays opaque", `{"scripts":{"test":"printf '%s' 'bun test'"},}`, false},
+		{"commented script is not evidence", `{"scripts":{"test":"printf done"}/* "scripts":{"test":"bun test"} */}`, false},
+		{"keys remain case sensitive", `{/* native-shaped */"Scripts":{"test":"bun test"},}`, false},
+		{"non-string script does not suppress native script", `{"scripts":{"other":false,"test":"bun test",},}`, true},
+		{"unterminated block comment", `{"scripts":{"test":"bun test"}}/*`, false},
+		{"unterminated string", `{"scripts":{"test":"bun test},}`, false},
+		{"comments cannot join numeric tokens", `{"version":1/* gap */2,"scripts":{"test":"bun test"}}`, false},
+		{"comments cannot join string tokens", `{"scripts":{"test":"bun "/* gap */"test"}}`, false},
+		{"multiple trailing commas", `{"scripts":{"test":"bun test",,}}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":   tc.manifest,
+				"helper.ts":      `export {test} from "bun:test";`,
+				"native.test.ts": `import {test} from "./helper";test("native",()=>{});`,
+			})
+			detection, ok := New().Detect(root)
+			if ok != tc.want || ok && detection.RootDir != root {
+				t.Fatalf("Detect = %+v, %v; want detected=%v at %s", detection, ok, tc.want, root)
+			}
+		})
+	}
+}
+
 func TestDetectBunNearestBoundary(t *testing.T) {
 	root := t.TempDir()
 	writeBunFiles(t, root, map[string]string{

@@ -196,8 +196,8 @@ func shellWord(source string, i int) (string, int, bool) {
 	return word.String(), i, quote == 0
 }
 
-// These reserved words introduce another command without a separator. Retain
-// them for literal command matching while recognizing a following definition.
+// Reserved words and command modifiers can prefix a function definition.
+// Recognizing them here does not make them literal Bun command prefixes.
 func shellFunctionPrefix(words []string) bool {
 	for i := 0; i < len(words); i++ {
 		word := words[i]
@@ -206,7 +206,17 @@ func shellFunctionPrefix(words []string) bool {
 			if i+1 < len(words) && words[i+1] == "-p" {
 				i++
 			}
-		case "if", "then", "elif", "else", "while", "until", "do", "!", "{":
+		case "command", "builtin", "exec":
+			for i+1 < len(words) && strings.HasPrefix(words[i+1], "-") {
+				i++
+				if words[i] == "--" {
+					break
+				}
+				if word == "exec" && words[i] == "-a" && i+1 < len(words) {
+					i++ // exec's alternate argv[0]
+				}
+			}
+		case "if", "then", "elif", "else", "while", "until", "do", "!", "{", "noglob", "nocorrect":
 		default:
 			return false
 		}

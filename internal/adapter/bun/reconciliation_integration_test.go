@@ -111,6 +111,61 @@ func TestRealBunNearest64DescribeScopes(t *testing.T) {
 	}
 }
 
+func TestRealBunDeepSharedLineageTargets(t *testing.T) {
+	requireBun(t)
+	dir := ownershipProject(t)
+	writeBunFiles(t, dir, map[string]string{
+		"deep-counts.test.ts": `import {describe,test} from 'bun:test';
+function register(n) { for (let i = 0; i < n; i++) test('same', () => {}); }
+function nest(n, k, done) {
+  if (!n) return done();
+  const next = () => nest(n - 1, k - 1, done);
+  if (k > 0) describe('(unnamed)', next);
+  else describe(next);
+}
+nest(15, 15, () => {
+  nest(15, 1, () => register(2));
+  nest(15, 0, () => register(1));
+});
+`,
+	})
+	session := engine.New()
+	if err := New().Run(runContext(t), dir, adapter.Selection{}, session.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if summary := session.Summary(); summary.Total != 3 || summary.Passed != 3 || summary.Errored != 0 {
+		t.Fatalf("deep coupled native report outcomes: %+v", summary)
+	}
+	parents := make(map[string]int)
+	for _, node := range collectNodes(session) {
+		if node.Kind != event.KindTest {
+			continue
+		}
+		if node.Name != "same" || node.Status != event.StatusPass || node.Location == nil || node.Location.File != filepath.Join(dir, "deep-counts.test.ts") || node.Location.Line != 2 {
+			t.Fatalf("deep coupled report changed native test identity/outcome: %+v", node)
+		}
+		parents[node.ParentID]++
+		for depth := range 30 {
+			parent := session.Get(node.ParentID)
+			if parent == nil || parent.Kind != event.KindSuite || parent.Name != "(unnamed)" || parent.Status != event.StatusPass {
+				t.Fatalf("deep coupled report lost live hierarchy at depth %d: %+v", depth, parent)
+			}
+			node = parent
+		}
+		if file := session.Get(node.ParentID); file == nil || file.Kind != event.KindFile {
+			t.Fatalf("deep coupled report lost entrypoint: %+v", file)
+		}
+	}
+	if len(parents) != 2 {
+		t.Fatalf("deep coupled report merged separate native branches: %+v", parents)
+	}
+	for _, count := range parents {
+		if count != 1 && count != 2 {
+			t.Fatalf("deep coupled report changed sibling capacities: %+v", parents)
+		}
+	}
+}
+
 func TestRealBunControlCharacterEntrypointReportIdentity(t *testing.T) {
 	requireBun(t)
 	dir := ownershipProject(t)

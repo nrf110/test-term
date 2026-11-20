@@ -133,6 +133,21 @@ type junitLineage struct {
 	scopes []*testRecord
 }
 
+// The endpoint records identify the concrete ancestry chain, including
+// truncation at 64 scopes; an interned path alone merges disjoint suites.
+type junitLineageKey struct {
+	first, last *testRecord
+	path        int
+}
+
+func (lineage junitLineage) key() junitLineageKey {
+	key := junitLineageKey{path: lineage.path}
+	if len(lineage.scopes) > 0 {
+		key.first, key.last = lineage.scopes[0], lineage.scopes[len(lineage.scopes)-1]
+	}
+	return key
+}
+
 // Bun can lose trailing inspector messages, complete duplicate cases out of
 // declaration order, and merge same-named JUnit suites. Only live declarations
 // prove source, occurrence and parent identity; XML can repair their outcomes.
@@ -616,7 +631,7 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 	solver := &junitCoupling{
 		parser: p, ancestry: ancestry, constraints: constraints, paths: paths, active: active,
 		preserve: make(map[*testRecord]bool), failed: make(map[int]bool),
-		states: make(map[junitCouplingState]int),
+		states: make(map[junitCouplingState]int), targets: make(map[junitLineageKey]int),
 	}
 	var relaxed []*junitAssignment
 	uses := make(map[*testRecord]int)
@@ -715,6 +730,7 @@ type junitCoupling struct {
 	groups      []junitCouplingGroup
 	ancestry    map[*testRecord]junitLineage
 	constraints map[*testRecord]int8
+	targets     map[junitLineageKey]int
 	paths       *junitPathConstraints
 	active      map[string]*execution
 	preserve    map[*testRecord]bool
@@ -739,6 +755,8 @@ type junitCouplingState struct {
 	children string
 	selected bool
 	row      junitOutcomeKey
+	targeted bool
+	target   int
 }
 
 func (s *junitCoupling) buildMemoTree() {
@@ -801,6 +819,9 @@ func (s *junitCoupling) state(choice *junitRecordChoice) int {
 		if choice != nil && choice.record == node.record {
 			key.selected, key.row = true, choice.row
 		}
+		if node.record != nil && node.record.kind == event.KindTest {
+			key.target, key.targeted = s.targets[s.ancestry[node.record].key()]
+		}
 		if id, ok := s.states[key]; ok {
 			return id
 		}
@@ -813,12 +834,25 @@ func (s *junitCoupling) state(choice *junitRecordChoice) int {
 
 func (s *junitCoupling) find(choice *junitRecordChoice) ([]*junitAssignment, error) {
 	unresolved := fmt.Errorf("unresolved Bun JUnit identity: live suites cannot share the reported ancestry")
+	// A forced outcome also fixes its entire concrete lineage's report target.
+	// Use the same binding as target branches, including across declaration keys.
+	if choice != nil && !choice.row.omitted {
+		key := s.ancestry[choice.record].key()
+		if target, bound := s.targets[key]; bound {
+			if target != choice.row.path {
+				return nil, unresolved
+			}
+		} else {
+			s.targets[key] = choice.row.path
+			defer delete(s.targets, key)
+		}
+	}
 	state := s.state(choice)
 	if s.failed[state] {
 		return nil, unresolved
 	}
 	assignments := make([]*junitAssignment, 0, len(s.groups))
-	policy := &junitAssignmentPolicy{choice: choice, preserve: s.preserve}
+	policy := &junitAssignmentPolicy{choice: choice, preserve: s.preserve, targets: s.targets}
 	for _, group := range s.groups {
 		a, err := newJUnitAssignment(group.key, group.cases, group.records, s.ancestry, s.constraints, s.paths, s.parser.terminal, s.active, true, policy)
 		if err != nil {
@@ -827,9 +861,35 @@ func (s *junitCoupling) find(choice *junitRecordChoice) ([]*junitAssignment, err
 		}
 		assignments = append(assignments, a)
 	}
-	coherent, scope := s.coherent(assignments)
+	coherent, scope, lineage := s.coherent(assignments)
 	if coherent {
 		return assignments, nil
+	}
+	if lineage != nil {
+		// Branch on report paths, not equivalent include/omit subsets. Every
+		// sibling on this concrete lineage must consume the same target.
+		key := lineage.key()
+		reported := make(map[int]bool)
+		for _, assignment := range assignments {
+			for _, row := range assignment.rows {
+				if !row.key.omitted {
+					reported[row.key.path] = true
+				}
+			}
+		}
+		for _, target := range s.paths.matching(s.paths.pattern(*lineage, s.constraints)) {
+			if !reported[target] {
+				continue
+			}
+			s.targets[key] = target
+			result, err := s.find(choice)
+			if err == nil {
+				delete(s.targets, key)
+				return result, nil
+			}
+			unresolved = err
+		}
+		delete(s.targets, key)
 	}
 	if scope != nil {
 		for _, decision := range []int8{-1, 1} {
@@ -856,29 +916,31 @@ type junitPathRequirement struct {
 // interpretation. Equal sibling requirements are one constraint, not thousands.
 // Choices occurring in only one distinct requirement remain independent and
 // need no branching, including long chains of optional anonymous scopes.
-func (s *junitCoupling) coherent(assignments []*junitAssignment) (bool, *testRecord) {
-	type requirementKey struct {
-		first, last  *testRecord
-		path, target int
-	}
-	seen := make(map[requirementKey]bool)
+func (s *junitCoupling) coherent(assignments []*junitAssignment) (bool, *testRecord, *junitLineage) {
+	targets := make(map[junitLineageKey]int)
 	var requirements []junitPathRequirement
 	uses := make(map[*testRecord]int)
 	var branch *testRecord
+	var conflicting *junitLineage
 	for _, a := range assignments {
 		a.eachChosen(func(record *testRecord, row junitOutcomeKey) {
+			if conflicting != nil {
+				return
+			}
 			if row.omitted {
 				return
 			}
 			lineage := s.ancestry[record]
-			key := requirementKey{path: lineage.path, target: row.path}
-			if len(lineage.scopes) > 0 {
-				key.first, key.last = lineage.scopes[0], lineage.scopes[len(lineage.scopes)-1]
-			}
-			if seen[key] {
+			key := lineage.key()
+			if target, seen := targets[key]; seen {
+				if target != row.path {
+					// No interpretation of one lineage can reach two targets.
+					// Let the outer search bind its target and rebuild the flow.
+					conflicting = &lineage
+				}
 				return
 			}
-			seen[key] = true
+			targets[key] = row.path
 			requirements = append(requirements, junitPathRequirement{lineage, row.path})
 			for _, scope := range lineage.scopes {
 				if scope.found.Name == "(unnamed)" && s.constraints[scope] == 0 {
@@ -889,6 +951,9 @@ func (s *junitCoupling) coherent(assignments []*junitAssignment) (bool, *testRec
 				}
 			}
 		})
+		if conflicting != nil {
+			return false, nil, conflicting
+		}
 	}
 	choices := make(map[*testRecord]int8, len(s.constraints))
 	for scope, decision := range s.constraints {
@@ -898,7 +963,7 @@ func (s *junitCoupling) coherent(assignments []*junitAssignment) (bool, *testRec
 	if conflict != nil {
 		branch = conflict
 	}
-	return ok, branch
+	return ok, branch, nil
 }
 
 func (s *junitCoupling) matchRequirements(requirements []junitPathRequirement, uses map[*testRecord]int, choices map[*testRecord]int8) (bool, *testRecord) {
@@ -980,6 +1045,7 @@ type junitRecordChoice struct {
 type junitAssignmentPolicy struct {
 	choice   *junitRecordChoice
 	preserve map[*testRecord]bool
+	targets  map[junitLineageKey]int
 }
 
 func newJUnitAssignment(key declarationKey, cases []*reportCase, records []*testRecord, ancestry map[*testRecord]junitLineage, constraints map[*testRecord]int8, paths *junitPathConstraints, terminal map[string]event.Event, active map[string]*execution, outcomes bool, policy *junitAssignmentPolicy) (*junitAssignment, error) {
@@ -997,6 +1063,8 @@ func newJUnitAssignment(key declarationKey, cases []*reportCase, records []*test
 		executed bool
 		preserve bool
 		selected bool
+		targeted bool
+		target   int
 	}
 	recordClasses := make(map[recordKey]int)
 	for _, record := range records {
@@ -1014,6 +1082,7 @@ func newJUnitAssignment(key declarationKey, cases []*reportCase, records []*test
 		if policy != nil {
 			k.preserve = policy.preserve[record]
 			k.selected = policy.choice != nil && policy.choice.record == record
+			k.target, k.targeted = policy.targets[ancestry[record].key()]
 		}
 		if !outcomes {
 			k.finished = executed
@@ -1022,7 +1091,15 @@ func newJUnitAssignment(key declarationKey, cases []*reportCase, records []*test
 		if !ok {
 			j = len(a.records)
 			recordClasses[k] = j
-			a.records = append(a.records, junitRecordClass{paths: paths.matching(pattern), status: k.status, finished: executed, preserve: outcomes && finished})
+			classPaths := paths.matching(pattern)
+			if k.targeted {
+				if position, ok := slices.BinarySearch(classPaths, k.target); ok {
+					classPaths = classPaths[position : position+1]
+				} else {
+					classPaths = nil
+				}
+			}
+			a.records = append(a.records, junitRecordClass{paths: classPaths, status: k.status, finished: executed, preserve: outcomes && finished})
 			if policy != nil {
 				a.records[j].preserve = k.preserve
 			}

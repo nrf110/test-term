@@ -4,6 +4,7 @@
 package bun
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -123,7 +124,10 @@ func packageRunsBunTests(root string) bool {
 	}
 	var pkg map[string]json.RawMessage
 	if json.Unmarshal(contents, &pkg) != nil {
-		return false
+		contents = normalizeBunPackageJSON(contents)
+		if contents == nil || json.Unmarshal(contents, &pkg) != nil {
+			return false
+		}
 	}
 	var scripts map[string]json.RawMessage
 	if json.Unmarshal(pkg["scripts"], &scripts) != nil {
@@ -136,6 +140,69 @@ func packageRunsBunTests(root string) bool {
 		}
 	}
 	return false
+}
+
+// Bun accepts JSON comments, trailing commas and a leading BOM in package.json.
+// Normalize the owned read buffer only after strict decoding fails; ordinary
+// manifests keep the single-decode path and strings remain byte-for-byte intact.
+func normalizeBunPackageJSON(contents []byte) []byte {
+	contents = bytes.TrimPrefix(contents, []byte("\xef\xbb\xbf"))
+	comma := -1
+	for i := 0; i < len(contents); {
+		switch contents[i] {
+		case '"':
+			comma = -1
+			end := i + 1
+			for end < len(contents) && contents[end] != '"' {
+				if contents[end] == '\\' {
+					end++
+				}
+				end++
+			}
+			if end >= len(contents) {
+				return nil
+			}
+			i = end + 1
+			continue
+		case '/':
+			start := i
+			if i+1 < len(contents) && contents[i+1] == '/' {
+				i += 2
+				for i < len(contents) && contents[i] != '\n' && contents[i] != '\r' {
+					i++
+				}
+			} else if i+1 < len(contents) && contents[i+1] == '*' {
+				i += 2
+				for i+1 < len(contents) && (contents[i] != '*' || contents[i+1] != '/') {
+					i++
+				}
+				if i+1 >= len(contents) {
+					return nil
+				}
+				i += 2
+			} else {
+				comma = -1
+				i++
+				continue
+			}
+			for j := start; j < i; j++ {
+				contents[j] = ' '
+			}
+			continue
+		case ',':
+			comma = i
+		case '}', ']':
+			if comma >= 0 {
+				contents[comma] = ' '
+			}
+			comma = -1
+		case ' ', '\t', '\r', '\n':
+		default:
+			comma = -1
+		}
+		i++
+	}
+	return contents
 }
 
 type bunConfig struct {
