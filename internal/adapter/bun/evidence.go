@@ -8,19 +8,20 @@ import (
 )
 
 type evidenceToken struct {
-	kind          byte // identifier, string, number, template boundary, punctuation, or opaque literal
-	text          string
-	control       bool
-	lineBefore    bool
-	property      bool
-	operand       bool // an operand may start here, before this token
-	async         bool // async parameter list or arrow, for its following body
-	shift         bool // first angle of a split runtime << operator
-	template      int  // token width of a complete template, including its final boundary
-	interpolation bool // opening punctuation for a template's expression/type
-	functionBody  bool // declared function/method implementation, not a type literal
-	typeArrow     bool // erased function type, not a runtime lexical scope
-	typeQuery     bool // identifier/private-name chain rooted in a typeof query
+	kind           byte // identifier, string, number, template boundary, punctuation, or opaque literal
+	text           string
+	control        bool
+	lineBefore     bool
+	property       bool
+	operand        bool // an operand may start here, before this token
+	async          bool // async parameter list or arrow, for its following body
+	shift          bool // first angle of a split runtime << operator
+	template       int  // token width of a complete template, including its final boundary
+	interpolation  bool // opening punctuation for a template's expression/type
+	functionBody   bool // declared function/method implementation, not a type literal
+	typeArrow      bool // erased function type, not a runtime lexical scope
+	typeQuery      bool // identifier/private-name chain rooted in a typeof query
+	typeParameters bool // closing parameter list of an erased function type
 }
 
 // importsBunTests works on lexical tokens, so comments can separate tokens but
@@ -326,7 +327,7 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 			if token.kind == 't' && evidenceRuntimeTypeTag(tokens, i) {
 				invalid++
 			}
-			if token.kind == 'i' && !token.property {
+			if token.kind == 'i' && !token.property && !evidenceTypeQueryMember(tokens, i) {
 				mappedKey := token.text == "in" && len(stack) >= 2 && stack[len(stack)-1].text == "[" && stack[len(stack)-2].text == "{"
 				if token.text == "extends" && len(stack) > 0 {
 					stack[len(stack)-1].conditional = true
@@ -457,7 +458,8 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 	for i := len(tokens) - 1; i >= 0; i-- {
 		token := tokens[i]
 		next := i + 1
-		allowed := token.kind == 'i' && token.text != "as" && token.text != "satisfies" && token.text != "instanceof" && token.text != "in" ||
+		allowed := token.kind == 'i' && (evidenceTypeQueryMember(tokens, i) ||
+			token.text != "as" && token.text != "satisfies" && token.text != "instanceof" && token.text != "in" && token.text != "delete") ||
 			token.kind == 's' || token.kind == 'n'
 		if token.kind == 't' && token.template > 0 && !evidenceRuntimeTypeTag(tokens, i) {
 			next, allowed = i+token.template, true
@@ -466,6 +468,8 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 			switch token.text {
 			case ".", "|", "&", "=>":
 				allowed = true
+			case "#":
+				allowed = i+1 < len(tokens) && evidenceTypeQueryMember(tokens, i+1)
 			case "-":
 				allowed = evidenceNegativeType(tokens, i)
 			case "(", "[", "{":
@@ -491,7 +495,7 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 		if allowed {
 			suffixes[i] = max(next, suffixes[next])
 		}
-		if token.kind == 'i' && (token.text == "as" || token.text == "satisfies") {
+		if token.kind == 'i' && !evidenceTypeQueryMember(tokens, i) && (token.text == "as" || token.text == "satisfies") {
 			types.assertions[i] = suffixes[i+1]
 			// Adjacent erased assertions share the same terminal boundary.
 			// Type queries can themselves mention require, so walking every
@@ -552,10 +556,10 @@ func evidenceTypeMemberStart(tokens []evidenceToken, i int, memberEnds *[]int) b
 	// Modifiers precede the actual property/method name. Mark that name too,
 	// so its parameter list is not mistaken for a runtime call.
 	for tokens[i].kind == 'i' && (tokens[i].text == "readonly" || tokens[i].text == "get" || tokens[i].text == "set") &&
-		i+2 < len(tokens) && (tokens[i+1].kind == 'i' || tokens[i+1].kind == 's' || tokens[i+1].kind == 'n' ||
-		tokens[i].text == "readonly" && tokens[i+1].text == "[") {
+		i+2 < len(tokens) && (tokens[i+1].kind == 'i' || tokens[i+1].kind == 's' || tokens[i+1].kind == 'n' || tokens[i+1].text == "[") {
 		i++
 	}
+	nameEnd := i
 	parameters := i
 	if tokens[i].kind == 'i' || tokens[i].kind == 's' || tokens[i].kind == 'n' {
 		next := tokens[i+1].text
@@ -569,6 +573,24 @@ func evidenceTypeMemberStart(tokens []evidenceToken, i int, memberEnds *[]int) b
 		return false
 	}
 	evidenceTypeDelimiterEnds(tokens, memberEnds)
+	if tokens[parameters].text == "[" {
+		nameEnd = (*memberEnds)[parameters]
+		if nameEnd <= parameters || nameEnd+1 >= len(tokens) {
+			return false
+		}
+		if tokens[nameEnd+1].text == ":" {
+			tokens[i].property = true
+			tokens[nameEnd].property = true
+			return true
+		}
+		parameters = nameEnd + 1
+		if tokens[parameters].text == "?" {
+			parameters++
+		}
+		if parameters >= len(tokens) || tokens[parameters].text != "(" && tokens[parameters].text != "<" {
+			return false
+		}
+	}
 	if tokens[parameters].text == "<" {
 		end := (*memberEnds)[parameters]
 		if end <= parameters || end+1 >= len(tokens) || tokens[end+1].text != "(" {
@@ -584,6 +606,7 @@ func evidenceTypeMemberStart(tokens []evidenceToken, i int, memberEnds *[]int) b
 	if next.text == ":" || tokens[parameters].text != "[" &&
 		(next.text == "}" || next.text == ";" || next.text == "," || next.lineBefore) {
 		tokens[i].property = true
+		tokens[nameEnd].property = true
 		return true
 	}
 	return false
@@ -689,6 +712,13 @@ func evidenceRuntimeTypeOperand(tokens []evidenceToken, i int, memberEnds *[]int
 	return false
 }
 
+// Keyword properties in qualified queries are names, not runtime operators.
+// The scanner carries the query root across the receiver in constant time.
+func evidenceTypeQueryMember(tokens []evidenceToken, i int) bool {
+	return tokens[i].typeQuery && i > 0 &&
+		(tokens[i-1].text == "." || tokens[i-1].text == "?." || tokens[i-1].text == "#")
+}
+
 // A private access is runtime syntax unless its receiver belongs to a typeof
 // query. Carry that query bit through identifier chains while lexing instead
 // of rescanning arbitrarily long qualified receivers for every private name.
@@ -742,14 +772,57 @@ func evidenceLineTerminator(source string) int {
 }
 
 type evidenceParen struct {
-	control      bool
-	functionBody bool
-	forLoop      bool
-	generator    bool
-	async        bool
-	declaration  bool
-	scopeOrder   int
-	typeSyntax   bool
+	control           bool
+	functionBody      bool
+	forLoop           bool
+	generator         bool
+	async             bool
+	declaration       bool
+	scopeOrder        int
+	typeSyntax        bool
+	typeParameterHead byte // n: name, b: binding, p: pattern, t: annotation; zero: grouped type
+	braceDepth        int
+	bracketDepth      int
+	angleDepth        int
+}
+
+// A function type's parameter list can resemble a grouped return type. Track
+// its head while scanning rather than consuming a pending implementation at
+// every arrow in that return annotation.
+func markEvidenceTypeParameter(paren *evidenceParen, token evidenceToken) {
+	if paren.typeParameterHead == 0 {
+		return
+	}
+	switch token.text {
+	case ",":
+		paren.typeParameterHead = 'n'
+	case ":":
+		if paren.typeParameterHead == 'b' || paren.typeParameterHead == 'p' || paren.typeParameterHead == 't' {
+			paren.typeParameterHead = 't'
+		} else {
+			paren.typeParameterHead = 0
+		}
+	case "?":
+		if paren.typeParameterHead != 'b' && paren.typeParameterHead != 't' {
+			paren.typeParameterHead = 0
+		}
+	case "...":
+		if paren.typeParameterHead != 'n' && paren.typeParameterHead != 't' {
+			paren.typeParameterHead = 0
+		}
+	case "{", "[":
+		if paren.typeParameterHead == 'n' {
+			paren.typeParameterHead = 'p'
+		} else if paren.typeParameterHead != 't' {
+			paren.typeParameterHead = 0
+		}
+	default:
+		if paren.typeParameterHead == 'n' && token.kind == 'i' {
+			paren.typeParameterHead = 'b'
+		} else if paren.typeParameterHead != 't' {
+			paren.typeParameterHead = 0
+		}
+	}
 }
 
 // Objects and function/class expressions end an expression; statement blocks
@@ -1101,7 +1174,8 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 	typeAssertion := false
 	assertionAngles := 0
 	lineBefore := false
-	awaitUsing := false // await at a declaration boundary, not an arbitrary operand
+	var moduleDeclaration evidenceTypeAlias // n: static import clause, e: module, a: attributes
+	awaitUsing := false                     // await at a declaration boundary, not an arbitrary operand
 	for i := 0; i < len(source); {
 		if n := len(enclosingVariables); n > 0 {
 			outer := enclosingVariables[n-1]
@@ -1155,6 +1229,21 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				restrictedStatement = 3
 			} else {
 				restrictedStatement = 0
+			}
+		}
+		if moduleDeclaration.stage == 'e' && lineBefore &&
+			moduleDeclaration.braceDepth == len(braces) && moduleDeclaration.parenDepth == len(parens) &&
+			moduleDeclaration.bracketDepth == bracketDepth {
+			// A static module specifier ends a declaration, not a string
+			// expression which can continue as division on the next line.
+			canStartRegexp = true
+			statementExpected = true
+			attributes := func(keyword string) bool {
+				return strings.HasPrefix(source[i:], keyword) &&
+					(i+len(keyword) == len(source) || !identifierPart(source[i+len(keyword)]))
+			}
+			if !attributes("with") && !attributes("assert") {
+				moduleDeclaration.stage = 0
 			}
 		}
 		literalStart := c == '\'' || c == '"' || c >= '0' && c <= '9' ||
@@ -1216,6 +1305,9 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 		lineBefore = false
 		awaitUsingHead := awaitUsing
 		awaitUsing = false
+		parameterIndex := len(parens) - 1
+		parameterLevel := parameterIndex >= 0 && parens[parameterIndex].braceDepth == len(braces) &&
+			parens[parameterIndex].bracketDepth == bracketDepth && parens[parameterIndex].angleDepth == typeAngles
 		switch {
 		case c == '`':
 			open := len(tokens)
@@ -1238,6 +1330,10 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			markEvidenceMember(braces, len(parens), bracketDepth, typeAngles, tokens, &token, canStartRegexp)
 			canStartRegexp = false
 			statementExpected = false
+			if moduleDeclaration.stage == 'n' && moduleDeclaration.braceDepth == len(braces) &&
+				moduleDeclaration.parenDepth == len(parens) && moduleDeclaration.bracketDepth == bracketDepth {
+				moduleDeclaration.stage = 'e'
+			}
 		case c == '/' && canStartRegexp:
 			i++
 			inClass := false
@@ -1382,6 +1478,16 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					enclosingVariables = append(enclosingVariables, variable)
 				}
 				variable = evidenceTypeAlias{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth, angleDepth: typeAngles, stage: 'n'}
+			}
+			if token.text == "import" && statementExpected {
+				next := skipJSXTrivia(source, i)
+				if next < len(source) && source[next] != '(' && source[next] != '.' {
+					moduleDeclaration = evidenceTypeAlias{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth, stage: 'n'}
+				}
+			} else if moduleDeclaration.stage == 'e' && (token.text == "with" || token.text == "assert") &&
+				moduleDeclaration.braceDepth == len(braces) && moduleDeclaration.parenDepth == len(parens) &&
+				moduleDeclaration.bracketDepth == bracketDepth {
+				moduleDeclaration.stage = 'a'
 			}
 			if statementExpected {
 				switch token.text {
@@ -1579,6 +1685,11 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					brace.memberHead = false
 				}
 			}
+			if token.text == "=" && moduleDeclaration.stage == 'n' &&
+				moduleDeclaration.braceDepth == len(braces) && moduleDeclaration.parenDepth == len(parens) &&
+				moduleDeclaration.bracketDepth == bracketDepth {
+				moduleDeclaration.stage = 0 // TypeScript import-equals is an expression initializer
+			}
 			if variable.stage != 0 && variable.braceDepth == len(braces) && variable.parenDepth == len(parens) &&
 				variable.bracketDepth == bracketDepth && variable.angleDepth == typeAngles {
 				switch token.text {
@@ -1678,6 +1789,12 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			case "(":
 				functionParameters := pendingFunction && functionAngleDepth == typeAngles
 				paren := evidenceParen{functionBody: functionParameters, declaration: functionDeclaration, generator: functionGenerator, async: functionAsync, typeSyntax: typeSyntax}
+				paren.braceDepth = len(braces)
+				paren.bracketDepth = bracketDepth
+				paren.angleDepth = typeAngles
+				if typeSyntax {
+					paren.typeParameterHead = 'n'
+				}
 				if !paren.functionBody {
 					paren.async = len(tokens) > 0 && !token.lineBefore &&
 						(tokens[len(tokens)-1].text == "async" || tokens[len(tokens)-1].text == ">" && tokens[len(tokens)-1].async)
@@ -1715,6 +1832,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				statementExpected = false
 				if n := len(parens); n > 0 {
 					paren := parens[n-1]
+					token.typeParameters = paren.typeSyntax && paren.typeParameterHead != 0
 					parens = parens[:n-1]
 					token.async = paren.async
 					canStartRegexp = paren.control
@@ -1793,6 +1911,10 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					}
 					braces = braces[:n-1]
 				}
+				if moduleDeclaration.stage == 'a' && moduleDeclaration.braceDepth == len(braces) &&
+					moduleDeclaration.parenDepth == len(parens) && moduleDeclaration.bracketDepth == bracketDepth {
+					moduleDeclaration.stage = 'e'
+				}
 				statementExpected = canStartRegexp
 			case "<":
 				classHeader := len(classes) > 0 && classes[len(classes)-1].braceDepth == len(braces) && classes[len(classes)-1].parenDepth == len(parens) && classes[len(classes)-1].bracketDepth == bracketDepth
@@ -1829,6 +1951,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				}
 				statementExpected = false
 			case ";":
+				moduleDeclaration.stage = 0
 				if bodyPending {
 					functionBodies = functionBodies[:bodyIndex]
 				}
@@ -1873,7 +1996,8 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			case "=>":
 				token.async = len(tokens) > 0 && tokens[len(tokens)-1].async ||
 					len(tokens) > 1 && tokens[len(tokens)-1].kind == 'i' && tokens[len(tokens)-2].text == "async" && !tokens[len(tokens)-1].lineBefore
-				if bodyPending && functionBodies[bodyIndex].arrow && !canStartRegexp {
+				if bodyPending && functionBodies[bodyIndex].arrow && !canStartRegexp &&
+					!(len(tokens) > 0 && tokens[len(tokens)-1].typeParameters) {
 					token.async = functionBodies[bodyIndex].async
 					functionBodies = functionBodies[:bodyIndex]
 					typeSyntax = false // the implementation arrow ends its return annotation
@@ -1900,6 +2024,9 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				canStartRegexp = true
 				statementExpected = false
 			}
+		}
+		if parameterLevel && parameterIndex < len(parens) {
+			markEvidenceTypeParameter(&parens[parameterIndex], token)
 		}
 		if variable.stage == 'p' && (token.text == "}" || token.text == "]") &&
 			variable.braceDepth == len(braces) && variable.parenDepth == len(parens) &&

@@ -74,7 +74,10 @@ func runsBunTests(source string) bool {
 		}
 		if c == '<' || c == '>' || c >= '0' && c <= '9' {
 			end, redirect, ok := shellScopeRedirection(source, i)
-			if redirect && ok {
+			if redirect {
+				if !ok {
+					return false
+				}
 				// Retain the redirect as one opaque token. It blocks literal
 				// Bun prefixes without consuming a function-keyword position.
 				words = append(words, source[i:end])
@@ -116,6 +119,11 @@ func runsBunTests(source string) bool {
 				// zsh treats all names in this command prefix as declarations.
 				// Preserve only preceding pipeline/background command evidence.
 				words = words[:shellFunctionPrefixStart(words)]
+				if len(words) > 0 && words[len(words)-1] == "|" {
+					// Its right-hand command is complete, so a following
+					// newline cannot continue this pipeline.
+					words[len(words)-1] = ""
+				}
 				i = end
 				continue
 			}
@@ -259,7 +267,13 @@ func shellFunctionKeywordPrefix(words []string) bool {
 				return false
 			}
 			i++ // zsh's repeat count precedes the command.
-		case "if", "then", "elif", "else", "while", "until", "do", "!", "{", "noglob", "nocorrect", "coproc":
+		case "if", "elif", "while", "until":
+			// zsh's short form allows a parenthesized condition followed
+			// directly by a brace group, without then/do or a separator.
+			if i+1 < len(words) && strings.HasPrefix(words[i+1], "(") && strings.HasSuffix(words[i+1], ")") {
+				i++
+			}
+		case "then", "else", "do", "!", "{", "noglob", "nocorrect", "coproc":
 		default:
 			end, redirect, ok := shellScopeRedirection(word, 0)
 			if !redirect || !ok || end != len(word) {
@@ -436,7 +450,10 @@ func shellScopeRedirection(source string, i int) (int, bool, bool) {
 		end, ok := shellOpaque(source, i+1, ')')
 		return end, true, ok
 	}
-	if i < len(source) && (source[i] == '&' || source[i] == '>' || operator == '>' && source[i] == '|') {
+	if i < len(source) && operator == '>' && source[i] == '>' {
+		i = shellContinuationEnd(source, i+1)
+	}
+	if i < len(source) && (source[i] == '&' || operator == '<' && source[i] == '>' || operator == '>' && source[i] == '|') {
 		i = shellContinuationEnd(source, i+1)
 	}
 	for i < len(source) {
@@ -620,12 +637,12 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 				// where its body ends from the untranslated source spelling.
 				return doc, start, false
 			}
-			if start < len(source) && (source[start] == '(' || source[start] == '{') {
+			if start < len(source) && (source[start] == '(' || source[start] == '{' || source[start] == '[') {
 				end, ok := shellExpansion(source, start, false)
 				if !ok || strings.ContainsAny(source[start:end], "'\"`\\") {
 					return doc, end, false
 				}
-				// Heredoc delimiters do not perform command or parameter expansion.
+				// Heredoc delimiters do not perform command, parameter, or arithmetic expansion.
 				// Keep this entire token, including spaces and nested delimiters.
 				// More complex quoting is rejected rather than guessed.
 				delimiter.WriteByte('$')

@@ -13,6 +13,59 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 	}
 	cases := []scriptCase{
 		{
+			name:    "zsh short conditional keeps keyword function body opaque",
+			command: `if (true) { function prepare { :; bun test; }; }; printf "DONE\n"; whence -w prepare`,
+		},
+		{
+			name:    "literal command after zsh short conditional function",
+			command: "if (true) { function prepare { :; bun test; }; }\nbun test",
+			want:    true,
+		},
+		{
+			name:    "short conditional preserves ordinary function argument",
+			command: "if (true) { printf '%s\\n' function; }\nbun test",
+			want:    true,
+		},
+		{
+			name:    "newline after pipeline keyword function starts a fresh command",
+			command: ": | function prepare { :; }\nbun test\nprintf \"DONE\\n\"",
+			want:    true,
+		},
+		{
+			name:    "newline after pipeline direct function starts a fresh command",
+			command: ": | prepare() { :; }\nbun test",
+			want:    true,
+		},
+		{
+			name:    "pipeline keyword function preserves earlier Bun evidence across newline",
+			command: "bun test | function prepare { :; }\nprintf done",
+			want:    true,
+		},
+		{
+			name:    "pipeline direct function preserves earlier Bun evidence across newline",
+			command: "bun test | prepare() { :; }\nprintf done",
+			want:    true,
+		},
+		{
+			name:    "background keyword function preserves earlier Bun evidence across newline",
+			command: "bun test & function prepare { :; }\nwait; printf done",
+			want:    true,
+		},
+		{
+			name:    "background direct function preserves earlier Bun evidence across newline",
+			command: "bun test & prepare() { :; }\nwait; printf done",
+			want:    true,
+		},
+		{
+			name:    "arithmetic shaped heredoc delimiter and body are opaque",
+			command: "cat <<''$[E; bun test; E]\n$[E\nbun test\n$[E; bun test; E]\nprintf \"AFTER\\n\"",
+		},
+		{
+			name:    "literal command follows entire arithmetic shaped heredoc",
+			command: "cat <<''$[E; bun test; E]\n$[E\nbun test\n$[E; bun test; E]\nbun test",
+			want:    true,
+		},
+		{
 			name:    "redirected keyword function keeps body opaque",
 			command: `> /dev/null function prepare { :; bun test; }; printf "DONE\n"; whence -w prepare`,
 		},
@@ -1702,6 +1755,29 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			name:    "redirection is not a supported command prefix",
 			command: "<input bun test",
 		},
+	}
+	for _, operator := range []string{">>&", ">>|"} {
+		cases = append(cases,
+			scriptCase{
+				name:    "multichar redirect keeps keyword function opaque " + operator,
+				command: operator + ` /dev/null function prepare { :; bun test; }; printf "DONE\n"; whence -w prepare`,
+			},
+			scriptCase{
+				name:    "literal command after multichar redirected function " + operator,
+				command: operator + " /dev/null function prepare { :; bun test; }\nbun test",
+				want:    true,
+			},
+			scriptCase{
+				name:    "multichar redirect preserves ordinary function argument " + operator,
+				command: operator + ` /dev/null printf function; bun test`,
+				want:    true,
+			},
+			scriptCase{
+				name:    "multichar redirected function preserves earlier pipeline evidence " + operator,
+				command: "bun test | " + operator + " /dev/null function prepare { :; }\nprintf done",
+				want:    true,
+			},
+		)
 	}
 	// Direct function headers use shell-word grammar, not assignment-name
 	// grammar. Exercise both their opaque scopes and real following commands.

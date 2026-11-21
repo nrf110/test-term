@@ -622,11 +622,12 @@ func intersectsJUnitPaths(a []int, b map[int]bool) bool {
 }
 
 type junitRecordClass struct {
-	records  []*testRecord
-	paths    []int
-	status   event.Status
-	finished bool
-	preserve bool
+	records       []*testRecord
+	paths         []int
+	status        event.Status
+	finished      bool
+	preserve      bool
+	ambiguousTime bool
 }
 
 type junitOutcomeKey struct {
@@ -720,26 +721,31 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 		key := solver.groups[i].key
 		for j, class := range a.records {
 			var candidates []junitOutcomeClass
-			count := 0
 			for _, edgeID := range a.recordEdges[j] {
 				edge := a.edges[edgeID]
 				if a.viable(edge) {
 					row := a.rows[edge.row]
 					candidates = append(candidates, row)
-					if !row.key.omitted {
-						count += row.count
-					}
 				}
 			}
 			for _, record := range class.records {
-				ambiguousTime[record] = count > 1
+				previous := chosen[record]
+				ambiguous := false
 				for _, row := range candidates {
-					previous := chosen[record]
+					if row.key == previous {
+						ambiguous = row.count > 1 && !row.key.omitted
+						break
+					}
+				}
+				for _, row := range candidates {
+					// The selected row is already proved. Only ask about timing
+					// alternatives while it can still have a unique report case.
+					timing := !class.preserve && !ambiguous && !row.key.omitted && row.key != previous
 					identity := previous.omitted != row.key.omitted
 					outcome := !class.preserve && (previous.status != row.key.status ||
 						previous.failure != row.key.failure || previous.error != row.key.error ||
 						previous.hasFailure != row.key.hasFailure || previous.hasError != row.key.hasError)
-					if !identity && !outcome {
+					if !identity && !outcome && !timing {
 						continue
 					}
 					if _, err := solver.find(&junitRecordChoice{record: record, row: row.key}); err != nil {
@@ -748,20 +754,22 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 					if identity {
 						return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: report cannot identify omitted declarations", key.name, key.file)
 					}
-					if previous.status != row.key.status {
-						return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: missing inspector terminals cannot identify the owning parent", key.name, key.file)
+					if outcome {
+						if previous.status != row.key.status {
+							return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: missing inspector terminals cannot identify the owning parent", key.name, key.file)
+						}
+						return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
 					}
-					return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
+					ambiguous = true
+				}
+				if ambiguous {
+					ambiguousTime[record] = true
 				}
 			}
 		}
 	}
 	for _, a := range witness {
-		times := make([]bool, len(a.records))
-		for j, class := range a.records {
-			times[j] = ambiguousTime[class.records[0]]
-		}
-		a.apply(times)
+		a.apply(ambiguousTime)
 	}
 	return nil
 }
@@ -1481,7 +1489,6 @@ func (a *junitAssignment) assign(key declarationKey) error {
 			possible[edge.record] = append(possible[edge.record], edge.row)
 		}
 	}
-	ambiguousTime := make([]bool, len(a.records))
 	for j, rows := range possible {
 		class := a.records[j]
 		var target *junitOutcomeKey
@@ -1506,14 +1513,14 @@ func (a *junitAssignment) assign(key declarationKey) error {
 		if omitted && count != 0 {
 			return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: report cannot identify omitted declarations", key.name, key.file)
 		}
-		ambiguousTime[j] = count > 1
+		a.records[j].ambiguousTime = count > 1
 	}
-	a.apply(ambiguousTime)
+	a.apply(nil)
 	return nil
 }
 
 // Apply a proved flow only after every declaration's outcome has been checked.
-func (a *junitAssignment) apply(ambiguousTime []bool) {
+func (a *junitAssignment) apply(ambiguousTime map[*testRecord]bool) {
 	recordCursor := make([]int, len(a.records))
 	rowCursor := make([]int, len(a.rows))
 	for _, edge := range a.edges {
@@ -1529,7 +1536,7 @@ func (a *junitAssignment) apply(ambiguousTime []bool) {
 			c := row.cases[rowCursor[edge.row]]
 			rowCursor[edge.row]++
 			c.record, c.preserve = record, class.preserve
-			if ambiguousTime[edge.record] {
+			if class.ambiguousTime || ambiguousTime[record] {
 				c.Time = 0
 			}
 		}

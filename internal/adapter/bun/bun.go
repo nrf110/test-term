@@ -619,139 +619,205 @@ func readTestConfig(root string) (bunConfig, error) {
 	return config, nil
 }
 
-// Bun permits reopening tables, while the TOML decoder deliberately rejects it.
-// Let that decoder identify real table headers (not header-shaped string/array
-// contents), temporarily give reopened sections fresh keys, then merge their
-// distinct fields back. All syntax and duplicate-value checks remain enabled.
+// Bun permits reopening tables. Decode ordinary TOML directly; for reopened
+// tables, decode each declaration once and merge it immediately in source order.
+// The lexer below only finds boundaries: BurntSushi still validates all keys,
+// values and syntax. No growing prefix copies or declaration snapshots survive.
 func decodeBunConfig(source string) (map[string]any, error) {
-	type reopening struct {
-		name    string
-		key     toml.Key
-		indices []int
-		prior   map[string]any
-	}
-	var reopened []reopening
-	normalized := source
-	var reserved string
-	for {
-		var document map[string]any
-		metadata, err := toml.Decode(normalized, &document)
-		if err == nil {
-			for _, section := range reopened {
-				target, _, ok := bunConfigTable(document, section.key, section.indices)
-				if !ok {
-					return nil, fmt.Errorf("cannot reopen Bun configuration table %s", section.key)
-				}
-				fields := document[section.name].(map[string]any)
-				if err := mergeBunConfigTable(section.prior, fields, section.key, &metadata, toml.Key{section.name}); err != nil {
-					return nil, err
-				}
-				if err := mergeBunConfigTable(target, fields, section.key, nil, nil); err != nil {
-					return nil, err
-				}
-				delete(document, section.name)
+	source = strings.TrimPrefix(source, "\xef\xbb\xbf")
+	if strings.ContainsAny(source, "\r\u2028\u2029") {
+		var normalized strings.Builder
+		copied := 0
+		scanBunConfig(source, func(start, width int) {
+			if normalized.Cap() == 0 {
+				normalized.Grow(len(source))
 			}
-			return document, nil
+			normalized.WriteString(source[copied:start])
+			normalized.WriteByte('\n')
+			copied = start + width
+		}, nil)
+		if normalized.Cap() != 0 {
+			normalized.WriteString(source[copied:])
+			source = normalized.String()
 		}
-		var parseError toml.ParseError
-		if !errors.As(err, &parseError) {
-			return nil, err
+	}
+	var document map[string]any
+	_, originalErr := toml.Decode(source, &document)
+	if originalErr == nil {
+		return document, nil
+	}
+
+	var headers []int
+	scanBunConfig(source, nil, func(start int) { headers = append(headers, start) })
+	if len(headers) == 0 {
+		return nil, originalErr
+	}
+	document = make(map[string]any)
+	start, line := 0, 1
+	for section := range len(headers) + 1 {
+		end := len(source)
+		if section < len(headers) {
+			end = headers[section]
 		}
-		position := parseError.Position.Start
-		start := strings.LastIndexByte(normalized[:position], '\n') + 1
-		end := len(normalized)
-		if next := strings.IndexByte(normalized[position:], '\n'); next >= 0 {
-			end = position + next
+		var fields map[string]any
+		metadata, err := toml.Decode(source[start:end], &fields)
+		if err != nil {
+			// Keep the decoder's original input and positions paired for its
+			// detailed diagnostics; identify the section's document offset.
+			return nil, fmt.Errorf("Bun configuration section starting at line %d: %w", line, err)
 		}
-		header := strings.TrimSpace(normalized[start:end])
-		if !strings.HasPrefix(header, "[") || strings.HasPrefix(header, "[[") {
-			return nil, err
-		}
-		var section map[string]any
-		headerMetadata, headerErr := toml.Decode(header, &section)
-		if headerErr != nil || len(headerMetadata.Keys()) != 1 {
-			return nil, err
-		}
-		key := headerMetadata.Keys()[0]
-		var prefix map[string]any
-		if _, prefixErr := toml.Decode(normalized[:start], &prefix); prefixErr != nil {
-			return nil, err
-		}
-		// Reconstruct the earlier declaration state before retaining this
-		// section's target. An inline-table assignment may not overwrite an
-		// existing table, but a later table header may reopen an inline table.
-		for _, earlier := range reopened {
-			target, _, ok := bunConfigTable(prefix, earlier.key, earlier.indices)
-			if !ok {
+		if section == 0 {
+			document = fields
+			if document == nil {
+				document = make(map[string]any)
+			}
+		} else {
+			key := metadata.Keys()[0] // The independently decoded header.
+			array := strings.HasPrefix(source[start:], "[[")
+			target, err := bunConfigSection(document, key, array)
+			if err != nil {
 				return nil, err
 			}
-			fields := prefix[earlier.name].(map[string]any)
-			if mergeErr := mergeBunConfigTable(target, fields, earlier.key, nil, nil); mergeErr != nil {
-				return nil, mergeErr
+			values := fields
+			for _, part := range key {
+				switch value := values[part].(type) {
+				case map[string]any:
+					values = value
+				case []map[string]any:
+					values = value[len(value)-1]
+				}
+			}
+			if err := mergeBunConfigTable(target, values, key, &metadata, key); err != nil {
+				return nil, err
 			}
 		}
-		prior, indices, ok := bunConfigTable(prefix, key, nil)
-		if !ok {
-			// A scalar or array cannot be reopened as an ordinary table.
-			return nil, err
-		}
-		if reserved == "" {
-			// A quoted user key can spell an ASCII generated name with Unicode
-			// escapes. Include those spellings when choosing a collision-free key.
-			reserved = bunConfigUnicodeEscapeRe.ReplaceAllStringFunc(source, func(escape string) string {
-				value, unquoteErr := strconv.Unquote(`"` + escape + `"`)
-				if unquoteErr != nil {
-					return escape
+		line += strings.Count(source[start:end], "\n")
+		start = end
+	}
+	return document, nil
+}
+
+// Track strings, comments and bracket nesting without interpreting TOML values.
+// Bun accepts bare CR and Unicode line separators as syntax newlines, but their
+// bytes inside quoted keys or values must be left to the strict decoder.
+func scanBunConfig(source string, separator func(int, int), header func(int)) {
+	var quote byte
+	triple, comment, fresh := false, false, true
+	depth := 0
+	for i := 0; i < len(source); {
+		c := source[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' {
+				i++
+				if i < len(source) {
+					i++
 				}
-				return value
-			})
+				continue
+			}
+			if c == quote {
+				if !triple {
+					quote = 0
+				} else if i+2 < len(source) && source[i+1] == quote && source[i+2] == quote {
+					for i+1 < len(source) && source[i+1] == quote {
+						i++
+					}
+					quote = 0
+				}
+			}
+			i++
+			continue
 		}
-		name := "__tt_bun_reopened_" + strconv.Itoa(len(reopened))
-		for strings.Contains(reserved, name) || strings.Contains(normalized, name) {
-			name += "_"
+		width := 0
+		switch {
+		case c == '\n':
+			width = 1
+		case c == '\r':
+			width = 1
+			if i+1 < len(source) && source[i+1] == '\n' {
+				width = 2
+			} else if separator != nil {
+				separator(i, width)
+			}
+		case c == 0xe2 && i+2 < len(source) && source[i+1] == 0x80 && (source[i+2] == 0xa8 || source[i+2] == 0xa9):
+			width = 3
+			if separator != nil {
+				separator(i, width)
+			}
 		}
-		reopened = append(reopened, reopening{name: name, key: key, indices: indices, prior: prior})
-		normalized = normalized[:start] + "[" + name + "]" + normalized[end:]
+		if width != 0 {
+			comment, fresh = false, true
+			i += width
+			continue
+		}
+		if comment {
+			i++
+			continue
+		}
+		if c == '#' {
+			comment = true
+		} else if c == '"' || c == '\'' {
+			quote, triple, fresh = c, false, false
+			if i+2 < len(source) && source[i+1] == c && source[i+2] == c {
+				triple = true
+				i += 2
+			}
+		} else {
+			if c == '[' && fresh && depth == 0 && header != nil {
+				header(i)
+			}
+			switch c {
+			case '[', '{':
+				depth++
+			case ']', '}':
+				depth--
+			}
+			if c != ' ' && c != '\t' {
+				fresh = false
+			}
+		}
+		i++
 	}
 }
 
-var bunConfigUnicodeEscapeRe = regexp.MustCompile(`\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})`)
-
-// Record array-of-table indices at the header, not at the end of the document:
-// reopening a child of one element must not modify a later array element.
-func bunConfigTable(document map[string]any, key toml.Key, indices []int) (map[string]any, []int, bool) {
+// Resolve against the current array element now, rather than retaining a path
+// that would accidentally resolve to a later element at the end of decoding.
+func bunConfigSection(document map[string]any, key toml.Key, array bool) (map[string]any, error) {
 	table := document
-	resolved := indices
-	if indices == nil {
-		resolved = make([]int, len(key))
-	}
 	for i, part := range key {
-		if indices == nil {
-			resolved[i] = -1
+		last := i == len(key)-1
+		value, exists := table[part]
+		if !exists {
+			next := make(map[string]any)
+			if last && array {
+				table[part] = []map[string]any{next}
+			} else {
+				table[part] = next
+			}
+			table = next
+			continue
 		}
-		switch value := table[part].(type) {
+		switch value := value.(type) {
 		case map[string]any:
+			if last && array {
+				return nil, fmt.Errorf("cannot redefine Bun configuration table %s as an array", key)
+			}
 			table = value
 		case []map[string]any:
-			if i == len(key)-1 {
-				return nil, nil, false
-			}
-			index := len(value) - 1
-			if indices != nil {
-				index = indices[i]
-			}
-			if index < 0 || index >= len(value) {
-				return nil, nil, false
-			}
-			table = value[index]
-			if indices == nil {
-				resolved[i] = index
+			if last {
+				if !array {
+					return nil, fmt.Errorf("cannot reopen Bun configuration array %s as a table", key)
+				}
+				next := make(map[string]any)
+				table[part] = append(value, next)
+				table = next
+			} else {
+				table = value[len(value)-1]
 			}
 		default:
-			return nil, nil, false
+			return nil, fmt.Errorf("cannot reopen Bun configuration key %s as a table", key)
 		}
 	}
-	return table, resolved, true
+	return table, nil
 }
 
 func mergeBunConfigTable(target, fields map[string]any, key toml.Key, metadata *toml.MetaData, sourceKey toml.Key) error {

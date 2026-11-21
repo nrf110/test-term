@@ -2488,3 +2488,69 @@ func TestReconcileFocusedOptionalLineageOwners(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileCoupledUniqueDuration(t *testing.T) {
+	// Native Bun 1.3.5: four same-line tests under a literal "(unnamed)"
+	// suite and one under an anonymous suite. Shared ancestry forces all
+	// four nested report rows to the former, leaving one unique root row.
+	for _, completed := range []int{0, 1, 5} {
+		t.Run(fmt.Sprintf("completed=%d", completed), func(t *testing.T) {
+			session := engine.New()
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+			enterFile(t, p, "/PROJECT/duration.test.ts")
+			now := time.Unix(100, 0)
+			for i := range 2 {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/duration.test.ts","line":%d}}`, i+1, i+3))
+			}
+			for i := range 5 {
+				parent := 1
+				if i == 4 {
+					parent = 2
+				}
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"same","url":"/PROJECT/duration.test.ts","line":2}}`, i+3, parent))
+			}
+			for i := range completed {
+				start := now.Add(time.Duration(i) * 200 * time.Millisecond)
+				feed(t, p, start, fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, i+3))
+				feed(t, p, start.Add(time.Duration(25*(i+1))*time.Millisecond), fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":"pass"}}`, i+3))
+			}
+			if completed < 5 {
+				feed(t, p, now.Add(time.Second), fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, completed+3))
+			}
+			report := `<testsuites><testsuite file="duration.test.ts"><testsuite name="(unnamed)"><testcase name="same" line="2" time="0.008042"/><testcase name="same" line="2" time="0.009007"/><testcase name="same" line="2" time="0.00899"/><testcase name="same" line="2" time="0.009031"/></testsuite><testcase name="same" line="2" time="0.086257"/></testsuite></testsuites>`
+			if err := p.reconcile([]byte(report)); err != nil {
+				t.Fatal(err)
+			}
+			for i := range 5 {
+				record := p.records[i+3]
+				node := session.Get(record.stableID)
+				duration := int64(0)
+				if i == 4 {
+					duration = 86
+				}
+				if i < completed {
+					duration = int64(25 * (i + 1))
+				}
+				if node == nil || node.Status != event.StatusPass || node.DurationMs != duration {
+					t.Fatalf("test %d lost its proved outcome or duration: %+v, want %dms", i, node, duration)
+				}
+				if node.ParentID != p.records[record.found.ParentID].stableID || node.Location.File != "/PROJECT/duration.test.ts" || node.Location.Line != 2 {
+					t.Fatalf("test %d changed its live identity: %+v", i, node)
+				}
+				finishes := 0
+				for _, e := range rec.events {
+					if e.Type == event.TypeNodeFinished && e.NodeID == record.stableID {
+						finishes++
+					}
+				}
+				if finishes != 1 {
+					t.Fatalf("test %d finished %d times", i, finishes)
+				}
+			}
+			if p.running() || p.unresolved() {
+				t.Fatal("duration repair left unfinished declarations")
+			}
+		})
+	}
+}

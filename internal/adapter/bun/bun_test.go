@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -464,6 +465,7 @@ func TestBunReopenedConfigurationTables(t *testing.T) {
 		want         []string
 	}{
 		{"native test table", "[test]\nroot='.'\n[test]\ncoverage=false\n", []string{"bun:native.test.ts", "bun:tests/inner.test.ts"}},
+		{"BOM before reopened table", "\xef\xbb\xbf[test]\nroot='tests'\n[test]\ncoverage=false\n", []string{"bun:tests/inner.test.ts"}},
 		{"reenter after another table", "[test]\nroot='tests'\n[install]\noptional=false\n[test]\ncoverage=false\n", []string{"bun:tests/inner.test.ts"}},
 		{"quoted equivalent headers", "[\"te\\u0073t\"]\nroot='tests'\n['test'] # reopened\ncoverage=false\n", []string{"bun:tests/inner.test.ts"}},
 		{"dotted headers", "[test.options]\nfirst=true\n[test]\nroot='tests'\n[test.options]\nsecond=false\n", []string{"bun:tests/inner.test.ts"}},
@@ -473,6 +475,8 @@ func TestBunReopenedConfigurationTables(t *testing.T) {
 		{"multiline strings and arrays", "note=\"\"\"\n[test]\nroot='missing'\n\"\"\"\nlabels=[\n'[test]', # not a header\n'root=missing',\n]\n[test]\nroot='tests'\n[test]\ncoverage=false\n", []string{"bun:tests/inner.test.ts"}},
 		{"reserved-looking key", "\"\\u005f_tt_bun_reopened_0\"='untouched'\n[test]\nroot='tests'\n[test]\ncoverage=false\n", []string{"bun:tests/inner.test.ts"}},
 		{"array child context", "[[group]]\n[group.child]\nfirst=1\n[group.child]\nsecond=2\n[[group]]\n[group.child]\nsecond=3\n[test]\nroot='tests'\n", []string{"bun:tests/inner.test.ts"}},
+		{"indented headers", "  [test]\nroot='tests'\n\t[test] # again\ncoverage=false\n", []string{"bun:tests/inner.test.ts"}},
+		{"multiline literal and escaped quotes", "note='''\n[test]\nroot='missing'\n'''\nquoted=\"\\\"[test]\\\"\"\n[test]\nroot='tests'\n[test]\ncoverage=false\n", []string{"bun:tests/inner.test.ts"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -494,6 +498,112 @@ func TestBunReopenedConfigurationTables(t *testing.T) {
 				t.Fatalf("reopened config discovered %v; want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBunConfigurationSyntaxSeparators(t *testing.T) {
+	for _, tc := range []struct{ name, separator string }{
+		{"CR", "\r"},
+		{"line separator", "\u2028"},
+		{"paragraph separator", "\u2029"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"bunfig.toml":          "[test]" + tc.separator + "root=\"cases\"" + tc.separator,
+				"helper.ts":            `export {test} from "bun:test";`,
+				"outside.test.ts":      `import {test} from "./helper";test("outside",()=>{});`,
+				"cases/native.test.ts": `import {test} from "../helper";test("inside",()=>{});`,
+			})
+			a := New()
+			if detection, ok := a.Detect(root); !ok || detection.RootDir != root {
+				t.Fatalf("native separator was not detected: %+v, %v", detection, ok)
+			}
+			var got []string
+			if err := a.Discover(context.Background(), root, func(e event.Event) { got = append(got, e.NodeID) }); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, []string{"bun:cases/native.test.ts"}) {
+				t.Fatalf("native separator discovered %v", got)
+			}
+		})
+	}
+}
+
+func TestBunConfigurationPreservesQuotedSeparators(t *testing.T) {
+	root := t.TempDir()
+	quotedRoot := "cases\u2028and\u2029more"
+	config := "# comment ends here\u2028note=\"\"\"literal\u2028text\u2029[test]\"\"\"\r\n[test]\rroot='" + quotedRoot + "'\u2029[test]\u2028coverage=false\r"
+	document, err := decodeBunConfig(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if document["note"] != "literal\u2028text\u2029[test]" {
+		t.Fatalf("multiline quoted text changed: %q", document["note"])
+	}
+	writeBunFiles(t, root, map[string]string{
+		"bunfig.toml":                  config,
+		quotedRoot + "/native.test.ts": "",
+		"outside.test.ts":              "",
+	})
+	var got []string
+	if err := New().Discover(context.Background(), root, func(e event.Event) { got = append(got, e.NodeID) }); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, []string{"bun:" + quotedRoot + "/native.test.ts"}) {
+		t.Fatalf("quoted separators changed the configured root: %v", got)
+	}
+}
+
+func TestBunLargeReopenedConfiguration(t *testing.T) {
+	var source strings.Builder
+	source.WriteString("[test]\nroot='tests'\n")
+	for i := range 2048 {
+		source.WriteString("[test]\nunused_" + strconv.Itoa(i) + "=true\n")
+	}
+	document, err := decodeBunConfig(source.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := document["test"].(map[string]any)
+	for i := range 2048 {
+		if fields["unused_"+strconv.Itoa(i)] != true {
+			t.Fatalf("reopened section %d was lost", i)
+		}
+	}
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{
+		"bunfig.toml":         source.String(),
+		"top.test.ts":         "",
+		"tests/inner.test.ts": "",
+	})
+	a := New()
+	if detection, ok := a.Detect(root); !ok || detection.RootDir != root {
+		t.Fatalf("large reopened configuration was not detected: %+v, %v", detection, ok)
+	}
+	var got []string
+	if err := a.Discover(context.Background(), root, func(e event.Event) { got = append(got, e.NodeID) }); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, []string{"bun:tests/inner.test.ts"}) {
+		t.Fatalf("large configuration ignored test.root: %v", got)
+	}
+	if _, err := decodeBunConfig(source.String() + "[test]\nunused_0=false\n"); err == nil {
+		t.Fatal("large configuration lost duplicate-key validation")
+	}
+}
+
+func TestBunReopenedConfigurationArrayOrder(t *testing.T) {
+	document, err := decodeBunConfig("[[group]]\n[group.child]\nfirst=1\n[group.child]\nsecond=2\n[[group.entries]]\nvalue='first'\n[[group.entries]]\nvalue='second'\n[[group]]\n[group.child]\nsecond=3\n[group.child]\nthird=4\n[test]\nroot='tests'\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []map[string]any{
+		{"child": map[string]any{"first": int64(1), "second": int64(2)}, "entries": []map[string]any{{"value": "first"}, {"value": "second"}}},
+		{"child": map[string]any{"second": int64(3), "third": int64(4)}},
+	}
+	if !reflect.DeepEqual(document["group"], want) {
+		t.Fatalf("array elements or declaration order changed: %#v", document["group"])
 	}
 }
 

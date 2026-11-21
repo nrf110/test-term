@@ -96,7 +96,7 @@ Install [Bun](https://bun.com/docs/installation) 1.3.5 or newer on PATH, then ru
 `tt` in a project using `bun:test`. No reporter package or npm install is needed.
 Using Bun only as a package manager or to launch Vitest does not enable this adapter.
 Quoted command examples (including ANSI-C strings), nested command substitutions,
-heredoc input (including ANSI-C quoting, literal substitution-shaped delimiters,
+heredoc input (including ANSI-C quoting, literal substitution/arithmetic-shaped delimiters,
 continued logical lines, and indented continued headers), BOM-prefixed hashbangs, commented-out imports,
 and JSX text remain opaque to detection, including JSX tag comments and generic
 components. Backslash-newline continuations preserve expansion openers and logical
@@ -104,10 +104,10 @@ comment boundaries, and can join `&&` and `||` command prefixes. Continued `<<`
 operators inside opaque command scopes conservatively provide no script evidence.
 Arithmetic expansions, including zsh `$[...]`, keep subscripts opaque and distinguish
 shifts from heredocs. Function bodies stay opaque, including keyword-only definitions
-after pipelines/background commands, leading redirections, zsh `coproc`/`repeat`
-prefixes, or parenthesized `case` arms, multiple zsh names, and negation, `time`,
-grouping, or zsh modifiers. `command -v`/`-V` operands remain ordinary query arguments.
-Empty array assignments preserve
+after pipelines/background commands, multi-character leading redirections, zsh short
+conditionals, `coproc`/`repeat` prefixes, parenthesized `case` arms, multiple zsh names,
+and negation, `time`, grouping, or zsh modifiers. `command -v`/`-V` operands remain ordinary query arguments.
+Empty array assignments and completed function pipelines preserve
 following command prefixes. Nested parameter-default braces remain opaque;
 unsupported compound function bodies and command substitutions, including redirected
 compounds and zsh `repeat`/`foreach` scopes, provide no script evidence.
@@ -136,7 +136,8 @@ including complete template-literal types with negative numeric interpolations.
 Negative literal types after `keyof` and predicate `is`, contextual `await`/`yield`
 predicate parameters, modifier-prefixed newline members after completed return types,
 setters, unnamed call signatures, readonly indexes, and unannotated or generic/optional
-method signatures are recognized.
+methods, including computed method/accessor names, are recognized. Erased type queries
+with private or keyword-named members preserve callee and module-argument assertions.
 JSX qualified names, self-closing tags,
 and closing tags accept native trivia without exposing literal child text as code.
 JSX and template expression containers preserve argument boundaries. Type-argument
@@ -181,6 +182,8 @@ assertion types, and `extends` operands preserve regexp/division context. Standa
 whitespace, and trailing-comma calls are honored. Parameter defaults remain opaque,
 while genuine command prefixes after them still count.
 Contextual `let in`/`let instanceof` expressions are not mistaken for binding declarations.
+Semicolonless static imports restore following regexp statements; function-shaped
+return annotations retain their pending async implementation context.
 
 Discovery lists test files without executing them and honors the case-sensitive
 `scripts` property in `package.json` and `[test].root` keys in `bunfig.toml`,
@@ -192,8 +195,10 @@ changing their values or script contents. The first top-level `scripts` property
 wins; duplicate script names retain their last nonempty string value, matching
 native Bun. Empty and non-string values do not erase earlier commands or suppress
 valid native-test commands in other entries.
-Bun-compatible TOML table reopenings merge distinct fields; duplicate values and
-scalar/table conflicts remain configuration errors.
+Bun-compatible TOML table reopenings merge distinct fields in source order without
+reparsing or retaining growing document prefixes. A leading BOM and native CR/U+2028/
+U+2029 syntax line separators are accepted without rewriting quoted values. Duplicate
+values and scalar/table conflicts remain configuration errors.
 Relative `test.root` values resolve from the physical project directory, including
 projects opened through symlinks;
 missing or dangling configured roots produce discovery errors. A matching test
@@ -235,6 +240,9 @@ Focused runs can omit unstarted declarations; these become skipped only after li
 execution and ancestry establish which subset the report identifies. Coupled
 reconciliation can exchange optional owners with omitted declarations; ambiguous
 omissions remain reporting errors.
+Recovered durations use only globally feasible ancestry assignments: a uniquely
+identified report case retains its duration, while genuinely ambiguous duplicate
+timings remain zero.
 Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
 duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.

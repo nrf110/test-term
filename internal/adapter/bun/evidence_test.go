@@ -1334,12 +1334,13 @@ func TestDetectBunEvidenceASIAndRuntimeTypes(t *testing.T) {
 func TestDetectBunEvidenceSourceBoundaries(t *testing.T) {
 	// Bun resolves complete member signatures as erased type syntax, including
 	// unannotated methods. Runtime arrows and private accesses remain expressions.
-	cases := []struct {
+	type evidenceCase struct {
 		name   string
 		source string
 		ext    string
 		want   bool
-	}{
+	}
+	cases := []evidenceCase{
 		{"newline setter", "const {test}=require<{foo:void\nset bar(value:string)}>(\"bun:test\");test(\"native setter\",()=>{});", ".ts", true},
 		{"newline unnamed call", "const {test}=require<{foo:number\n(name:string):void}>(\"bun:test\");test(\"native call\",()=>{});", ".ts", true},
 		{"newline unannotated method", "const {test}=require<{foo:void\nbar()}>(\"bun:test\");test(\"native method\",()=>{});", ".ts", true},
@@ -1379,6 +1380,74 @@ func TestDetectBunEvidenceSourceBoundaries(t *testing.T) {
 		{"BOM hashbang opaque module text", "\ufeff#!require(\"bun:test\")\nconsole.log(\"HASHBANG_OK\");", ".js", false},
 		{"BOM hashbang retains following module", "\ufeff#!require(\"ordinary\")\nrequire(\"bun:test\");", ".js", true},
 		{"BOM without hashbang retains module", "\ufeffrequire(\"bun:test\");", ".js", true},
+		{"private query asserted callee", `class X{#loader=require;load(other:X){return (require as typeof other.#loader)("bun:test");}}new X().load(new X()).test("native private asserted require",()=>{});`, ".ts", true},
+		{"qualified private query satisfies callee", `class X{#loader=require;load(other:X){const holder={other};return (require satisfies typeof holder.other.#loader)("bun:test");}}`, ".tsx", true},
+		{"private query asserted module", `class X{#module="bun:test";load(other:X){return require("bun:test" as typeof other.#module);}}`, ".ts", true},
+		{"private query satisfies grouped module", `class X{#module="bun:test";load(other:X){return import(("bun:test" satisfies typeof other.#module));}}`, ".ts", true},
+		{"private query assertion retains concatenation", `class X{#module="bun:test";load(other:X){return require("bun:test" as typeof other.#module+"other");}}`, ".ts", false},
+		{"private query does not erase runtime callee access", `class X{#loader=require;load(other:X){return (require as typeof other).#loader("bun:test");}}`, ".ts", false},
+		{"newline computed getter after void", "const {test}=require<{foo:void\nget [Symbol.toStringTag]():string}>(\"bun:test\");test(\"native computed getter\",()=>{});", ".ts", true},
+		{"newline computed setter after void", "require<{foo:void\nset [Symbol.toStringTag](value:string)}>(\"bun:test\");", ".ts", true},
+		{"newline computed method after void", "require<{foo:void\n[Symbol.iterator]():Iterator<unknown>}>(\"bun:test\");", ".ts", true},
+		{"newline unannotated computed method", "require<{foo:number\n[Symbol.iterator]()}>(\"bun:test\");", ".ts", true},
+		{"newline generic computed method after closed type", "require<{foo:Array<number>\n[Symbol.iterator]<T>():T}>(\"bun:test\");", ".ts", true},
+		{"newline optional computed method after tuple", "require<{foo:[number,string]\n[Symbol.iterator]?():unknown}>(\"bun:test\");", ".ts", true},
+		{"newline computed getter after grouped type", "require<{foo:(number|string)\nget [Symbol.toStringTag]():string}>(\"bun:test\");", ".ts", true},
+		{"newline computed setter after method", "require<{foo():number\nset [Symbol.toStringTag](value:string)}>(\"bun:test\");", ".ts", true},
+		{"newline computed method other module", "require<{foo:void\n[Symbol.iterator]():unknown}>(\"ordinary\");", ".ts", false},
+		{"computed method implementation is runtime", "const value=(require < {foo:0,\n[Symbol.iterator](){return 0;}},1 > (\"bun:test\"));", ".ts", false},
+		{"computed getter implementation is runtime", "const value=(require < {foo:0,\nget [Symbol.toStringTag](){return \"\";}},1 > (\"bun:test\"));", ".ts", false},
+		{"async function-shaped return annotation", `const f=async ():()=>number=>await /require("bun:test")/.test("");console.log(await f());`, ".ts", false},
+		{"async named function-shaped return annotation", `const f=async ():(x:number)=>number=>await /require("bun:test")/.test("");`, ".ts", false},
+		{"async destructured function-shaped return annotation", `const f=async ():({x}:{x:number})=>number=>await /require("bun:test")/.test("");`, ".ts", false},
+		{"async array-pattern function-shaped return annotation", `const f=async ():([x]:[number])=>number=>await /require("bun:test")/.test("");`, ".ts", false},
+		{"async rest function-shaped return annotation", `const f=async ():(...args:number[])=>number=>await /require("bun:test")/.test("");`, ".ts", false},
+		{"async generic function-shaped return annotation", `const f=async ():<T>()=>T=>await /require("bun:test")/.test("");`, ".ts", false},
+		{"async nested function-shaped return annotation", `const f=async ():()=>()=>number=>await /require("bun:test")/.test("");`, ".ts", false},
+		{"async grouped function return annotation", `const f=async ():(()=>number)=>await /require("bun:test")/.test("");`, ".ts", false},
+		{"async grouped union return annotation", `const f=async ():(number|string)=>await /require("bun:test")/.test("");`, ".ts", false},
+		{"async function return typed block implementation", `const f=async ():()=>number=>{return await /require("bun:test")/.test("");};`, ".ts", false},
+		{"async callable annotation retains actual module", `const f=async ():()=>number=>await require("bun:test");`, ".ts", true},
+		{"async callable annotation does not taint ordinary arrow", `const f=async ():()=>number=>()=>{const await=8;return await/require("bun:test");};`, ".ts", true},
+		{"semicolonless side effect import before regexp", "import \"node:fs\"\n/require(\"bun:test\")/.test(\"\");\nconsole.log(\"REGEXP_ONLY_OK\");", ".ts", false},
+		{"semicolonless default import before regexp", "import fs from \"node:fs\"\n/require(\"bun:test\")/.test(\"\");", ".js", false},
+		{"semicolonless named import before regexp", "import {readFileSync as read} from \"node:fs\"\n/require(\"bun:test\")/.test(\"\");", ".ts", false},
+		{"semicolonless namespace import before regexp", "import * as fs from \"node:fs\"\n/require(\"bun:test\")/.test(\"\");", ".ts", false},
+		{"commented static import boundary", "import \"node:fs\"/*\n*//require(\"bun:test\")/.test(\"\");", ".ts", false},
+		{"import attributes before regexp", "import data from \"./data.json\" with {type:\"json\"}\n/require(\"bun:test\")/.test(\"\");", ".ts", false},
+		{"static import preserves actual following module", "import \"node:fs\"\n/ordinary/.test(\"\");require(\"bun:test\");", ".ts", true},
+		{"ordinary string expression keeps division", "\"8\"\n/require(\"bun:test\");", ".ts", true},
+		{"ordinary string after static import keeps division", "import \"node:fs\"\n\"8\"\n/require(\"bun:test\");", ".ts", true},
+		{"dynamic import keeps division", "import(\"node:fs\")\n/require(\"bun:test\");", ".ts", true},
+		{"import meta keeps division", "import.meta\n/require(\"bun:test\");", ".ts", true},
+		{"import equals does not capture later string", "import fs=require(\"node:fs\");\"8\"\n/require(\"bun:test\");", ".ts", true},
+		{"real in operator remains runtime", `const value=(require < ("key" in {}),1 > ("bun:test"));`, ".ts", false},
+		{"real instanceof operator remains runtime", `const value=(require < ({} instanceof Object),1 > ("bun:test"));`, ".ts", false},
+		{"real delete operator remains runtime", `const holder={value:0};const value=(require < delete holder.value,1 > ("bun:test"));`, ".ts", false},
+		{"in after assertion does not erase runtime callee", `(require as unknown in {})("bun:test");`, ".ts", false},
+		{"instanceof after assertion does not erase runtime callee", `(require as unknown instanceof Object)("bun:test");`, ".ts", false},
+	}
+	for _, keyword := range []string{"in", "instanceof", "as", "satisfies", "delete"} {
+		for _, assertion := range []string{"as", "satisfies"} {
+			cases = append(cases, evidenceCase{
+				"qualified " + keyword + " query " + assertion + " callee",
+				`const holder={` + keyword + `:require};(require ` + assertion + ` typeof holder.` + keyword + `)("bun:test");`,
+				".ts", true,
+			}, evidenceCase{
+				"qualified " + keyword + " query " + assertion + " module",
+				`const holder={` + keyword + `:"bun:test"};require("bun:test" ` + assertion + ` typeof holder.` + keyword + `);`,
+				".ts", true,
+			})
+		}
+		cases = append(cases, evidenceCase{
+			"qualified " + keyword + " query generic",
+			`const holder={` + keyword + `:require};require<typeof holder.` + keyword + `>("bun:test");`,
+			".ts", true,
+		}, evidenceCase{
+			"qualified " + keyword + " query retains runtime suffix",
+			`const holder={` + keyword + `:"bun:test"};require("bun:test" as typeof holder.` + keyword + `+"other");`,
+			".ts", false,
+		})
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
