@@ -861,7 +861,7 @@ func (s *junitCoupling) find(choice *junitRecordChoice) ([]*junitAssignment, err
 		}
 		assignments = append(assignments, a)
 	}
-	coherent, scope, lineage := s.coherent(assignments)
+	coherent, lineage := s.coherent(assignments)
 	if coherent {
 		return assignments, nil
 	}
@@ -891,18 +891,6 @@ func (s *junitCoupling) find(choice *junitRecordChoice) ([]*junitAssignment, err
 		}
 		delete(s.targets, key)
 	}
-	if scope != nil {
-		for _, decision := range []int8{-1, 1} {
-			s.constraints[scope] = decision
-			result, err := s.find(choice)
-			if err == nil {
-				delete(s.constraints, scope)
-				return result, nil
-			}
-			unresolved = err
-		}
-		delete(s.constraints, scope)
-	}
 	s.failed[state] = true
 	return nil, unresolved
 }
@@ -912,117 +900,177 @@ type junitPathRequirement struct {
 	target  int
 }
 
-// First ask whether the chosen compressed flow already has a coherent suite
-// interpretation. Equal sibling requirements are one constraint, not thousands.
-// Choices occurring in only one distinct requirement remain independent and
-// need no branching, including long chains of optional anonymous scopes.
-func (s *junitCoupling) coherent(assignments []*junitAssignment) (bool, *testRecord, *junitLineage) {
+// Check the chosen compressed flow jointly, rather than choosing the optional
+// scopes separately for each report path. Equal concrete lineages are one
+// requirement, including siblings from different declaration keys.
+func (s *junitCoupling) coherent(assignments []*junitAssignment) (bool, *junitLineage) {
 	targets := make(map[junitLineageKey]int)
 	var requirements []junitPathRequirement
-	uses := make(map[*testRecord]int)
-	var branch *testRecord
 	var conflicting *junitLineage
 	for _, a := range assignments {
 		a.eachChosen(func(record *testRecord, row junitOutcomeKey) {
-			if conflicting != nil {
-				return
-			}
-			if row.omitted {
+			if conflicting != nil || row.omitted {
 				return
 			}
 			lineage := s.ancestry[record]
 			key := lineage.key()
 			if target, seen := targets[key]; seen {
 				if target != row.path {
-					// No interpretation of one lineage can reach two targets.
-					// Let the outer search bind its target and rebuild the flow.
 					conflicting = &lineage
 				}
 				return
 			}
 			targets[key] = row.path
 			requirements = append(requirements, junitPathRequirement{lineage, row.path})
-			for _, scope := range lineage.scopes {
-				if scope.found.Name == "(unnamed)" && s.constraints[scope] == 0 {
-					uses[scope]++
-					if uses[scope] == 2 {
-						branch = scope
-					}
-				}
-			}
 		})
 		if conflicting != nil {
-			return false, nil, conflicting
+			return false, conflicting
 		}
 	}
-	choices := make(map[*testRecord]int8, len(s.constraints))
-	for scope, decision := range s.constraints {
-		choices[scope] = decision
+	if s.matchRequirements(requirements) {
+		return true, nil
 	}
-	ok, conflict := s.matchRequirements(requirements, uses, choices)
-	if conflict != nil {
-		branch = conflict
+	// Feasibility already considers every shared include/omit interpretation.
+	// A different flow can only help by changing a concrete lineage's target;
+	// branching on its individual scopes would enumerate equivalent prefixes.
+	for _, requirement := range requirements {
+		if _, bound := s.targets[requirement.lineage.key()]; !bound {
+			lineage := requirement.lineage
+			return false, &lineage
+		}
 	}
-	return ok, branch, nil
+	return false, nil
 }
 
-func (s *junitCoupling) matchRequirements(requirements []junitPathRequirement, uses map[*testRecord]int, choices map[*testRecord]int8) (bool, *testRecord) {
-	for {
-		changed := false
-		var branch *testRecord
-		for _, requirement := range requirements {
-			pattern := s.paths.pattern(requirement.lineage, choices)
-			if _, ok := slices.BinarySearch(s.paths.matching(pattern), requirement.target); !ok {
-				for _, scope := range requirement.lineage.scopes {
-					if uses[scope] > 1 && s.constraints[scope] == 0 {
-						return false, scope
-					}
-				}
-				return false, nil
-			}
-			for i, scope := range requirement.lineage.scopes {
-				if uses[scope] < 2 || choices[scope] != 0 {
-					continue
-				}
-				keep, drop := pattern, pattern
-				keep.keep |= uint64(1) << i
-				drop.drop |= uint64(1) << i
-				_, canKeep := slices.BinarySearch(s.paths.matching(keep), requirement.target)
-				_, canDrop := slices.BinarySearch(s.paths.matching(drop), requirement.target)
-				if !canKeep && !canDrop {
-					return false, scope
-				}
-				if canKeep != canDrop {
-					choices[scope] = -1
-					if canKeep {
-						choices[scope] = 1
-					}
-					changed = true
-					// Refresh the pattern before testing another position.
-					pattern = s.paths.pattern(requirement.lineage, choices)
-				} else {
-					branch = scope
-				}
-			}
+type junitRequirementPosition struct {
+	requirement int
+	incoming    int
+	terminal    bool
+}
+
+type junitRequirementNode struct {
+	scope     *testRecord
+	parent    int
+	children  []int
+	positions []junitRequirementPosition
+	memo      map[string]bool
+}
+
+// Run the report-path automata together over the concrete scope forest. At a
+// shared scope every active requirement makes the same keep/drop transition.
+// Memoizing their consumed prefixes coalesces all equivalent choices (for
+// example, the exponentially many subsets of a long unnamed prefix).
+//
+// Requirements can start at different nodes because Bun retains only the
+// nearest 64 scopes. A new requirement starts its own automaton there, without
+// resetting requirements already traversing that scope. Disjoint branches
+// share no later choices and can be checked independently.
+func (s *junitCoupling) matchRequirements(requirements []junitPathRequirement) bool {
+	nodes := []junitRequirementNode{{}}
+	byScope := make(map[*testRecord]int)
+	targets := make([][]string, len(requirements))
+	for i, requirement := range requirements {
+		for path := requirement.target; path != 0; path = s.paths.index.nodes[path].parent {
+			targets[i] = append(targets[i], s.paths.index.nodes[path].name)
 		}
-		if changed {
+		slices.Reverse(targets[i])
+		if len(requirement.lineage.scopes) == 0 {
+			if len(targets[i]) != 0 {
+				return false
+			}
 			continue
 		}
-		if branch == nil {
-			return true, nil
-		}
-		for _, decision := range []int8{-1, 1} {
-			next := make(map[*testRecord]int8, len(choices)+1)
-			for scope, value := range choices {
-				next[scope] = value
+		parent, incoming := 0, -1
+		for j, scope := range requirement.lineage.scopes {
+			id, ok := byScope[scope]
+			if !ok {
+				id = len(nodes)
+				byScope[scope] = id
+				nodes = append(nodes, junitRequirementNode{scope: scope})
 			}
-			next[branch] = decision
-			if ok, _ := s.matchRequirements(requirements, uses, next); ok {
-				return true, nil
+			if parent != 0 {
+				nodes[id].parent = parent
 			}
+			position := len(nodes[id].positions)
+			nodes[id].positions = append(nodes[id].positions, junitRequirementPosition{
+				requirement: i,
+				incoming:    incoming,
+				terminal:    j == len(requirement.lineage.scopes)-1,
+			})
+			parent, incoming = id, position
 		}
-		return false, branch
 	}
+	for i := 1; i < len(nodes); i++ {
+		parent := nodes[i].parent
+		nodes[parent].children = append(nodes[parent].children, i)
+	}
+	var visit func(int, []byte) bool
+	visit = func(id int, consumed []byte) bool {
+		node := &nodes[id]
+		key := string(consumed)
+		if feasible, seen := node.memo[key]; seen {
+			return feasible
+		}
+		name := nativeJUnitName(node.scope.found.Name)
+		decision := s.constraints[node.scope]
+		next := make([]byte, len(consumed))
+		for _, keep := range []bool{false, true} {
+			if (!keep && (name != "(unnamed)" || decision == 1)) || (keep && decision == -1) {
+				continue
+			}
+			feasible := true
+			for i, position := range node.positions {
+				at := int(consumed[i])
+				target := targets[position.requirement]
+				if keep {
+					if at == len(target) || target[at] != name {
+						feasible = false
+						break
+					}
+					at++
+				}
+				if position.terminal && at != len(target) {
+					feasible = false
+					break
+				}
+				next[i] = byte(at)
+			}
+			if !feasible {
+				continue
+			}
+			for _, childID := range node.children {
+				child := &nodes[childID]
+				positions := make([]byte, len(child.positions))
+				for i, position := range child.positions {
+					if position.incoming >= 0 {
+						positions[i] = next[position.incoming]
+					}
+				}
+				if !visit(childID, positions) {
+					feasible = false
+					break
+				}
+			}
+			if feasible {
+				if node.memo == nil {
+					node.memo = make(map[string]bool)
+				}
+				node.memo[key] = true
+				return true
+			}
+		}
+		if node.memo == nil {
+			node.memo = make(map[string]bool)
+		}
+		node.memo[key] = false
+		return false
+	}
+	for _, root := range nodes[0].children {
+		if !visit(root, make([]byte, len(nodes[root].positions))) {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *junitAssignment) eachChosen(visit func(*testRecord, junitOutcomeKey)) {

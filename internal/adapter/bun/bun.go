@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -179,59 +181,85 @@ func (pkg *bunPackageManifest) UnmarshalJSON(contents []byte) error {
 }
 
 // Normalize Bun's manifest extensions only after strict decoding fails. Compact
-// into the owned buffer, using separate output only for single-quoted strings.
+// into the owned buffer until an expanded escape or number needs separate output.
 func normalizeBunPackageJSON(contents []byte) []byte {
 	contents = bytes.TrimPrefix(contents, []byte("\xef\xbb\xbf"))
 	out := contents[:0]
 	separate := false
+	grow := func() {
+		if !separate {
+			buffer := make([]byte, len(out), len(out)+3*(len(contents)-len(out)))
+			copy(buffer, out)
+			out = buffer
+			separate = true
+		}
+	}
 	comma := -1
 	for i := 0; i < len(contents); {
-		switch contents[i] {
-		case '"':
-			end := i + 1
-			for end < len(contents) && contents[end] != '"' {
-				if contents[end] == '\\' {
-					end++
-				}
-				end++
-			}
-			if end >= len(contents) {
+		if c := contents[i]; c == '-' || c == '.' || c >= '0' && c <= '9' {
+			number, width := normalizeBunPackageNumber(contents[i:])
+			if width == 0 {
 				return nil
 			}
-			out = append(out, contents[i:end+1]...)
-			i = end + 1
+			if len(number) > width {
+				grow()
+			}
+			out = append(out, number...)
+			i += width
 			comma = -1
 			continue
-		case '\'':
-			if !separate {
-				buffer := make([]byte, len(out), len(contents)+2)
-				copy(buffer, out)
-				out = buffer
-				separate = true
-			}
+		}
+		switch contents[i] {
+		case '"', '\'':
+			quote := contents[i]
 			out = append(out, '"')
 			i++
-			for i < len(contents) && contents[i] != '\'' {
-				c := contents[i]
-				i++
-				if c == '\\' {
-					if i == len(contents) {
+			start := i
+			for i < len(contents) && contents[i] != quote {
+				if contents[i] == '\\' {
+					if i+1 >= len(contents) {
 						return nil
 					}
-					c = contents[i]
-					i++
-					if c == '\'' {
-						return nil // Bun permits JSON escapes, not JavaScript's \'.
+					escape := contents[i+1]
+					if escape == 'x' || escape == 'v' {
+						out = append(out, contents[start:i]...)
+						grow()
+						if escape == 'x' {
+							if i+3 >= len(contents) {
+								return nil
+							}
+							if _, ok := shellHexDigit(contents[i+2]); !ok {
+								return nil
+							}
+							if _, ok := shellHexDigit(contents[i+3]); !ok {
+								return nil
+							}
+							out = append(out, '\\', 'u', '0', '0', contents[i+2], contents[i+3])
+							i += 4
+						} else {
+							out = append(out, '\\', 'u', '0', '0', '0', 'b')
+							i += 2
+						}
+						start = i
+						continue
 					}
-					out = append(out, '\\')
-				} else if c == '"' {
-					out = append(out, '\\')
+					i += 2 // Leave standard JSON escapes for the strict decoder.
+					continue
 				}
-				out = append(out, c)
+				if quote == '\'' && contents[i] == '"' {
+					out = append(out, contents[start:i]...)
+					grow()
+					out = append(out, '\\', '"')
+					i++
+					start = i
+					continue
+				}
+				i++
 			}
-			if i == len(contents) {
+			if i >= len(contents) {
 				return nil
 			}
+			out = append(out, contents[start:i]...)
 			out = append(out, '"')
 			i++
 			comma = -1
@@ -289,6 +317,178 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 		i++
 	}
 	return out
+}
+
+// Preserve numeric values while converting native literal spellings to JSON.
+// Ordinary JSON numbers borrow their original bytes without an allocation.
+func normalizeBunPackageNumber(source []byte) ([]byte, int) {
+	i := 0
+	negative := source[0] == '-'
+	if negative {
+		i++
+	}
+	if i == len(source) {
+		return nil, 0
+	}
+	start := i
+	if source[i] == '0' && i+1 < len(source) {
+		base := 0
+		switch source[i+1] {
+		case 'x', 'X':
+			base = 16
+		case 'o', 'O':
+			base = 8
+		case 'b', 'B':
+			base = 2
+		}
+		if base != 0 {
+			i += 2
+			end, _ := bunPackageDigits(source, i, base)
+			if end <= i || !bunPackageNumberEnd(source, end) {
+				return nil, 0
+			}
+			return bunPackageInteger(source[i:end], base, negative), end
+		}
+	}
+	integerEnd, separated := bunPackageDigits(source, i, 10)
+	if integerEnd < 0 {
+		return nil, 0
+	}
+	i = integerEnd
+	fractionStart, fractionEnd := -1, -1
+	if i < len(source) && source[i] == '.' {
+		i++
+		fractionStart = i
+		var separator bool
+		fractionEnd, separator = bunPackageDigits(source, i, 10)
+		if fractionEnd < 0 || integerEnd == start && fractionEnd == i {
+			return nil, 0
+		}
+		separated = separated || separator
+		i = fractionEnd
+	} else if integerEnd == start {
+		return nil, 0
+	}
+	exponent := -1
+	if i < len(source) && (source[i] == 'e' || source[i] == 'E') {
+		exponent = i
+		i++
+		if i < len(source) && (source[i] == '-' || source[i] == '+') {
+			i++
+		}
+		end, separator := bunPackageDigits(source, i, 10)
+		if end <= i {
+			return nil, 0
+		}
+		separated = separated || separator
+		i = end
+	}
+	if !bunPackageNumberEnd(source, i) {
+		return nil, 0
+	}
+	leadingZero := integerEnd-start > 1 && source[start] == '0'
+	if leadingZero {
+		octal := true
+		for _, c := range source[start:integerEnd] {
+			if c == '_' {
+				return nil, 0
+			}
+			octal = octal && c <= '7'
+		}
+		if octal {
+			if fractionStart >= 0 || exponent >= 0 {
+				return nil, 0
+			}
+			return bunPackageInteger(source[start:integerEnd], 8, negative), i
+		}
+	}
+	if !leadingZero && !separated && integerEnd > start &&
+		(fractionStart < 0 || fractionEnd > fractionStart) {
+		return source[:i], i
+	}
+	out := make([]byte, 0, i+2)
+	if negative {
+		out = append(out, '-')
+	}
+	integer := bytes.TrimLeft(source[start:integerEnd], "0")
+	if len(integer) == 0 {
+		out = append(out, '0')
+	} else {
+		for _, c := range integer {
+			if c != '_' {
+				out = append(out, c)
+			}
+		}
+	}
+	if fractionStart >= 0 {
+		out = append(out, '.')
+		if fractionStart == fractionEnd {
+			out = append(out, '0')
+		} else {
+			for _, c := range source[fractionStart:fractionEnd] {
+				if c != '_' {
+					out = append(out, c)
+				}
+			}
+		}
+	}
+	if exponent >= 0 {
+		for _, c := range source[exponent:i] {
+			if c != '_' {
+				out = append(out, c)
+			}
+		}
+	}
+	return out, i
+}
+
+func bunPackageDigits(source []byte, start, base int) (int, bool) {
+	i, separated := start, false
+	for i < len(source) {
+		if value, ok := shellHexDigit(source[i]); ok && int(value) < base {
+			i++
+			continue
+		}
+		if source[i] != '_' {
+			break
+		}
+		if i == start || i+1 == len(source) {
+			return -1, false
+		}
+		if value, ok := shellHexDigit(source[i+1]); !ok || int(value) >= base {
+			return -1, false
+		}
+		separated = true
+		i++
+	}
+	return i, separated
+}
+
+func bunPackageNumberEnd(source []byte, end int) bool {
+	if end == len(source) {
+		return true
+	}
+	if strings.ContainsRune(",]}/ \t\r\n\v\f", rune(source[end])) {
+		return true
+	}
+	r, _ := utf8.DecodeRune(source[end:])
+	return unicode.Is(unicode.Zs, r) || r == '\u2028' || r == '\u2029' || r == '\ufeff'
+}
+
+func bunPackageInteger(digits []byte, base int, negative bool) []byte {
+	if bytes.IndexByte(digits, '_') >= 0 {
+		digits = bytes.ReplaceAll(digits, []byte("_"), nil)
+	}
+	out := make([]byte, 0, 21)
+	if negative {
+		out = append(out, '-')
+	}
+	if value, err := strconv.ParseUint(string(digits), base, 64); err == nil {
+		return strconv.AppendUint(out, value, 10)
+	}
+	var value big.Int
+	value.SetString(string(digits), base) // Digits were validated before conversion.
+	return value.Append(out, 10)
 }
 
 type bunConfig struct {

@@ -62,6 +62,57 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "keyword function after pipeline keeps body opaque",
+			command: `: | function prepare { :; bun test; }; printf done`,
+		},
+		{
+			name:    "literal command after pipeline prefixed keyword function",
+			command: `: | function prepare { :; bun test; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "keyword function after background job keeps body opaque",
+			command: `: & function prepare { :; bun test; }; wait; printf done`,
+		},
+		{
+			name:    "literal command after background prefixed keyword function",
+			command: `: & function prepare { :; bun test; }; wait; bun test`,
+			want:    true,
+		},
+		{
+			name:    "keyword function in case arm keeps body opaque",
+			command: `case native in native) function prepare { :; bun test; };; esac; printf done`,
+		},
+		{
+			name:    "literal command after keyword function in case arm",
+			command: `case native in native) function prepare { :; bun test; };; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "ordinary function keyword argument is not evidence",
+			command: `printf function`,
+		},
+		{
+			name:    "literal command after ordinary function keyword argument",
+			command: `printf function; bun test`,
+			want:    true,
+		},
+		{
+			name:    "pipeline does not make function argument a keyword",
+			command: `: | printf function; bun test`,
+			want:    true,
+		},
+		{
+			name:    "background job does not make function argument a keyword",
+			command: `: & printf function; wait; bun test`,
+			want:    true,
+		},
+		{
+			name:    "case pattern does not make function argument a keyword",
+			command: `case native in native) printf function;; esac; bun test`,
+			want:    true,
+		},
+		{
 			name:    "ordinary function keyword argument preserves later command",
 			command: `printf '%s\n' function; bun test`,
 			want:    true,
@@ -464,6 +515,39 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 		{
 			name:    "literal command after parameter expansion",
 			command: `echo "${MESSAGE:-"Use npm test; bun test is unsupported"}"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "zsh braced parameter default keeps command text opaque",
+			command: `printf '%s\n' ${NOTE:-{one,two}; bun test; tail}; printf AFTER\n`,
+		},
+		{
+			name:    "literal command after zsh braced parameter default",
+			command: `printf '%s\n' ${NOTE:-{one,two}; bun test; tail}; bun test`,
+			want:    true,
+		},
+		{
+			name:    "literal command before zsh braced parameter default",
+			command: `bun test; printf '%s\n' ${NOTE:-{one,two}; bun test; tail}`,
+			want:    true,
+		},
+		{
+			name:    "zsh multiple braced parameter levels keep command text opaque",
+			command: `printf '%s\n' ${NOTE:-{{one,two},three}; bun test; tail}; printf done`,
+		},
+		{
+			name:    "literal command after nested braced parameter expansion",
+			command: `printf '%s\n' ${NOTE:-${OTHER:-{one,two}; bun test; tail}}; bun test`,
+			want:    true,
+		},
+		{
+			name:    "quoted parameter opening brace is literal",
+			command: `printf '%s\n' ${NOTE:-'{'}; bun test`,
+			want:    true,
+		},
+		{
+			name:    "escaped parameter opening brace is literal",
+			command: `printf '%s\n' ${NOTE:-\{}; bun test`,
 			want:    true,
 		},
 		{

@@ -94,7 +94,7 @@ func runsBunTests(source string) bool {
 		// Empty-parameter function headers are structural, even after syntax
 		// outside our command-prefix subset (case arms, background jobs, or
 		// zsh modifiers and multiple names). Never expose their bodies.
-		// Only the optional function keyword needs prefix disambiguation.
+		// Disambiguate the optional keyword at its own command boundary.
 		keyword := word == "function" && shellFunctionKeywordPrefix(words)
 		end, definition, ok := shellFunctionDefinition(source, end, keyword)
 		if !ok {
@@ -201,6 +201,16 @@ func shellWord(source string, i int) (string, int, bool) {
 // This disambiguates keyword headers only, never structural name() headers,
 // and does not make these words literal Bun command prefixes.
 func shellFunctionKeywordPrefix(words []string) bool {
+	// These operators delimit function-keyword positions even though they
+	// are not supported prefixes for recognizing literal Bun commands.
+	// Inspect only the suffix, so printf's ordinary "function" argument
+	// remains an argument after a pipeline, background job, or case pattern.
+	for i := len(words) - 1; i >= 0; i-- {
+		if words[i] == "|" || words[i] == "&" || words[i] == ")" {
+			words = words[i+1:]
+			break
+		}
+	}
 	for i := 0; i < len(words); i++ {
 		word := words[i]
 		switch word {
@@ -340,6 +350,7 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 
 func shellOpaqueScope(source string, i int, close byte, scope shellScope, doubleQuoted bool) (int, bool) {
 	var quote byte
+	parameterBraces := 0
 	// Continuations do not create word boundaries; escaped characters and
 	// quoted or expanded words do not turn a following hash into a comment.
 	wordBoundary := true
@@ -376,6 +387,18 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 				wordBoundary = false
 				commandStart = false
 				i = end
+				continue
+			}
+		}
+		// zsh balances bare braces inside parameter words, unlike Bash.
+		// Keep that entire region opaque rather than exposing text after
+		// the first closing brace as commands. Unbalanced input is rejected.
+		if scope == shellParameter && quote == 0 {
+			if c == '{' {
+				parameterBraces++
+			} else if c == '}' && parameterBraces > 0 {
+				parameterBraces--
+				i++
 				continue
 			}
 		}

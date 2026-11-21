@@ -316,6 +316,9 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 	invalid, angles := 0, 0
 	for i, token := range tokens {
 		if token.kind != 'p' {
+			if len(stack) > 0 && stack[len(stack)-1].text == "{" {
+				markEvidenceTypeMember(tokens, i, &memberEnds)
+			}
 			if token.kind == 'x' {
 				invalid++ // opaque runtime literals, including regular expressions
 			}
@@ -324,18 +327,10 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 			}
 			if token.kind == 'i' && !token.property {
 				mappedKey := token.text == "in" && len(stack) >= 2 && stack[len(stack)-1].text == "[" && stack[len(stack)-2].text == "{"
-				// A completed type can be followed by another member at a
-				// newline. Confirm the member's signature, rather than treating
-				// an executable `void\ncallee()` operand as an erased type.
-				if token.text == "void" && i+1 < len(tokens) && tokens[i+1].lineBefore &&
-					len(stack) > 0 && stack[len(stack)-1].text == "{" &&
-					evidenceTypeMemberStart(tokens, i+1, &memberEnds) {
-					tokens[i+1].property = true
-				}
 				if token.text == "extends" && len(stack) > 0 {
 					stack[len(stack)-1].conditional = true
 				}
-				if token.text == "instanceof" || token.text == "delete" || token.text == "in" && !mappedKey || evidenceRuntimeTypeOperand(tokens, i) {
+				if token.text == "instanceof" || token.text == "delete" || token.text == "in" && !mappedKey || evidenceRuntimeTypeOperand(tokens, i, &memberEnds) {
 					invalid++
 				}
 			}
@@ -437,6 +432,9 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 		case "*", "/", "%", "^", "~", "<=", "&&", "||", "??", "!", "++", "--", "?.":
 			invalid++
 		}
+		if len(stack) > 0 && stack[len(stack)-1].text == "{" {
+			markEvidenceTypeMember(tokens, i, &memberEnds)
+		}
 	}
 	if !hasAssertions {
 		return types
@@ -518,6 +516,23 @@ func evidenceRuntimeTypeCall(tokens []evidenceToken, i int) bool {
 	return true
 }
 
+func evidenceCompletedType(token evidenceToken) bool {
+	if token.kind == 'i' {
+		return !evidenceTypeContinues(token.text, "", false) && token.text != "as" && token.text != "satisfies"
+	}
+	return token.kind == 's' || token.kind == 'n' || token.kind == 'b' ||
+		token.text == ")" || token.text == "]" || token.text == "}" || token.text == ">"
+}
+
+// Mark the next member before interpreting a completed type keyword as a
+// runtime unary operator. Closed type containers use the same boundary rule.
+func markEvidenceTypeMember(tokens []evidenceToken, i int, memberEnds *[]int) {
+	if i+1 < len(tokens) && tokens[i+1].lineBefore && evidenceCompletedType(tokens[i]) &&
+		evidenceTypeMemberStart(tokens, i+1, memberEnds) {
+		tokens[i+1].property = true
+	}
+}
+
 // Newline-separated type members need no semicolon. A property annotation or
 // a method return annotation distinguishes them from unary runtime operands.
 // Cache delimiter ends only when a method boundary actually needs them.
@@ -532,30 +547,7 @@ func evidenceTypeMemberStart(tokens []evidenceToken, i int, memberEnds *[]int) b
 	if next != "(" && next != "<" {
 		return false
 	}
-	if *memberEnds == nil {
-		ends := make([]int, len(tokens))
-		var local [16]int
-		stack := local[:0]
-		for index, token := range tokens {
-			if token.kind != 'p' {
-				continue
-			}
-			switch token.text {
-			case "(", "<", "[", "{":
-				stack = append(stack, index)
-			case ")", ">", "]", "}":
-				if n := len(stack); n > 0 {
-					open := tokens[stack[n-1]].text
-					if open == "(" && token.text == ")" || open == "<" && token.text == ">" ||
-						open == "[" && token.text == "]" || open == "{" && token.text == "}" {
-						ends[stack[n-1]] = index
-						stack = stack[:n-1]
-					}
-				}
-			}
-		}
-		*memberEnds = ends
-	}
+	evidenceTypeDelimiterEnds(tokens, memberEnds)
 	parameters := i + 1
 	if next == "<" {
 		end := (*memberEnds)[parameters]
@@ -566,6 +558,34 @@ func evidenceTypeMemberStart(tokens []evidenceToken, i int, memberEnds *[]int) b
 	}
 	end := (*memberEnds)[parameters]
 	return end > parameters && end+1 < len(tokens) && tokens[end+1].text == ":"
+}
+
+func evidenceTypeDelimiterEnds(tokens []evidenceToken, memberEnds *[]int) {
+	if *memberEnds != nil {
+		return
+	}
+	ends := make([]int, len(tokens))
+	var local [16]int
+	stack := local[:0]
+	for index, token := range tokens {
+		if token.kind != 'p' {
+			continue
+		}
+		switch token.text {
+		case "(", "<", "[", "{":
+			stack = append(stack, index)
+		case ")", ">", "]", "}":
+			if n := len(stack); n > 0 {
+				open := tokens[stack[n-1]].text
+				if open == "(" && token.text == ")" || open == "<" && token.text == ">" ||
+					open == "[" && token.text == "]" || open == "{" && token.text == "}" {
+					ends[stack[n-1]] = index
+					stack = stack[:n-1]
+				}
+			}
+		}
+	}
+	*memberEnds = ends
 }
 
 // A template can stand alone as a literal type, but cannot be applied to a
@@ -588,7 +608,7 @@ func evidenceRuntimeTypeTag(tokens []evidenceToken, i int) bool {
 
 // Contextual names are valid types on their own. Unary expression operands
 // cannot follow them in a type; type operators and delimiters still can.
-func evidenceRuntimeTypeOperand(tokens []evidenceToken, i int) bool {
+func evidenceRuntimeTypeOperand(tokens []evidenceToken, i int, memberEnds *[]int) bool {
 	if i+1 >= len(tokens) || i > 0 && tokens[i-1].text == "." {
 		return false
 	}
@@ -605,6 +625,27 @@ func evidenceRuntimeTypeOperand(tokens []evidenceToken, i int) bool {
 		}
 		fallthrough
 	case "await", "void":
+		if next.text == "{" {
+			return true // an object operand, never an adjacent type
+		}
+		if next.text == "<" {
+			if tokens[i].text == "void" {
+				return true // void cannot name a generic type
+			}
+			// Contextual await/yield may name generic types. An assertion
+			// instead has an executable operand after its closing angle.
+			evidenceTypeDelimiterEnds(tokens, memberEnds)
+			end := (*memberEnds)[i+1]
+			if end > i+1 && end+1 < len(tokens) {
+				operand := tokens[end+1]
+				if operand.lineBefore && evidenceTypeMemberStart(tokens, end+1, memberEnds) {
+					return false
+				}
+				return operand.kind == 's' || operand.kind == 'n' || operand.kind == 'x' || operand.kind == 't' ||
+					operand.kind == 'i' && operand.text != "extends" && operand.text != "is" ||
+					operand.text == "(" || operand.text == "{" || operand.text == "<"
+			}
+		}
 		return !next.property && (next.kind == 'n' || next.kind == 's' || next.kind == 'x' ||
 			next.kind == 'i' && next.text != "extends")
 	case "typeof":
@@ -728,8 +769,8 @@ func markEvidenceMember(braces []evidenceBrace, parens, brackets, angles int, to
 	token.property = true
 	brace.fieldType = false
 	brace.initialized = false
-	brace.methodAsync = brace.methodHead && brace.methodAsync ||
-		len(tokens) > 0 && tokens[len(tokens)-1].text == "async" && !token.lineBefore
+	brace.methodAsync = brace.methodHead && (brace.methodAsync ||
+		len(tokens) > 0 && tokens[len(tokens)-1].property && tokens[len(tokens)-1].text == "async" && !token.lineBefore)
 	brace.methodHead = true
 	return true
 }
@@ -907,6 +948,28 @@ func evidenceDeclarationHead(source string, i int, keyword string) bool {
 	return i < len(source) && (source[i] == '{' || source[i] == '.')
 }
 
+// Unlike let/const, using remains an ordinary contextual identifier unless a
+// same-line binding and declaration separator follow it.
+func evidenceUsingBinding(source string, i int) bool {
+	start := skipJSXTrivia(source, i)
+	if start >= len(source) || strings.ContainsAny(source[i:start], "\r\n\u2028\u2029") {
+		return false
+	}
+	name, end, valid := evidenceIdentifier(source, start)
+	if !valid || name == "" {
+		return false
+	}
+	end = skipJSXTrivia(source, end)
+	if end >= len(source) {
+		return false
+	}
+	if source[end] == ':' || source[end] == '=' {
+		return true
+	}
+	name, _, valid = evidenceIdentifier(source, end)
+	return valid && name == "of"
+}
+
 func evidenceTypeContinues(previous, next string, needsOperand bool) bool {
 	if needsOperand && previous != ">" || next == "extends" || next == "is" {
 		return true
@@ -982,7 +1045,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 	functionAngleDepth := 0
 	var functionBodies []evidenceFunctionBody
 	var typeAlias evidenceTypeAlias
-	var variable evidenceTypeAlias // n: needs binding, b: binding, t: annotation, i: initializer
+	var variable evidenceTypeAlias // n: needs binding, p: pattern, b: binding, t: annotation, i: initializer
 	var enclosingVariables []evidenceTypeAlias
 	var instantiations []evidenceInstantiation
 	instantiationInvalid := 0
@@ -991,6 +1054,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 	typeAssertion := false
 	assertionAngles := 0
 	lineBefore := false
+	awaitUsing := false // await at a declaration boundary, not an arbitrary operand
 	for i := 0; i < len(source); {
 		if n := len(enclosingVariables); n > 0 {
 			outer := enclosingVariables[n-1]
@@ -1100,6 +1164,8 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 		start := i
 		token := evidenceToken{kind: 'p', lineBefore: lineBefore, operand: canStartRegexp}
 		lineBefore = false
+		awaitUsingHead := awaitUsing
+		awaitUsing = false
 		switch {
 		case c == '`':
 			open := len(tokens)
@@ -1223,8 +1289,13 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				switch token.text {
 				case "function", "class", "async", "export", "const", "let", "var", "if", "while", "for", "switch", "try", "return", "debugger", "break", "continue":
 					statementExpected = true
+				case "await":
+					statementExpected = evidenceCurrentMode(mode, braces, parens, arrows).scope.async
 				}
 				if mode.typescript && (token.text == "interface" || token.text == "enum" || token.text == "namespace" || token.text == "module" || token.text == "declare" || token.text == "abstract") {
+					statementExpected = true
+				}
+				if mode.typescript && token.text == "using" && evidenceUsingBinding(source, i) {
 					statementExpected = true
 				}
 			}
@@ -1236,9 +1307,17 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				typeAlias.braceDepth == len(braces) && typeAlias.parenDepth == len(parens) && typeAlias.bracketDepth == bracketDepth {
 				typeAlias.stage = 0
 			}
+			usingDeclaration := false
+			if mode.typescript && token.text == "using" && (statementExpected || awaitUsingHead && !token.lineBefore ||
+				len(parens) > 0 && parens[len(parens)-1].forLoop && len(tokens) > 0 && tokens[len(tokens)-1].text == "(") {
+				// The declaration head is contextual; its binding must still
+				// distinguish it from calls and ordinary using identifiers.
+				usingDeclaration = evidenceUsingBinding(source, i)
+			}
+			awaitUsing = token.text == "await" && statementExpected && evidenceCurrentMode(mode, braces, parens, arrows).scope.async
 			if variable.stage == 'n' {
 				variable.stage = 'b'
-			} else if mode.typescript && statementExpected && (token.text == "let" || token.text == "const" || token.text == "var") {
+			} else if mode.typescript && (statementExpected && (token.text == "let" || token.text == "const" || token.text == "var") || usingDeclaration) {
 				if variable.stage != 0 && (variable.braceDepth != len(braces) || variable.parenDepth != len(parens) || variable.bracketDepth != bracketDepth) {
 					enclosingVariables = append(enclosingVariables, variable)
 				}
@@ -1418,7 +1497,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					}
 					if brace.memberHead {
 						brace.methodGenerator = true
-						brace.methodAsync = len(tokens) > 0 && tokens[len(tokens)-1].text == "async" && !token.lineBefore
+						brace.methodAsync = brace.methodHead && len(tokens) > 0 && tokens[len(tokens)-1].property && tokens[len(tokens)-1].text == "async" && !token.lineBefore
 					}
 				case "#":
 					markEvidenceMember(braces, len(parens), bracketDepth, typeAngles, tokens, &token, canStartRegexp)
@@ -1432,13 +1511,17 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					}
 					brace.methodHead = brace.memberHead
 					brace.methodAsync = brace.methodHead && (brace.methodAsync ||
-						len(tokens) > 0 && tokens[len(tokens)-1].text == "async" && !token.lineBefore)
+						len(tokens) > 0 && tokens[len(tokens)-1].property && tokens[len(tokens)-1].text == "async" && !token.lineBefore)
 					brace.memberHead = false
 				}
 			}
 			if variable.stage != 0 && variable.braceDepth == len(braces) && variable.parenDepth == len(parens) &&
 				variable.bracketDepth == bracketDepth && variable.angleDepth == typeAngles {
 				switch token.text {
+				case "{", "[":
+					if variable.stage == 'n' {
+						variable.stage = 'p'
+					}
 				case ":":
 					if variable.stage == 'b' {
 						variable.stage = 't'
@@ -1739,6 +1822,11 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				canStartRegexp = true
 				statementExpected = false
 			}
+		}
+		if variable.stage == 'p' && (token.text == "}" || token.text == "]") &&
+			variable.braceDepth == len(braces) && variable.parenDepth == len(parens) &&
+			variable.bracketDepth == bracketDepth && variable.angleDepth == typeAngles {
+			variable.stage = 'b'
 		}
 		if mode.typescript && token.kind == 'p' && token.text == "<<" {
 			// The lexical goal still treats a shift as an operand boundary,

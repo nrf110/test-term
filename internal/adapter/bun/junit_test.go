@@ -2063,3 +2063,171 @@ func TestReconcileDeepSharedLineageTargets(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileSharedPrefixContradiction(t *testing.T) {
+	for _, scenario := range []struct {
+		name           string
+		direct, nested int
+		ambiguous      bool
+	}{
+		{name: "thirty-shared-scopes", direct: 15, nested: 17},
+		{name: "all-shared-scopes-kept", direct: 30, nested: 32},
+		{name: "all-shared-scopes-omitted", direct: 0, nested: 2},
+		{name: "equal-paths-remain-ambiguous", direct: 15, nested: 15, ambiguous: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session := engine.New()
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+			enterFile(t, p, "/PROJECT/prefix.test.ts")
+			now := time.Unix(100, 0)
+			addScopes := func(parent, first, count int) int {
+				for id := first; id < first+count; id++ {
+					feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/prefix.test.ts","line":3}}`, id, parent))
+					parent = id
+				}
+				return parent
+			}
+			outer := addScopes(0, 1, 30)
+			inner := addScopes(outer, 31, 2)
+			for i, parent := range []int{outer, inner} {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"same","url":"/PROJECT/prefix.test.ts","line":2}}`, 33+i, parent))
+			}
+			// No inspector terminal is available. Both declarations have the
+			// same source identity, but must agree on all thirty shared scopes.
+			var report strings.Builder
+			report.WriteString(`<testsuites><testsuite file="prefix.test.ts">`)
+			for i, depth := range []int{scenario.direct, scenario.nested} {
+				report.WriteString(strings.Repeat(`<testsuite name="(unnamed)">`, depth))
+				report.WriteString(`<testcase name="same" line="2">`)
+				if i == 1 {
+					report.WriteString(`<failure message="nested assertion"/>`)
+				}
+				report.WriteString(`</testcase>`)
+				report.WriteString(strings.Repeat(`</testsuite>`, depth))
+			}
+			report.WriteString(`</testsuite></testsuites>`)
+			before := len(rec.events)
+			err := p.reconcile([]byte(report.String()))
+			if scenario.ambiguous {
+				if err == nil || !strings.Contains(err.Error(), "ambiguous Bun JUnit outcomes") {
+					t.Fatalf("feasible alternate owners were discarded: %v", err)
+				}
+				if len(rec.events) != before {
+					t.Fatalf("ambiguous report completed declarations: %+v", rec.events[before:])
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, status := range []event.Status{event.StatusPass, event.StatusFail} {
+				record := p.records[33+i]
+				node := session.Get(record.stableID)
+				if node == nil || node.Status != status || node.ParentID != p.records[record.found.ParentID].stableID {
+					t.Fatalf("shared-prefix proof changed the owning parent: %+v, want %s", node, status)
+				}
+				if status == event.StatusFail && (node.Failure == nil || node.Failure.Message != "nested assertion") {
+					t.Fatalf("shared-prefix proof lost failure detail: %+v", node)
+				}
+			}
+		})
+	}
+}
+
+func TestJUnitJointPathFeasibility(t *testing.T) {
+	scopes := make([]*testRecord, 66)
+	for i := range scopes {
+		scopes[i] = &testRecord{found: &foundRecord{Name: "(unnamed)"}}
+	}
+	named := []*testRecord{
+		{found: &foundRecord{Name: "outer::\x00"}},
+		{found: &foundRecord{Name: "(unnamed)"}},
+		{found: &foundRecord{Name: "(unnamed)"}},
+		{found: &foundRecord{Name: "tail"}},
+	}
+	type requirement struct {
+		scopes []*testRecord
+		names  []string
+	}
+	unnamed := func(count int) []string {
+		names := make([]string, count)
+		for i := range names {
+			names[i] = "(unnamed)"
+		}
+		return names
+	}
+	for _, scenario := range []struct {
+		name         string
+		requirements []requirement
+		constraints  map[*testRecord]int8
+		feasible     bool
+	}{
+		{
+			name: "named-shared-paths",
+			requirements: []requirement{
+				{named[:3], []string{"outer::\x00", "(unnamed)"}},
+				{named, []string{"outer::\x00", "(unnamed)", "tail"}},
+			},
+			constraints: map[*testRecord]int8{named[1]: 1, named[2]: -1},
+			feasible:    true,
+		},
+		{
+			name: "named-shared-path-contradiction",
+			requirements: []requirement{
+				{named[:3], []string{"outer::\x00", "(unnamed)"}},
+				{named, []string{"outer::\x00", "tail"}},
+			},
+		},
+		{
+			name: "overlapping-64-scope-blocks",
+			requirements: []requirement{
+				{scopes[:64], unnamed(32)},
+				{scopes[2:], unnamed(30)},
+			},
+			feasible: true,
+		},
+		{
+			name: "overlapping-block-contradiction",
+			requirements: []requirement{
+				{scopes[:64], unnamed(35)},
+				{scopes[2:], unnamed(30)},
+			},
+		},
+		{
+			name: "overlapping-block-known-drop-contradiction",
+			requirements: []requirement{
+				{scopes[:64], unnamed(32)},
+				{scopes[2:], unnamed(30)},
+			},
+			constraints: map[*testRecord]int8{scopes[0]: -1, scopes[1]: -1},
+		},
+		{
+			name: "disjoint-optional-scopes",
+			requirements: []requirement{
+				{scopes[:30], unnamed(17)},
+				{scopes[30:60], unnamed(15)},
+			},
+			feasible: true,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			index := newJUnitAncestryIndex()
+			var requirements []junitPathRequirement
+			for _, r := range scenario.requirements {
+				target := 0
+				for _, name := range r.names {
+					target = index.intern(target, nativeJUnitName(name))
+				}
+				requirements = append(requirements, junitPathRequirement{
+					lineage: junitLineage{scopes: r.scopes},
+					target:  target,
+				})
+			}
+			solver := junitCoupling{paths: &junitPathConstraints{index: index}, constraints: scenario.constraints}
+			if got := solver.matchRequirements(requirements); got != scenario.feasible {
+				t.Fatalf("joint ancestry feasibility=%v, want %v", got, scenario.feasible)
+			}
+		})
+	}
+}
