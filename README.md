@@ -105,12 +105,14 @@ operators inside opaque command scopes conservatively provide no script evidence
 Arithmetic expansions, including zsh `$[...]`, keep subscripts opaque and distinguish
 shifts from heredocs. Function bodies stay opaque, including keyword-only definitions
 after pipelines/background commands, multi-character leading redirections, zsh short
-conditionals, `coproc`/`repeat` prefixes, parenthesized `case` arms, multiple zsh names,
+conditionals and short `for` headers, `coproc`/`repeat` prefixes, parenthesized `case` arms, multiple zsh names,
 and negation, `time`, grouping, or zsh modifiers. `command -v`/`-V` operands remain ordinary query arguments.
-Empty array assignments and completed function pipelines preserve
-following command prefixes. Nested parameter-default braces remain opaque;
+Empty array assignments, completed function pipelines, and zsh `&|` disown operators
+preserve following command prefixes. Nested parameter-default braces remain opaque;
 unsupported compound function bodies and command substitutions, including redirected
 compounds and zsh `repeat`/`foreach` scopes, provide no script evidence.
+Shell-dependent nested quoting in heredoc delimiters is rejected conservatively
+rather than exposing ambiguous input as executable commands.
 Carriage returns remain literal shell-word bytes, not separators. Backtick-shaped
 heredoc delimiters remain literal. ANSI-C delimiter escapes are decoded only when
 Bash 3.2 and zsh agree; locale-translated delimiters, ambiguous SOH/DEL bytes, and
@@ -133,13 +135,16 @@ mode. Bun-accepted legacy escapes are recognized in strict and module sources as
 well as CommonJS; native closing HTML line comments remain opaque.
 Literal module arguments may also use balanced parentheses and erased assertions,
 including complete template-literal types with negative numeric interpolations.
-Negative literal types after `keyof` and predicate `is`, contextual `await`/`yield`
+Negative array element types after `readonly`, negative literal types after `keyof`
+and predicate `is`, contextual `await`/`yield`
 predicate parameters, modifier-prefixed newline members after completed return types,
 setters, unnamed call signatures, readonly indexes, and unannotated or generic/optional
 methods, including computed method/accessor names, are recognized. Erased type queries
 with private or keyword-named members preserve callee and module-argument assertions.
 JSX qualified names, self-closing tags,
 and closing tags accept native trivia without exposing literal child text as code.
+Failed JSX recognition shares suffix results per lexical goal, including deeply
+nested generic function types in `.tsx` files.
 JSX and template expression containers preserve argument boundaries. Type-argument
 and erased-assertion lookahead is shared across call matching instead of repeatedly
 scanning comparison suffixes. Runtime calls (including computed and grouped callees),
@@ -182,7 +187,7 @@ assertion types, and `extends` operands preserve regexp/division context. Standa
 whitespace, and trailing-comma calls are honored. Parameter defaults remain opaque,
 while genuine command prefixes after them still count.
 Contextual `let in`/`let instanceof` expressions are not mistaken for binding declarations.
-Semicolonless static imports restore following regexp statements; function-shaped
+Semicolonless static imports and re-exports restore following regexp statements; function-shaped
 return annotations retain their pending async implementation context.
 
 Discovery lists test files without executing them and honors the case-sensitive
@@ -197,8 +202,9 @@ native Bun. Empty and non-string values do not erase earlier commands or suppres
 valid native-test commands in other entries.
 Bun-compatible TOML table reopenings merge distinct fields in source order without
 reparsing or retaining growing document prefixes. A leading BOM and native CR/U+2028/
-U+2029 syntax line separators are accepted without rewriting quoted values. Duplicate
-values and scalar/table conflicts remain configuration errors.
+U+2029 syntax line separators are accepted without rewriting quoted values. Native
+bare string values and multiline continuation whitespace retain Bun's root semantics.
+Duplicate values and scalar/table conflicts remain configuration errors.
 Relative `test.root` values resolve from the physical project directory, including
 projects opened through symlinks;
 missing or dangling configured roots produce discovery errors. A matching test
@@ -227,6 +233,9 @@ Suites and cases populate live during execution, including nested describes,
 skipped tests, and repeated `test.each` cases. Empty describes retain internal
 metadata but appear only when a test descendant needs their hierarchy; empty files
 remain discoverable. Bun's configuration and preloads remain in effect.
+Configured `rerunEach` executions reuse declaration identities without merging
+distinct same-line cases. Earlier repeated outcomes remain available for report
+validation but cannot overwrite the latest execution's public result.
 Declaration counters and dependency waitlists publish new cases without rescanning
 the complete declaration history.
 
@@ -236,6 +245,8 @@ is still running even for fast generated suites. These barriers resume on
 acknowledgement, without sleeps or process-wide exit prevention. `tt` also reads
 Bun's native JUnit report to repair missing terminal events on shutdown paths that
 bypass teardown, when live declarations establish their identities.
+Missing reports are accepted for zero-test runs only after loaded entrypoints
+acknowledge normal teardown; premature exits during evaluation or hooks are errors.
 Focused runs can omit unstarted declarations; these become skipped only after live
 execution and ancestry establish which subset the report identifies. Coupled
 reconciliation can exchange optional owners with omitted declarations; ambiguous
@@ -243,6 +254,8 @@ omissions remain reporting errors.
 Recovered durations use only globally feasible ancestry assignments: a uniquely
 identified report case retains its duration, while genuinely ambiguous duplicate
 timings remain zero.
+Equivalent sibling timing choices reuse globally coherent assignment witnesses
+instead of rebuilding the complete report assignment for each test.
 Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
 duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.

@@ -1,6 +1,7 @@
 package bun
 
 import (
+	"encoding/json"
 	"errors"
 	"net/url"
 	"os"
@@ -17,16 +18,20 @@ func TestBunMissingReportAllowance(t *testing.T) {
 	const suite = `{"method":"TestReporter.found","params":{"id":1,"url":"empty.test.ts","line":1,"name":"empty","type":"describe"}}`
 	const test = `{"method":"TestReporter.found","params":{"id":1,"url":"empty.test.ts","line":1,"name":"declared","type":"test"}}`
 	cases := []struct {
-		name     string
-		messages []string
-		readErr  error
-		waitErr  error
-		waiting  bool
-		want     bool
+		name       string
+		messages   []string
+		readErr    error
+		waitErr    error
+		waiting    bool
+		incomplete bool
+		nextFile   bool
+		want       bool
 	}{
 		{name: "no declarations", readErr: os.ErrNotExist, want: true},
 		{name: "describe only", messages: []string{suite}, readErr: os.ErrNotExist, want: true},
 		{name: "declared but unexecuted test", messages: []string{test}, readErr: os.ErrNotExist, want: true},
+		{name: "entrypoint exited before teardown", messages: []string{test}, readErr: os.ErrNotExist, incomplete: true},
+		{name: "later entrypoint has not completed", readErr: os.ErrNotExist, nextFile: true},
 		{name: "finished test", messages: []string{test, `{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`}, readErr: os.ErrNotExist},
 		{name: "running test", messages: []string{test, `{"method":"TestReporter.start","params":{"id":1}}`}, readErr: os.ErrNotExist},
 		{name: "unresolved event", messages: []string{`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`}, readErr: os.ErrNotExist},
@@ -41,10 +46,28 @@ func TestBunMissingReportAllowance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newRunParser(t.TempDir(), func(event.Event) {})
 			enterFile(t, p, filepath.Join(p.root, "empty.test.ts"))
+			p.ownerPrefix = "OWNER:"
 			for _, message := range tc.messages {
 				if err := p.handle([]byte(message), time.Now()); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if !tc.incomplete {
+				control, err := json.Marshal("\x01" + filepath.Join(p.root, "empty.test.ts"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				message, err := json.Marshal(map[string]any{
+					"method": "Console.messageAdded",
+					"params": map[string]any{"message": map[string]any{"text": p.ownerPrefix + string(control)}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				feed(t, p, time.Now(), string(message))
+			}
+			if tc.nextFile {
+				enterFile(t, p, filepath.Join(p.root, "next.test.ts"))
 			}
 			r := &inspectorRun{parser: p, waitSeen: !tc.waiting, waitErr: tc.waitErr}
 			if got := r.missingReportAllowed(tc.readErr); got != tc.want {

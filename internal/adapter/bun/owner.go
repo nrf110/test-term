@@ -42,9 +42,9 @@ const entrypointObserver = `(() => {
     emit(prefix + stringify("\u0000" + id));
   });
   let current;
-  const report = () => {
+  const report = (repeat = false) => {
     const main = Bun.main;
-    if (main && main !== current) {
+    if (main && (main !== current || repeat)) {
       current = main;
       emit(prefix + stringify(main));
     }
@@ -57,15 +57,25 @@ const entrypointObserver = `(() => {
   const apply = Reflect.apply;
   let hooked;
   loader.loadAndEvaluateModule = function loadAndEvaluateModule() {
-    report();
     const main = Bun.main;
-    if (main && main !== hooked) {
+    report(main === hooked);
+    let hooks;
+    if (main) {
       hooked = main;
-      const hooks = jest(main);
+      hooks = jest(main);
       hooks.beforeAll(flushInspector, 2147483647);
-      hooks.afterAll(flushInspector, 2147483647);
     }
-    return apply(load, this, arguments);
+    const evaluation = apply(load, this, arguments);
+    if (hooks) evaluation.then(() => {
+      // Append after project teardown, not before hooks registered by the file.
+      hooks.afterAll(() => {
+        emit(prefix + stringify("\u0001" + main));
+        return flushInspector();
+      }, 2147483647);
+    }, () => {
+      // The original evaluation promise still reports module load failures.
+    });
+    return evaluation;
   };
   report();
 })()`

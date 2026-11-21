@@ -619,10 +619,10 @@ func readTestConfig(root string) (bunConfig, error) {
 	return config, nil
 }
 
-// Bun permits reopening tables. Decode ordinary TOML directly; for reopened
-// tables, decode each declaration once and merge it immediately in source order.
-// The lexer below only finds boundaries: BurntSushi still validates all keys,
-// values and syntax. No growing prefix copies or declaration snapshots survive.
+// Bun permits bare string values, native string continuations and reopened
+// tables. Normalize only the value extensions, then let BurntSushi validate all
+// keys, duplicates and scalar syntax. Decode reopened declarations once in source
+// order; no growing prefix copies or declaration snapshots survive.
 func decodeBunConfig(source string) (map[string]any, error) {
 	source = strings.TrimPrefix(source, "\xef\xbb\xbf")
 	if strings.ContainsAny(source, "\r\u2028\u2029") {
@@ -641,6 +641,7 @@ func decodeBunConfig(source string) (map[string]any, error) {
 			source = normalized.String()
 		}
 	}
+	source = normalizeBunConfigValues(source)
 	var document map[string]any
 	_, originalErr := toml.Decode(source, &document)
 	if originalErr == nil {
@@ -695,6 +696,151 @@ func decodeBunConfig(source string) (map[string]any, error) {
 		start = end
 	}
 	return document, nil
+}
+
+// Bare identifiers are strings in Bun's TOML dialect. Multiline basic-string
+// continuations remove the escaped newline, not the indentation that follows it.
+// Preserve everything else for the strict decoder, including malformed scalars.
+func normalizeBunConfigValues(source string) string {
+	var out strings.Builder
+	copied := 0
+	replace := func(start, end int, text string) {
+		if out.Cap() == 0 {
+			out.Grow(len(source))
+		}
+		out.WriteString(source[copied:start])
+		out.WriteString(text)
+		copied = end
+	}
+	var quote byte
+	var containers []byte
+	triple, comment, value := false, false, false
+	stringStart := 0
+	for i := 0; i < len(source); {
+		c := source[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' {
+				end := i + 1
+				if triple && end < len(source) {
+					continuation := true
+					switch source[end] {
+					case '\n', '\r':
+						end++
+						if source[end-1] == '\r' && end < len(source) && source[end] == '\n' {
+							end++
+						}
+					case ' ', '\t':
+						// Bun discards the slash, retaining this whitespace.
+					case 0xe2:
+						if end+2 < len(source) && source[end+1] == 0x80 && (source[end+2] == 0xa8 || source[end+2] == 0xa9) {
+							end += 3
+						} else {
+							continuation = false
+						}
+					default:
+						continuation = false
+					}
+					if continuation {
+						// Do not expose a leading newline for TOML to trim.
+						if i == stringStart && end < len(source) && (source[end] == '\n' || source[end] == '\r') {
+							next := end + 1
+							if source[end] == '\r' && next < len(source) && source[next] == '\n' {
+								next++
+							}
+							replace(i, next, "\\n")
+							end = next
+						} else {
+							replace(i, end, "")
+							if i == stringStart {
+								stringStart = end
+							}
+						}
+						i = end
+						continue
+					}
+				}
+				i = min(i+2, len(source))
+				continue
+			}
+			if c == quote {
+				if !triple {
+					quote = 0
+				} else if i+2 < len(source) && source[i+1] == quote && source[i+2] == quote {
+					for i+1 < len(source) && source[i+1] == quote {
+						i++
+					}
+					quote = 0
+				}
+			}
+			i++
+			continue
+		}
+		if c == '\n' {
+			comment = false
+			if len(containers) == 0 {
+				value = false
+			}
+		}
+		if comment {
+			i++
+			continue
+		}
+		switch c {
+		case '#':
+			comment = true
+		case '"', '\'':
+			quote, triple, value = c, false, false
+			if i+2 < len(source) && source[i+1] == c && source[i+2] == c {
+				triple = true
+				i += 2
+			}
+			stringStart = i + 1
+		case '=':
+			value = true
+		case '[', '{':
+			if value || len(containers) > 0 {
+				containers = append(containers, c)
+			}
+			value = c == '[' && value
+		case ']', '}':
+			if len(containers) > 0 {
+				containers = containers[:len(containers)-1]
+			}
+			value = false
+		case ',':
+			value = len(containers) > 0 && containers[len(containers)-1] == '['
+		case ' ', '\t', '\r', '\n':
+		default:
+			if value && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$') {
+				end := i + 1
+				for end < len(source) {
+					c := source[end]
+					if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c == '-' || c == ':') {
+						break
+					}
+					end++
+				}
+				word := source[i:end]
+				switch word {
+				case "true", "false", "inf", "nan":
+					// Retain strict TOML's existing scalar validation.
+				default:
+					replace(i, i, `"`)
+					replace(end, end, `"`)
+				}
+				i = end
+				value = false
+				continue
+			}
+			value = false
+		}
+		i++
+	}
+	if out.Cap() == 0 {
+		return source
+	}
+	out.WriteString(source[copied:])
+	return out.String()
 }
 
 // Track strings, comments and bracket nesting without interpreting TOML values.

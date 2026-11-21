@@ -94,6 +94,13 @@ func runsBunTests(source string) bool {
 			i = end
 			continue
 		}
+		if c == '&' && i+1 < len(source) && source[i+1] == '|' {
+			// zsh's disown operator terminates a background job; its pipe
+			// spelling must not make the next newline continue a pipeline.
+			words = append(words, "&")
+			i += 2
+			continue
+		}
 		// Single pipes, redirects, and grouping do not introduce command prefixes.
 		if strings.ContainsRune("|&)", rune(c)) || c == '<' || c == '>' {
 			words = append(words, source[i:i+1])
@@ -267,6 +274,14 @@ func shellFunctionKeywordPrefix(words []string) bool {
 				return false
 			}
 			i++ // zsh's repeat count precedes the command.
+		case "for":
+			// zsh's short loop places the command directly after its
+			// variable and parenthesized word list, without do.
+			if i+2 >= len(words) ||
+				!strings.HasPrefix(words[i+2], "(") || !strings.HasSuffix(words[i+2], ")") {
+				return false
+			}
+			i += 2
 		case "if", "elif", "while", "until":
 			// zsh's short form allows a parenthesized condition followed
 			// directly by a brace group, without then/do or a separator.
@@ -630,28 +645,29 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 				return doc, i, false
 			}
 		}
-		if quote == 0 && c == '$' {
+		if quote != '\'' && c == '$' {
 			start := shellContinuationEnd(source, i+1)
-			if start < len(source) && source[start] == '"' {
+			if quote == 0 && start < len(source) && source[start] == '"' {
 				// Locale translation can change the delimiter. Do not guess
 				// where its body ends from the untranslated source spelling.
 				return doc, start, false
 			}
 			if start < len(source) && (source[start] == '(' || source[start] == '{' || source[start] == '[') {
-				end, ok := shellExpansion(source, start, false)
+				end, ok := shellExpansion(source, start, quote == '"')
 				if !ok || strings.ContainsAny(source[start:end], "'\"`\\") {
 					return doc, end, false
 				}
 				// Heredoc delimiters do not perform command, parameter, or arithmetic expansion.
 				// Keep this entire token, including spaces and nested delimiters.
-				// More complex quoting is rejected rather than guessed.
+				// Nested quotes differ between Bash and zsh even inside double
+				// quotes; reject them rather than exposing an early terminator.
 				delimiter.WriteByte('$')
 				delimiter.WriteString(source[start:end])
 				hasDelimiter = true
 				i = end
 				continue
 			}
-			if start < len(source) && source[start] == '\'' {
+			if quote == 0 && start < len(source) && source[start] == '\'' {
 				end, ok := shellANSIQuote(source, start+1, &delimiter)
 				if !ok {
 					return doc, end, false
@@ -662,7 +678,7 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 				continue
 			}
 		}
-		if quote == 0 && c == '`' {
+		if quote != '\'' && c == '`' {
 			end, ok := shellOpaque(source, i+1, '`')
 			if !ok || strings.ContainsAny(source[i+1:end-1], "'\"\\") {
 				return doc, end, false

@@ -266,13 +266,18 @@ func (r *inspectorRun) start(cmd *exec.Cmd) error {
 	return nil
 }
 
-// Bun omits JUnit when a successful run executes no tests, including an empty
-// focused describe that excludes other declarations. Any observed execution
-// still requires a report to reconcile its results.
+// Bun omits JUnit for successful runs that execute no tests, including empty
+// focused describes. An acknowledged teardown proves that every loaded file
+// reached normal completion rather than exiting from evaluation or a hook.
 func (r *inspectorRun) missingReportAllowed(err error) bool {
 	p := r.parser
 	if !errors.Is(err, os.ErrNotExist) || !r.waitSeen || r.waitErr != nil || p.hadDiagnostic || p.running() || p.unresolved() {
 		return false
+	}
+	for _, state := range p.entrypoints {
+		if !state.complete {
+			return false
+		}
 	}
 	return len(p.terminal) == 0
 }

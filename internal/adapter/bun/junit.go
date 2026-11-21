@@ -231,12 +231,12 @@ func (p *runParser) reconcile(data []byte) error {
 		return err
 	}
 
-	activeByStable := map[string]*execution{}
+	activeByResult := map[string]*execution{}
 	activeIDs := map[string]int{}
 	for protocolID, active := range p.active {
 		if record := p.records[protocolID]; record != nil && record.stableID != "" {
-			activeByStable[record.stableID] = active
-			activeIDs[record.stableID] = protocolID
+			activeByResult[record.resultID()] = active
+			activeIDs[record.resultID()] = protocolID
 		}
 	}
 	reported := map[declarationKey][]*reportCase{}
@@ -288,7 +288,7 @@ func (p *runParser) reconcile(data []byte) error {
 		for {
 			changed := false
 			for key, group := range reported {
-				assignment, err := newJUnitAssignment(key, group, live[key], ancestry, constraints, paths, p.terminal, activeByStable, outcomes, nil)
+				assignment, err := newJUnitAssignment(key, group, live[key], ancestry, constraints, paths, p.terminal, activeByResult, outcomes, nil)
 				if err != nil {
 					return err
 				}
@@ -329,7 +329,7 @@ func (p *runParser) reconcile(data []byte) error {
 			}
 		}
 	}
-	if err := p.assignJUnitCases(reported, live, ancestry, constraints, paths, activeByStable); err != nil {
+	if err := p.assignJUnitCases(reported, live, ancestry, constraints, paths, activeByResult); err != nil {
 		return err
 	}
 
@@ -338,14 +338,14 @@ func (p *runParser) reconcile(data []byte) error {
 	// declarations skipped. An active/retried or completed case cannot be omitted.
 	assigned := make(map[string]bool, len(cases))
 	for _, c := range cases {
-		assigned[c.record.stableID] = true
+		assigned[c.record.resultID()] = true
 	}
 	var omitted []*testRecord
 	for _, record := range p.declarations {
-		if record.kind != event.KindTest || record.stableID == "" || assigned[record.stableID] {
+		if record.kind != event.KindTest || record.stableID == "" || assigned[record.resultID()] {
 			continue
 		}
-		if _, finished := p.terminal[record.stableID]; finished || activeByStable[record.stableID] != nil {
+		if _, finished := p.terminal[record.resultID()]; finished || activeByResult[record.resultID()] != nil {
 			return fmt.Errorf("unresolved Bun JUnit identity for %q: report omits an executed inspector declaration", record.found.Name)
 		}
 		omitted = append(omitted, record)
@@ -353,11 +353,12 @@ func (p *runParser) reconcile(data []byte) error {
 
 	for _, c := range cases {
 		id := c.record.stableID
-		active := activeByStable[id]
-		if protocolID, ok := activeIDs[id]; ok {
+		key := c.record.resultID()
+		active := activeByResult[key]
+		if protocolID, ok := activeIDs[key]; ok {
 			delete(p.active, protocolID)
 		}
-		previous, finished := p.terminal[id]
+		previous, finished := p.terminal[key]
 		if c.preserve || (active == nil && finished && previous.Status == c.status) {
 			continue
 		}
@@ -382,19 +383,17 @@ func (p *runParser) reconcile(data []byte) error {
 				}
 			}
 			failure = executionFailure(active, fallback)
-			if len(failure.Frames) > 0 {
+			if len(failure.Frames) > 0 && !c.record.superseded {
 				frame := failure.Frames[0]
 				p.locs[id] = event.Location{File: frame.File, Line: frame.Line, Col: frame.Col}
 			}
 		}
 		result := event.NodeFinished(id, c.status, int64(math.Round(c.Time*1000)), failure)
-		p.terminal[id] = result
-		p.emit(result)
+		p.complete(c.record, result)
 	}
 	for _, record := range omitted {
 		result := event.NodeFinished(record.stableID, event.StatusSkip, 0, nil)
-		p.terminal[record.stableID] = result
-		p.emit(result)
+		p.complete(record, result)
 	}
 	return nil
 }
@@ -712,6 +711,7 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 	if err != nil {
 		return err
 	}
+	solver.remember(witness)
 	chosen := make(map[*testRecord]junitOutcomeKey)
 	for _, a := range witness {
 		a.eachChosen(func(record *testRecord, row junitOutcomeKey) { chosen[record] = row })
@@ -748,7 +748,7 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 					if !identity && !outcome && !timing {
 						continue
 					}
-					if _, err := solver.find(&junitRecordChoice{record: record, row: row.key}); err != nil {
+					if !solver.allows(junitRecordChoice{record: record, row: row.key}) {
 						continue
 					}
 					if identity {
@@ -786,12 +786,13 @@ type junitCoupling struct {
 	nodes       []junitCouplingNode
 	states      map[junitCouplingState]int
 	failed      map[int]bool
+	proved      map[junitRecordChoice]bool
 }
 
 // Memoize equivalent declaration subtrees, not protocol IDs or expanded edges.
 // Permuting indistinguishable repeated suites must not explore the same failed
-// cardinality problem exponentially many times. Only failed feasibility is
-// cached: a successful witness still belongs to its actual live records.
+// cardinality problem exponentially many times. Only failed equivalence states
+// are cached here; successful choices are proved for their actual live records.
 type junitCouplingNode struct {
 	record   *testRecord
 	label    int
@@ -831,9 +832,9 @@ func (s *junitCoupling) buildMemoTree() {
 		k := label{kind: record.kind, name: record.found.Name}
 		if record.kind == event.KindTest {
 			k.key, k.path = keys[record], s.ancestry[record].path
-			previous, finished := s.parser.terminal[record.stableID]
+			previous, finished := s.parser.terminal[record.resultID()]
 			k.status = previous.Status
-			k.executed = finished || s.active[record.stableID] != nil
+			k.executed = finished || s.active[record.resultID()] != nil
 			k.preserve = s.preserve[record]
 		}
 		id, ok := labels[k]
@@ -849,6 +850,35 @@ func (s *junitCoupling) buildMemoTree() {
 		parent := nodes[s.parser.records[record.found.ParentID]]
 		s.nodes[parent].children = append(s.nodes[parent].children, i)
 	}
+}
+
+// A coherent witness proves every chosen record/outcome pair, not just the
+// forced choice that found it. Siblings on the same concrete lineage often
+// exchange report paths together across thousands of declaration keys. Reuse
+// those exact successful choices instead of rebuilding every flow per sibling.
+// Unseen choices still require the full global proof; a relaxed flow alone
+// cannot establish either ambiguous timing or a uniquely recoverable duration.
+func (s *junitCoupling) remember(assignments []*junitAssignment) {
+	if s.proved == nil {
+		s.proved = make(map[junitRecordChoice]bool)
+	}
+	for _, a := range assignments {
+		a.eachChosen(func(record *testRecord, row junitOutcomeKey) {
+			s.proved[junitRecordChoice{record: record, row: row}] = true
+		})
+	}
+}
+
+func (s *junitCoupling) allows(choice junitRecordChoice) bool {
+	if s.proved[choice] {
+		return true
+	}
+	witness, err := s.find(&choice)
+	if err != nil {
+		return false
+	}
+	s.remember(witness)
+	return true
 }
 
 func (s *junitCoupling) state(choice *junitRecordChoice) int {
@@ -1328,15 +1358,15 @@ func newJUnitAssignment(key declarationKey, cases []*reportCase, records []*test
 	recordClasses := make(map[recordKey]int)
 	for _, record := range records {
 		pattern := paths.pattern(ancestry[record], constraints)
-		previous, finished := terminal[record.stableID]
-		finished = finished && active[record.stableID] == nil
+		previous, finished := terminal[record.resultID()]
+		finished = finished && active[record.resultID()] == nil
 		k := recordKey{pattern: pattern, finished: finished}
 		if outcomes && finished {
 			k.status = previous.Status
 		}
 		// An active execution and a completed execution must both be present
 		// in the report, even during structural (status-independent) proof.
-		executed := finished || active[record.stableID] != nil
+		executed := finished || active[record.resultID()] != nil
 		k.executed = executed
 		if policy != nil {
 			k.preserve = policy.preserve[record]

@@ -180,3 +180,112 @@ func TestRealBunSourcelessDiagnosticRetryClearsSource(t *testing.T) {
 		t.Fatalf("adapter retained previous source navigation: %+v", loc)
 	}
 }
+
+func TestRealBunPrematureZeroExitIsReportingError(t *testing.T) {
+	requireBun(t)
+	t.Setenv("CI", "false")
+	for name, source := range map[string]string{
+		"evaluation": `import {test} from "bun:test"; test("must run",()=>{}); process.exit(0);`,
+		"beforeAll":  `import {test,beforeAll} from "bun:test"; beforeAll(()=>process.exit(0)); test("must run",()=>{});`,
+		"afterAll":   `import {test,describe,afterAll} from "bun:test"; describe.only("empty",()=>{}); test("must run",()=>{}); afterAll(()=>process.exit(0));`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := ownershipProject(t)
+			writeBunFiles(t, dir, map[string]string{"exit.test.ts": source})
+			s := engine.New()
+			if err := New().Run(runContext(t), dir, adapter.Selection{}, s.Apply); err == nil || !strings.Contains(err.Error(), "reading Bun final report") {
+				t.Fatalf("premature exit did not report lost results: %v", err)
+			}
+			if n := s.Get(runtimeID); n == nil || n.Status != event.StatusError || n.Failure == nil {
+				t.Fatalf("premature exit lacks visible diagnostic: %+v", n)
+			}
+			for _, n := range collectNodes(s) {
+				if n.Name == "must run" && (n.Status == event.StatusSkip || n.Status == event.StatusPass || n.Status == event.StatusRunning) {
+					t.Fatalf("unexecuted test received a fabricated outcome: %+v", n)
+				}
+			}
+		})
+	}
+}
+
+func TestRealBunConfiguredRepeatsReuseDeclarations(t *testing.T) {
+	requireBun(t)
+	dir := ownershipProject(t)
+	writeBunFiles(t, dir, map[string]string{
+		"bunfig.toml": "[test]\nrerunEach=3\n",
+		"repeat.test.ts": `import {describe,test} from "bun:test";
+globalThis.attempt=(globalThis.attempt??0)+1;
+describe("repeated",()=>{for(let i=0;i<2;i++)test("same",()=>{if(globalThis.attempt===1)throw new Error("first attempt");});});
+`,
+	})
+	a := New()
+	s := engine.New()
+	finishes := make(map[string]int)
+	emit := func(e event.Event) {
+		s.Apply(e)
+		if e.Type == event.TypeNodeFinished {
+			finishes[e.NodeID]++
+		}
+	}
+	var selected string
+	for run := 1; run <= 2; run++ {
+		selection := adapter.Selection{}
+		if selected != "" {
+			selection.NodeIDs = []string{selected}
+		}
+		if err := a.Run(runContext(t), dir, selection, emit); err != nil {
+			t.Fatalf("repeat run %d failed reconciliation: %v", run, err)
+		}
+		if sum := s.Summary(); sum.Total != 2 || sum.Passed != 2 || sum.Failed != 0 || sum.Errored != 0 {
+			t.Fatalf("repeats changed declaration cardinality or latest outcomes: %+v", sum)
+		}
+		if len(finishes) != 2 {
+			t.Fatalf("repeats invented execution identities: %v", finishes)
+		}
+		for id, count := range finishes {
+			if count != 3*run {
+				t.Fatalf("repeat completion count for %q = %d, want %d", id, count, 3*run)
+			}
+			selected = id
+		}
+		if n := s.Get(runtimeID); n != nil {
+			t.Fatalf("ordinary repeated failures became infrastructure error: %+v", n)
+		}
+	}
+}
+
+func TestReconcileEarlierRepeatCannotOverwriteLatestLiveResult(t *testing.T) {
+	var rec parserRecorder
+	s := engine.New()
+	p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); s.Apply(e) })
+	now := time.Unix(100, 0)
+	enterFile(t, p, "/PROJECT/repeat.test.ts")
+	feed(t, p, now, `{"method":"TestReporter.found","params":{"id":1,"name":"same","line":2,"url":"/PROJECT/repeat.test.ts"}}`)
+	enterFile(t, p, "/PROJECT/repeat.test.ts")
+	feed(t, p, now,
+		`{"method":"TestReporter.found","params":{"id":2,"name":"same","line":2,"url":"/PROJECT/repeat.test.ts"}}`,
+		`{"method":"TestReporter.start","params":{"id":2}}`,
+		`{"method":"TestReporter.end","params":{"id":2,"status":"pass"}}`)
+	report := `<testsuites><testsuite name="repeat.test.ts" file="repeat.test.ts"><testcase name="same" line="2"><failure message="earlier failure"/></testcase><testcase name="same" line="2"/></testsuite></testsuites>`
+	if err := p.reconcile([]byte(report)); err != nil {
+		t.Fatal(err)
+	}
+	if n := named(t, s, "same"); n.Status != event.StatusPass || n.Failure != nil {
+		t.Fatalf("earlier missing result overwrote latest completion: %+v", n)
+	}
+	if sum := s.Summary(); sum.Total != 1 || sum.Passed != 1 || p.running() || p.unresolved() {
+		t.Fatalf("repeated recovery lost identity or completion: %+v", sum)
+	}
+	finished := 0
+	for _, e := range rec.events {
+		if e.Type == event.TypeNodeFinished {
+			finished++
+		}
+	}
+	if finished != 1 {
+		t.Fatalf("earlier repeat emitted a stale completion: %d", finished)
+	}
+	if p.terminal[p.records[1].resultID()].Status != event.StatusFail {
+		t.Fatal("earlier repeat was not independently reconciled")
+	}
+}

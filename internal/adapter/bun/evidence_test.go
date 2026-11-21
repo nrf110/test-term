@@ -1463,6 +1463,91 @@ func TestDetectBunEvidenceSourceBoundaries(t *testing.T) {
 	}
 }
 
+func TestDetectBunEvidenceReadonlyAndReexports(t *testing.T) {
+	cases := []struct {
+		name   string
+		source string
+		ext    string
+		want   bool
+	}{
+		{"readonly negative array type argument", `const {test}=require<readonly -1[]>("bun:test");test("readonly negative",()=>{});`, ".ts", true},
+		{"readonly negative array callee assertion", `(require as readonly -1[])("bun:test");`, ".tsx", true},
+		{"readonly negative array callee satisfies", `(require satisfies readonly -1[])("bun:test");`, ".tsx", true},
+		{"readonly negative array module assertion", `require("bun:test" as readonly -1[]);`, ".ts", true},
+		{"readonly negative array module satisfies", `import(("bun:test" satisfies readonly -1[]));`, ".tsx", true},
+		{"readonly negative array instantiation keeps division", `require<readonly -1[]> / require("bun:test");`, ".tsx", true},
+		{"readonly negative array assertion keeps runtime suffix", `require("bun:test" as readonly -1[] + "other");`, ".ts", false},
+		{"readonly negative array callee assertion keeps runtime suffix", `(require as readonly -1[] + 1)("bun:test");`, ".tsx", false},
+		{"qualified readonly is subtraction", `const value=(require < holder.readonly -1,1 > ("bun:test"));`, ".ts", false},
+		{"JS readonly is subtraction", `const readonly=1;const value=(require < readonly -1,1 > ("bun:test"));`, ".js", false},
+		{"readonly query does not erase subtraction", `require("bun:test" as typeof readonly -1);`, ".ts", false},
+		{"private readonly query does not erase subtraction", `class X{#readonly=0;load(){return require("bun:test" as typeof this.#readonly -1);}}`, ".tsx", false},
+		{"named reexport before regexp", "export {readFileSync} from \"node:fs\"\n/require(\"bun:test\")/.test(\"\");", ".ts", false},
+		{"namespace reexport before regexp", "export * from \"node:fs\"\n/require(\"bun:test\")/.test(\"\");", ".js", false},
+		{"renamed namespace reexport before regexp", "export * as fs from \"node:fs\"\n/require(\"bun:test\")/.test(\"\");", ".tsx", false},
+		{"type reexport before regexp", "export type {Stats} from \"node:fs\"\n/require(\"bun:test\")/.test(\"\");", ".ts", false},
+		{"type namespace reexport before regexp", "export type * from \"node:fs\"\n/require(\"bun:test\")/.test(\"\");", ".ts", false},
+		{"commented reexport before regexp", "export {readFileSync} from \"node:fs\"/*\n*//require(\"bun:test\")/.test(\"\");", ".ts", false},
+		{"reexport attributes before regexp", "export {default as data} from \"./data.json\" with {type:\"json\"}\n/require(\"bun:test\")/.test(\"\");", ".ts", false},
+		{"reexport legacy attributes before regexp", "export * from \"./data.json\" assert {type:\"json\"}\n/require(\"bun:test\")/.test(\"\");", ".ts", false},
+		{"multiline reexport from clause", "export {readFileSync}\nfrom \"node:fs\"\n/require(\"bun:test\")/.test(\"\");", ".ts", false},
+		{"reexport preserves actual following module", "export {readFileSync} from \"node:fs\"\n/ordinary/.test(\"\");require(\"bun:test\");", ".ts", true},
+		{"local export does not capture later string", "const value=1;export {value}\n\"8\"\n/require(\"bun:test\");", ".ts", true},
+		{"export default string keeps division", "export default \"8\"\n/require(\"bun:test\");", ".ts", true},
+		{"export default dynamic import keeps division", "export default import(\"node:fs\")\n/require(\"bun:test\");", ".ts", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":       `{}`,
+				"case.test" + tc.ext: tc.source,
+			})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDetectBunLongTSXFunctionTypes(t *testing.T) {
+	head := strings.Repeat("<T>()=>", 10000)
+	cases := []struct {
+		name   string
+		source string
+		want   bool
+	}{
+		{"generic call", `const {test}=require<` + head + `unknown>("bun:test");test("nested types",()=>{});`, true},
+		{"reverse assertion", `(require as ` + head + `unknown)("bun:test");`, true},
+		{"ordinary module", `require<` + head + `unknown>("ordinary");`, false},
+		{"nested JSX expression after erased types", `require<` + head + `unknown>("ordinary");const view=<article><span>{require("bun:test")}</span></article>;`, true},
+		{"opaque JSX after erased types", `require<` + head + `unknown>("ordinary");const view=<article><span>require("bun:test")</span></article>;`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := importsBunTests(tc.source, "case.test.tsx"); got != tc.want {
+				t.Fatalf("module evidence = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func BenchmarkBunTSXFunctionTypeEvidence(b *testing.B) {
+	for _, count := range []int{1000, 10000} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			source := `require<` + strings.Repeat("<T>()=>", count) + `unknown>("bun:test");`
+			b.ReportAllocs()
+			b.SetBytes(int64(len(source)))
+			b.ResetTimer()
+			for range b.N {
+				if !importsBunTests(source, "case.test.tsx") {
+					b.Fatal("native require was not detected")
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkBunComparisonEvidence(b *testing.B) {
 	for _, count := range []int{1000, 10000} {
 		b.Run(strconv.Itoa(count), func(b *testing.B) {

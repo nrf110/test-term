@@ -728,7 +728,11 @@ func evidenceRuntimePrivateAccess(tokens []evidenceToken) bool {
 }
 
 func evidenceNegativeType(tokens []evidenceToken, i int) bool {
-	if i == 0 || i+1 >= len(tokens) || tokens[i+1].kind != 'n' {
+	return i+1 < len(tokens) && tokens[i+1].kind == 'n' && evidenceNegativeTypeHead(tokens, i)
+}
+
+func evidenceNegativeTypeHead(tokens []evidenceToken, i int) bool {
+	if i == 0 {
 		return false
 	}
 	if tokens[i-1].interpolation {
@@ -737,6 +741,9 @@ func evidenceNegativeType(tokens []evidenceToken, i int) bool {
 	switch tokens[i-1].text {
 	case "<", ",", "|", "&", "(", "[", ":", "=", "?", "=>", "extends", "in", "is", "as", "satisfies", "keyof":
 		return true
+	case "readonly":
+		return !tokens[i-1].typeQuery && (i < 2 ||
+			tokens[i-2].text != "." && tokens[i-2].text != "?." && tokens[i-2].text != "#")
 	}
 	return false
 }
@@ -1102,9 +1109,19 @@ func evidenceTypeContinues(previous, next string, needsOperand bool) bool {
 }
 
 type evidenceMode struct {
-	jsx        bool
-	typescript bool
-	scope      evidenceScope
+	jsx         bool
+	typescript  bool
+	scope       evidenceScope
+	jsxFailures map[evidenceJSXFailure]struct{}
+}
+
+// All recursive scanners retain suffixes of the same source. Cache failed JSX
+// starts by suffix length and lexical goal, not scope order: nested generic
+// function types otherwise retry the same failed JSX suffix at every '<'.
+type evidenceJSXFailure struct {
+	remaining int
+	async     bool
+	generator bool
 }
 
 // Scope order distinguishes nested parameter lists, concise arrows, and
@@ -1174,7 +1191,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 	typeAssertion := false
 	assertionAngles := 0
 	lineBefore := false
-	var moduleDeclaration evidenceTypeAlias // n: static import clause, e: module, a: attributes
+	var moduleDeclaration evidenceTypeAlias // n: static module clause, x/f: open/closed export clause, e: module, a: attributes
 	awaitUsing := false                     // await at a declaration boundary, not an arbitrary operand
 	for i := 0; i < len(source); {
 		if n := len(enclosingVariables); n > 0 {
@@ -1230,6 +1247,10 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			} else {
 				restrictedStatement = 0
 			}
+		}
+		if moduleDeclaration.stage == 'f' &&
+			!(strings.HasPrefix(source[i:], "from") && (i+4 == len(source) || !identifierPart(source[i+4]))) {
+			moduleDeclaration.stage = 0 // a local export has no module specifier
 		}
 		if moduleDeclaration.stage == 'e' && lineBefore &&
 			moduleDeclaration.braceDepth == len(braces) && moduleDeclaration.parenDepth == len(parens) &&
@@ -1289,6 +1310,9 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			}
 		}
 		if mode.jsx && c == '<' && canStartRegexp && !(mode.typescript && evidenceGenericArrow(source[i:])) {
+			if mode.jsxFailures == nil {
+				mode.jsxFailures = make(map[evidenceJSXFailure]struct{})
+			}
 			if expressions, consumed, ok := scanJSXEvidence(source[i:], evidenceCurrentMode(mode, braces, parens, arrows)); ok {
 				tokens = append(tokens, evidenceToken{kind: 'x'})
 				tokens = append(tokens, expressions...)
@@ -1483,6 +1507,21 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				next := skipJSXTrivia(source, i)
 				if next < len(source) && source[next] != '(' && source[next] != '.' {
 					moduleDeclaration = evidenceTypeAlias{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth, stage: 'n'}
+				}
+			} else if token.text == "export" && statementExpected {
+				next := skipJSXTrivia(source, i)
+				if name, end, valid := evidenceIdentifier(source, next); valid && name == "type" {
+					next = skipJSXTrivia(source, end)
+				}
+				if next < len(source) && (source[next] == '{' || source[next] == '*') {
+					moduleDeclaration = evidenceTypeAlias{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth, stage: 'x'}
+				}
+			} else if (moduleDeclaration.stage == 'x' || moduleDeclaration.stage == 'f') && token.text == "from" &&
+				moduleDeclaration.braceDepth == len(braces) && moduleDeclaration.parenDepth == len(parens) &&
+				moduleDeclaration.bracketDepth == bracketDepth {
+				moduleDeclaration.stage = 0
+				if next := skipJSXTrivia(source, i); next < len(source) && (source[next] == '"' || source[next] == '\'') {
+					moduleDeclaration.stage = 'n'
 				}
 			} else if moduleDeclaration.stage == 'e' && (token.text == "with" || token.text == "assert") &&
 				moduleDeclaration.braceDepth == len(braces) && moduleDeclaration.parenDepth == len(parens) &&
@@ -1750,8 +1789,13 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				}
 			case ";", "=", "+", "-":
 				if n := len(instantiations); n > 0 {
+					negativeType := token.text == "-" && token.operand
+					if token.text == "-" && !negativeType && evidenceNegativeTypeHead(tokens, len(tokens)) {
+						next := skipJSXTrivia(source, i)
+						negativeType = next < len(source) && source[next] >= '0' && source[next] <= '9'
+					}
 					top := instantiations[n-1]
-					if top.braceDepth == len(braces) && top.parenDepth == len(parens) && top.bracketDepth == bracketDepth && !(token.text == "-" && token.operand) {
+					if top.braceDepth == len(braces) && top.parenDepth == len(parens) && top.bracketDepth == bracketDepth && !negativeType {
 						instantiationInvalid++
 					}
 				}
@@ -1914,6 +1958,9 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				if moduleDeclaration.stage == 'a' && moduleDeclaration.braceDepth == len(braces) &&
 					moduleDeclaration.parenDepth == len(parens) && moduleDeclaration.bracketDepth == bracketDepth {
 					moduleDeclaration.stage = 'e'
+				} else if moduleDeclaration.stage == 'x' && moduleDeclaration.braceDepth == len(braces) &&
+					moduleDeclaration.parenDepth == len(parens) && moduleDeclaration.bracketDepth == bracketDepth {
+					moduleDeclaration.stage = 'f'
 				}
 				statementExpected = canStartRegexp
 			case "<":
@@ -2114,7 +2161,16 @@ func evidenceGenericArrow(source string) bool {
 // opaque. In particular, an opening <T> alone may be TypeScript type syntax.
 // Only expression-container tokens escape this recognizer; tag names, text,
 // and quoted attributes cannot become module-loading evidence.
-func scanJSXEvidence(source string, mode evidenceMode) ([]evidenceToken, int, bool) {
+func scanJSXEvidence(source string, mode evidenceMode) (tokens []evidenceToken, consumed int, ok bool) {
+	key := evidenceJSXFailure{remaining: len(source), async: mode.scope.async, generator: mode.scope.generator}
+	if _, failed := mode.jsxFailures[key]; failed {
+		return nil, 0, false
+	}
+	defer func() {
+		if !ok {
+			mode.jsxFailures[key] = struct{}{}
+		}
+	}()
 	i := skipJSXTrivia(source, 1) // opening <
 	name, end := scanJSXName(source, i)
 	i = end
@@ -2131,7 +2187,6 @@ func scanJSXEvidence(source string, mode evidenceMode) ([]evidenceToken, int, bo
 	if name == "" && (i >= len(source) || source[i] != '>') {
 		return nil, 0, false
 	}
-	var tokens []evidenceToken
 	expression := func() bool {
 		part, consumed, closed := scanModuleEvidence(source[i+1:], mode, true)
 		if !closed {

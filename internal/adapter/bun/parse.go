@@ -32,6 +32,21 @@ type testRecord struct {
 	occurrence int
 	children   []*testRecord // Declarations waiting for this parent's identity.
 	pending    []transition
+	pass       int
+	resultKey  string // Repeated executions retain distinct report outcomes.
+	superseded bool
+}
+
+func (record *testRecord) resultID() string {
+	if record.resultKey != "" {
+		return record.resultKey
+	}
+	return record.stableID
+}
+
+type entrypointState struct {
+	pass     int
+	complete bool
 }
 
 type execution struct {
@@ -76,12 +91,14 @@ type runParser struct {
 	occurrences      map[occurrenceKey]int
 	ready            []*testRecord
 	currentFile      string
+	currentPass      int
+	entrypoints      map[string]entrypointState
 	ownerPrefix      string
 	flush            func(int) error
 	records          map[int]*testRecord
 	declarations     []*testRecord
 	active           map[int]*execution
-	discovered       map[string]bool
+	discovered       map[string]*testRecord
 	terminal         map[string]event.Event
 }
 
@@ -93,8 +110,9 @@ func newRunParser(root string, emit adapter.Emit) *runParser {
 		fileIDs: make(map[string]string),
 		sources: make(map[string]sourceIdentity), scriptWaiters: make(map[string][]*testRecord),
 		occurrences: make(map[occurrenceKey]int),
-		active:      make(map[int]*execution), discovered: make(map[string]bool),
-		terminal: make(map[string]event.Event),
+		active:      make(map[int]*execution), discovered: make(map[string]*testRecord),
+		entrypoints: make(map[string]entrypointState),
+		terminal:    make(map[string]event.Event),
 	}
 }
 
@@ -136,6 +154,19 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 			}
 			return p.flush(id)
 		}
+		if strings.HasPrefix(file, "\x01") {
+			source, err := p.source(file[1:])
+			if err != nil {
+				return err
+			}
+			state, known := p.entrypoints[source.path]
+			if !known {
+				return fmt.Errorf("Bun completed an unknown entrypoint: %q", file[1:])
+			}
+			state.complete = true
+			p.entrypoints[source.path] = state
+			return nil
+		}
 		return p.beginFile(file)
 	case "Debugger.scriptParsed":
 		var script struct {
@@ -166,6 +197,7 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 		}
 		record.found = &found
 		record.runnable = p.currentFile
+		record.pass = p.currentPass
 		record.kind = event.KindTest
 		if found.Type == "describe" {
 			record.kind = event.KindSuite
@@ -317,6 +349,14 @@ func (p *runParser) beginFile(file string) error {
 	}
 	p.fileIDs[source.path] = source.id
 	p.currentFile = source.path
+	state, repeated := p.entrypoints[source.path]
+	if repeated {
+		state.pass++
+	}
+	state.complete = false
+	p.entrypoints[source.path] = state
+	p.currentPass = state.pass
+	clear(p.occurrences)
 	return nil
 }
 
@@ -351,6 +391,9 @@ func (p *runParser) resolve() error {
 			parentID = parent.stableID
 		}
 		record.stableID = childIdentity(parentID, string(record.kind), found.Name, found.Line, record.occurrence)
+		if record.pass > 0 {
+			record.resultKey = record.stableID + "\x00" + strconv.Itoa(record.pass)
+		}
 		if abs != "" {
 			record.location = &event.Location{File: abs, Line: found.Line}
 		}
@@ -372,7 +415,15 @@ func (p *runParser) resolve() error {
 // A describe is structural metadata, not a runnable leaf. Keep its identity
 // without publishing it until a real test needs the complete ancestor chain.
 func (p *runParser) publish(record *testRecord) {
-	if p.discovered[record.stableID] {
+	if previous, published := p.discovered[record.stableID]; published {
+		if previous != nil && previous != record {
+			if previous.pass > record.pass {
+				record.superseded = true
+			} else {
+				previous.superseded = true
+				p.discovered[record.stableID] = record
+			}
+		}
 		return
 	}
 	parentID := p.fileIDs[record.runnable]
@@ -384,13 +435,14 @@ func (p *runParser) publish(record *testRecord) {
 		p.ensure(parentID, "", fileDisplayName(parentID), event.KindFile, &event.Location{File: record.runnable})
 	}
 	p.ensure(record.stableID, parentID, record.found.Name, record.kind, record.location)
+	p.discovered[record.stableID] = record
 }
 
 func (p *runParser) ensure(id, parent, name string, kind event.Kind, loc *event.Location) {
-	if p.discovered[id] {
+	if _, published := p.discovered[id]; published {
 		return
 	}
-	p.discovered[id] = true
+	p.discovered[id] = nil
 	if loc != nil {
 		p.locs[id] = *loc
 	}
@@ -413,6 +465,9 @@ func (p *runParser) apply(record *testRecord, action transition) {
 	}
 	id := record.stableID
 	if action.start {
+		if record.superseded {
+			return
+		}
 		if record.location != nil {
 			p.locs[id] = *record.location
 		} else {
@@ -436,14 +491,20 @@ func (p *runParser) apply(record *testRecord, action transition) {
 			fallback = "Bun test timed out"
 		}
 		failure = executionFailure(action.execution, fallback)
-		if len(failure.Frames) > 0 {
+		if !record.superseded && len(failure.Frames) > 0 {
 			frame := failure.Frames[0]
 			p.locs[id] = event.Location{File: frame.File, Line: frame.Line, Col: frame.Col}
 		}
 	}
 	result := event.NodeFinished(id, action.status, duration, failure)
-	p.terminal[id] = result
-	p.emit(result)
+	p.complete(record, result)
+}
+
+func (p *runParser) complete(record *testRecord, result event.Event) {
+	p.terminal[record.resultID()] = result
+	if !record.superseded {
+		p.emit(result)
+	}
 }
 
 func executionFailure(active *execution, fallback string) *event.Failure {
@@ -573,7 +634,7 @@ func (p *runParser) diagnosticFailure(failure event.Failure) {
 			// explicit empty location clears a prior run's diagnostic source.
 			loc = &event.Location{}
 		}
-		p.discovered[runtimeID] = true
+		p.discovered[runtimeID] = nil
 		p.emit(event.NodeDiscovered(runtimeID, "", "Bun runtime", event.KindTest, loc))
 		p.hadDiagnostic = true
 	}

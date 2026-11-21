@@ -2554,3 +2554,114 @@ func TestReconcileCoupledUniqueDuration(t *testing.T) {
 		})
 	}
 }
+
+func TestJUnitCouplingReusesGloballyFeasibleSiblingChoices(t *testing.T) {
+	// Native describe(register) and describe("(unnamed)", register), where
+	// register declares uniquely named tests on one source line. Each timing
+	// query changes the report target of every sibling on its concrete lineage.
+	const count = 2000
+	p := newRunParser("/PROJECT", func(event.Event) {})
+	enterFile(t, p, "/PROJECT/shared.test.ts")
+	now := time.Unix(100, 0)
+	for branch := range 2 {
+		feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/shared.test.ts","line":%d}}`, branch+1, branch+5))
+	}
+	for branch := range 2 {
+		for i := range count {
+			feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"case %d","url":"/PROJECT/shared.test.ts","line":3}}`, 3+branch*count+i, branch+1, i))
+		}
+	}
+	index := newJUnitAncestryIndex()
+	nested := index.intern(0, "(unnamed)")
+	solver := junitCoupling{
+		parser:      p,
+		ancestry:    make(map[*testRecord]junitLineage),
+		constraints: make(map[*testRecord]int8),
+		targets:     make(map[junitLineageKey]int),
+		paths:       &junitPathConstraints{index: index, cache: make(map[junitPathPattern][]int)},
+		preserve:    make(map[*testRecord]bool),
+		states:      make(map[junitCouplingState]int),
+		failed:      make(map[int]bool),
+	}
+	rootSuite := &reportSuite{file: "/PROJECT/shared.test.ts"}
+	nestedSuite := &reportSuite{file: rootSuite.file, name: "(unnamed)", parent: rootSuite, ancestry: nested}
+	for i := range count {
+		name := fmt.Sprintf("case %d", i)
+		records := []*testRecord{p.records[3+i], p.records[3+count+i]}
+		for branch, record := range records {
+			parent := p.records[branch+1]
+			solver.ancestry[record] = junitLineage{root: parent, path: nested, scopes: []*testRecord{parent}}
+		}
+		solver.groups = append(solver.groups, junitCouplingGroup{
+			key: declarationKey{file: rootSuite.file, name: name, line: 3},
+			cases: []*reportCase{
+				{junitCase: junitCase{Name: name, Line: 3, Time: 0.125}, parent: rootSuite, status: event.StatusPass},
+				{junitCase: junitCase{Name: name, Line: 3, Time: 0.250}, parent: nestedSuite, status: event.StatusPass},
+			},
+			records: records,
+		})
+	}
+	solver.buildMemoTree()
+	witness, err := solver.find(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	solver.remember(witness)
+	chosen := make(map[*testRecord]junitOutcomeKey)
+	for _, a := range witness {
+		a.eachChosen(func(record *testRecord, row junitOutcomeKey) { chosen[record] = row })
+	}
+	first := p.records[3]
+	alternate := junitOutcomeKey{status: event.StatusPass, path: nested}
+	if chosen[first].path == nested {
+		alternate.path = 0
+	}
+	if !solver.allows(junitRecordChoice{record: first, row: alternate}) {
+		t.Fatal("the other globally coherent lineage orientation was rejected")
+	}
+	states := len(solver.states)
+	for _, group := range solver.groups {
+		for _, record := range group.records {
+			for _, path := range []int{0, nested} {
+				if !solver.allows(junitRecordChoice{record: record, row: junitOutcomeKey{path: path, status: event.StatusPass}}) {
+					t.Fatalf("globally witnessed sibling choice was rejected: %s path=%d", record.stableID, path)
+				}
+			}
+		}
+	}
+	// Two global witnesses certify all 8,000 choices. Sibling queries must
+	// not build new search states or reconstruct the declaration-key flows.
+	if len(solver.states) != states {
+		t.Fatalf("sibling timing queries repeated global search: states=%d, want %d", len(solver.states), states)
+	}
+	if solver.allows(junitRecordChoice{record: first, row: junitOutcomeKey{omitted: true}}) ||
+		solver.allows(junitRecordChoice{record: first, row: junitOutcomeKey{path: alternate.path, status: event.StatusFail}}) {
+		t.Fatal("successful timing witnesses falsely proved another identity or outcome")
+	}
+
+	var report strings.Builder
+	report.WriteString(`<testsuites><testsuite file="shared.test.ts">`)
+	for branch := range 2 {
+		if branch == 1 {
+			report.WriteString(`<testsuite name="(unnamed)">`)
+		}
+		for i := range count {
+			fmt.Fprintf(&report, `<testcase name="case %d" line="3" time="%s"/>`, i, []string{"0.125", "0.250"}[branch])
+		}
+	}
+	report.WriteString(`</testsuite></testsuite></testsuites>`)
+	if err := p.reconcile([]byte(report.String())); err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range solver.groups {
+		for _, record := range group.records {
+			result, ok := p.terminal[record.stableID]
+			if !ok || result.Status != event.StatusPass || result.DurationMs != 0 || result.Failure != nil {
+				t.Fatalf("ambiguous sibling timing changed a recoverable outcome: %s %+v", record.stableID, result)
+			}
+		}
+	}
+	if p.running() || p.unresolved() {
+		t.Fatal("sibling timing recovery left unfinished declarations")
+	}
+}

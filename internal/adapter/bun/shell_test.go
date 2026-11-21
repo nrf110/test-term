@@ -13,6 +13,56 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 	}
 	cases := []scriptCase{
 		{
+			name:    "zsh short for keeps keyword function body opaque",
+			command: `for mode (native) function prepare { :; bun test; }; printf 'DONE\n'`,
+		},
+		{
+			name:    "literal command after zsh short for function",
+			command: "for mode (native) function prepare { :; bun test; }\nbun test",
+			want:    true,
+		},
+		{
+			name:    "short for preserves ordinary function argument",
+			command: `for mode (native) printf '%s\n' function; bun test`,
+			want:    true,
+		},
+		{
+			name:    "newline after zsh disown starts a fresh command",
+			command: ": &|\nbun test",
+			want:    true,
+		},
+		{
+			name:    "continuation does not form a zsh disown operator",
+			command: ": &\\\n|\nbun test",
+		},
+		{
+			name:    "function after zsh disown keeps body opaque",
+			command: `: &| function prepare { :; bun test; }; printf done`,
+		},
+		{
+			name:    "literal command after zsh disown function",
+			command: ": &| function prepare { :; bun test; }\nbun test",
+			want:    true,
+		},
+		{
+			name:    "zsh nested quoted heredoc delimiter keeps body opaque",
+			command: "for mode (native) :\ncat <<\"$(printf \"EOF\")\"\n$(printf EOF)\nbun test\n$(printf \"EOF\")\nprintf 'AFTER\\n'",
+		},
+		{
+			name:    "shell dependent nested delimiter remains conservative",
+			command: "cat <<\"$(printf \"EOF\")\"\n$(printf EOF)\nbun test\n$(printf \"EOF\")\nprintf 'AFTER\\n'",
+		},
+		{
+			name:    "literal command after unambiguous double quoted substitution delimiter",
+			command: "cat <<\"$(printf EOF)\"\npayload\n$(printf EOF)\nbun test",
+			want:    true,
+		},
+		{
+			name:    "single quoted nested delimiter preserves following command",
+			command: "cat <<'$(printf \"EOF\")'\n$(printf EOF)\nbun test\n$(printf \"EOF\")\nbun test",
+			want:    true,
+		},
+		{
 			name:    "zsh short conditional keeps keyword function body opaque",
 			command: `if (true) { function prepare { :; bun test; }; }; printf "DONE\n"; whence -w prepare`,
 		},

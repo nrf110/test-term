@@ -555,11 +555,61 @@ func TestBunConfigurationPreservesQuotedSeparators(t *testing.T) {
 	}
 }
 
+func TestBunNativeConfigurationValues(t *testing.T) {
+	for _, tc := range []struct{ name, config, directory string }{
+		{"bare root", "[test]\nroot=tests\n", "tests"},
+		{"bare identifier punctuation", "[test]\nroot=test_cases-extra\n", "test_cases-extra"},
+		{"bare inline table", "test={root=tests}\n", "tests"},
+		{"bare dotted value", "test.root=tests\n", "tests"},
+		{"bare array and nested inline values", "labels=[first,{name=second}]\n[test]\nroot=tests\n", "tests"},
+		{"bare reopened value", "[test]\ncoverage=false\n[test]\nroot=tests\n", "tests"},
+		{"bare BOM and syntax separators", "\xef\xbb\xbf[test]\rroot=tests\u2028[test]\u2029coverage=false\r", "tests"},
+		{"continuation keeps space", "[test]\nroot=\"\"\"tests\\\n cases\"\"\"\n", "tests cases"},
+		{"continuation keeps tabs", "[test]\nroot=\"\"\"tests\\\n\t cases\"\"\"\n", "tests\t cases"},
+		{"continuation keeps blank line", "[test]\nroot=\"\"\"tests\\\n\n cases\"\"\"\n", "tests\n cases"},
+		{"CRLF continuation", "[test]\nroot=\"\"\"tests\\\r\n cases\"\"\"\n", "tests cases"},
+		{"Unicode continuation", "[test]\nroot=\"\"\"tests\\\u2028 cases\"\"\"\n", "tests cases"},
+		{"space before continuation newline", "[test]\nroot=\"\"\"tests\\ \n cases\"\"\"\n", "tests \n cases"},
+		{"leading continuation", "[test]\nroot=\"\"\"\\\n cases\"\"\"\n", " cases"},
+		{"leading continuation keeps blank line", "[test]\nroot=\"\"\"\\\n\n cases\"\"\"\n", "\n cases"},
+		{"leading repeated continuations", "[test]\nroot=\"\"\"\\\n\\\n\n cases\"\"\"\n", "\n cases"},
+		{"literal string stays literal", "[test]\nroot='''tests\\\n cases'''\n", "tests\\\n cases"},
+		{"ordinary string escape stays intact", "[test]\nroot=\"tests\\n cases\"\n", "tests\n cases"},
+		{"escaped backslash stays intact", "[test]\nroot=\"\"\"tests\\\\ cases\"\"\"\n", "tests\\ cases"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"bunfig.toml":                    tc.config,
+				"helper.ts":                      `export {test} from "bun:test";`,
+				"outside.test.ts":                `import {test} from "./helper";`,
+				"testscases/wrong.test.ts":       `import {test} from "../helper";`,
+				tc.directory + "/native.test.ts": `import {test} from "../helper";`,
+			})
+			a := New()
+			if detection, ok := a.Detect(root); !ok || detection.RootDir != root {
+				t.Fatalf("native config was not detected: %+v, %v", detection, ok)
+			}
+			var got []event.Event
+			if err := a.Discover(context.Background(), root, func(e event.Event) { got = append(got, e) }); err != nil {
+				t.Fatal(err)
+			}
+			wantFile, err := canonicalPath(filepath.Join(root, tc.directory, "native.test.ts"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0].Location == nil || got[0].Location.File != wantFile {
+				t.Fatalf("native config discovered %+v; want only %q", got, wantFile)
+			}
+		})
+	}
+}
+
 func TestBunLargeReopenedConfiguration(t *testing.T) {
 	var source strings.Builder
-	source.WriteString("[test]\nroot='tests'\n")
+	source.WriteString("[test]\nroot=tests\n")
 	for i := range 2048 {
-		source.WriteString("[test]\nunused_" + strconv.Itoa(i) + "=true\n")
+		source.WriteString("[test]\nunused_" + strconv.Itoa(i) + "=native_value\n")
 	}
 	document, err := decodeBunConfig(source.String())
 	if err != nil {
@@ -567,7 +617,7 @@ func TestBunLargeReopenedConfiguration(t *testing.T) {
 	}
 	fields := document["test"].(map[string]any)
 	for i := range 2048 {
-		if fields["unused_"+strconv.Itoa(i)] != true {
+		if fields["unused_"+strconv.Itoa(i)] != "native_value" {
 			t.Fatalf("reopened section %d was lost", i)
 		}
 	}
@@ -620,6 +670,19 @@ func TestBunReopenedConfigurationRetainsErrors(t *testing.T) {
 		"test=false\n[test]\nroot='.'\n",
 		"[[group]]\nfirst=1\n[group]\nsecond=2\n[test]\nroot='.'\n",
 		"[[group]]\n[group.child]\nvalue=1\n[group.child]\nvalue=2\n[[group]]\n[group.child]\nother=3\n[test]\nroot='.'\n",
+		"[test]\nroot=tests\nroot=other\n",
+		"[test]\nroot=tests\n[test]\nroot=other\n",
+		"[test]\nroot=tests\n[test]\ncoverage=\n",
+		"[test]\nroot=tests cases\n",
+		"[test]\nroot=123abc\n",
+		"[test]\nroot=0xZZ\n",
+		"[test]\nroot=true\n",
+		"[test]\nroot=42\n",
+		"[test]\nroot=\"bad\\q\"\n",
+		"[test]\nroot=\"\"\"bad\\q\"\"\"\n",
+		"test={root=tests coverage=false}\n",
+		"test={root=tests,root=other}\n",
+		"[test]\nroot=tests\nbad key=value\n",
 	} {
 		t.Run(config, func(t *testing.T) {
 			root := t.TempDir()
