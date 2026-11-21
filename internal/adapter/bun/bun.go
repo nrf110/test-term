@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 	"github.com/nrf110/test-term/internal/adapter"
@@ -122,7 +124,7 @@ func packageRunsBunTests(root string) bool {
 	if err != nil {
 		return false
 	}
-	var pkg map[string]json.RawMessage
+	var pkg bunPackageManifest
 	if json.Unmarshal(contents, &pkg) != nil {
 		contents = normalizeBunPackageJSON(contents)
 		if contents == nil || json.Unmarshal(contents, &pkg) != nil {
@@ -142,16 +144,50 @@ func packageRunsBunTests(root string) bool {
 	return false
 }
 
-// Bun accepts JSON comments, trailing commas and a leading BOM in package.json.
-// Normalize the owned read buffer only after strict decoding fails; ordinary
-// manifests keep the single-decode path and strings remain byte-for-byte intact.
+// Bun's top-level package lookups retain the first duplicate property.
+type bunPackageManifest map[string]json.RawMessage
+
+func (pkg *bunPackageManifest) UnmarshalJSON(contents []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(contents))
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if token != json.Delim('{') {
+		return errors.New("Bun package manifest must be an object")
+	}
+	properties := make(bunPackageManifest)
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return err
+		}
+		name := key.(string)
+		if _, exists := properties[name]; !exists {
+			properties[name] = value
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return err
+	}
+	*pkg = properties
+	return nil
+}
+
+// Normalize Bun's manifest extensions only after strict decoding fails. Compact
+// into the owned buffer, using separate output only for single-quoted strings.
 func normalizeBunPackageJSON(contents []byte) []byte {
 	contents = bytes.TrimPrefix(contents, []byte("\xef\xbb\xbf"))
+	out := contents[:0]
+	separate := false
 	comma := -1
 	for i := 0; i < len(contents); {
 		switch contents[i] {
 		case '"':
-			comma = -1
 			end := i + 1
 			for end < len(contents) && contents[end] != '"' {
 				if contents[end] == '\\' {
@@ -162,14 +198,53 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 			if end >= len(contents) {
 				return nil
 			}
+			out = append(out, contents[i:end+1]...)
 			i = end + 1
+			comma = -1
+			continue
+		case '\'':
+			if !separate {
+				buffer := make([]byte, len(out), len(contents)+2)
+				copy(buffer, out)
+				out = buffer
+				separate = true
+			}
+			out = append(out, '"')
+			i++
+			for i < len(contents) && contents[i] != '\'' {
+				c := contents[i]
+				i++
+				if c == '\\' {
+					if i == len(contents) {
+						return nil
+					}
+					c = contents[i]
+					i++
+					if c == '\'' {
+						return nil // Bun permits JSON escapes, not JavaScript's \'.
+					}
+					out = append(out, '\\')
+				} else if c == '"' {
+					out = append(out, '\\')
+				}
+				out = append(out, c)
+			}
+			if i == len(contents) {
+				return nil
+			}
+			out = append(out, '"')
+			i++
+			comma = -1
 			continue
 		case '/':
-			start := i
 			if i+1 < len(contents) && contents[i+1] == '/' {
 				i += 2
-				for i < len(contents) && contents[i] != '\n' && contents[i] != '\r' {
-					i++
+				for i < len(contents) {
+					r, width := utf8.DecodeRune(contents[i:])
+					if r == '\n' || r == '\r' || r == '\u2028' || r == '\u2029' {
+						break
+					}
+					i += width
 				}
 			} else if i+1 < len(contents) && contents[i+1] == '*' {
 				i += 2
@@ -181,28 +256,39 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 				}
 				i += 2
 			} else {
-				comma = -1
+				out = append(out, contents[i])
 				i++
+				comma = -1
 				continue
 			}
-			for j := start; j < i; j++ {
-				contents[j] = ' '
-			}
+			out = append(out, ' ')
 			continue
 		case ',':
-			comma = i
+			comma = len(out)
 		case '}', ']':
 			if comma >= 0 {
-				contents[comma] = ' '
+				out[comma] = ' '
 			}
 			comma = -1
-		case ' ', '\t', '\r', '\n':
+		case ' ', '\t', '\r', '\n', '\v', '\f':
+			out = append(out, ' ')
+			i++
+			continue
 		default:
+			if contents[i] >= utf8.RuneSelf {
+				r, width := utf8.DecodeRune(contents[i:])
+				if unicode.Is(unicode.Zs, r) || r == '\u2028' || r == '\u2029' || r == '\ufeff' {
+					out = append(out, ' ')
+					i += width
+					continue
+				}
+			}
 			comma = -1
 		}
+		out = append(out, contents[i])
 		i++
 	}
-	return contents
+	return out
 }
 
 type bunConfig struct {
@@ -423,7 +509,7 @@ func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []s
 			testRoot = joinPath(root, testRoot)
 		}
 		if testRoot != root {
-			roots = append(roots, testRoot)
+			roots = []string{testRoot, root}
 		}
 	}
 	var aliases map[string]string

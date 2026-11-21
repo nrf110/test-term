@@ -539,3 +539,57 @@ func TestRealBunChangedEntrypointAliases(t *testing.T) {
 		})
 	}
 }
+
+func TestRealBunConfiguredRootAliasSelection(t *testing.T) {
+	requireBun(t)
+	base := t.TempDir()
+	root, external := filepath.Join(base, "project"), filepath.Join(base, "external")
+	writeBunFiles(t, root, map[string]string{
+		"package.json": "{}",
+		"bunfig.toml":  "[test]\nroot = '../external'\n",
+	})
+	writeBunFiles(t, external, map[string]string{
+		"dist/source": "import {test} from 'bun:test';test('selected external',()=>{});",
+	})
+	if err := os.Symlink("source", filepath.Join(external, "dist", "entry.test.ts")); err != nil {
+		t.Fatal(err)
+	}
+	// Native discovery ignores this link outside test.root. Recovering a
+	// runtime-only alias must not visit it before the configured test tree.
+	if err := os.Symlink("unrelated.test.ts", filepath.Join(root, "unrelated.test.ts")); err != nil {
+		t.Fatal(err)
+	}
+	for _, selectionKind := range []string{"test", "file"} {
+		t.Run(selectionKind, func(t *testing.T) {
+			a := New()
+			ctx := runContext(t)
+			discovery := engine.New()
+			if err := a.Discover(ctx, root, discovery.Apply); err != nil {
+				t.Fatal(err)
+			}
+			if roots := discovery.Snapshot(); len(roots) != 0 {
+				t.Fatalf("generated alias unexpectedly discovered: %+v", roots)
+			}
+			full := engine.New()
+			if err := a.Run(ctx, root, adapter.Selection{}, full.Apply); err != nil {
+				t.Fatal(err)
+			}
+			declaration := named(t, full, "selected external")
+			id := declaration.ID
+			if selectionKind == "file" {
+				id = declaration.ParentID
+			}
+			selected := engine.New()
+			if err := a.Run(ctx, root, adapter.Selection{NodeIDs: []string{id}}, selected.Apply); err != nil {
+				t.Fatal(err)
+			}
+			if summary := selected.Summary(); summary.Total != 1 || summary.Passed != 1 || summary.Errored != 0 {
+				t.Fatalf("configured-root selection: %+v", summary)
+			}
+			got := named(t, selected, "selected external")
+			if got.ID != declaration.ID || got.ParentID != declaration.ParentID || got.Location == nil || declaration.Location == nil || *got.Location != *declaration.Location {
+				t.Fatalf("selected alias changed identity/source: before=%+v after=%+v", declaration, got)
+			}
+		})
+	}
+}

@@ -26,6 +26,47 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			command: `prepare() { bun test; }; prepare`,
 		},
 		{
+			name:    "function after background job keeps body opaque",
+			command: `: & prepare() { :; bun test; }; wait; vitest --run`,
+		},
+		{
+			name:    "literal command after background prefixed function",
+			command: `: & prepare() { :; bun test; }; wait; bun test`,
+			want:    true,
+		},
+		{
+			name:    "function in case arm keeps body opaque",
+			command: `case native in native) prepare() { :; bun test; };; esac; vitest --run`,
+		},
+		{
+			name:    "literal command after function in case arm",
+			command: `case native in native) prepare() { :; bun test; };; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "zsh login modifier keeps function body opaque",
+			command: `- prepare() { :; bun test; }; vitest --run`,
+		},
+		{
+			name:    "literal command after zsh login modified function",
+			command: `- prepare() { :; bun test; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "zsh multiple function names keep body opaque",
+			command: `prepare other () { :; bun test; }; vitest --run`,
+		},
+		{
+			name:    "literal command after zsh multiple name function",
+			command: `prepare other () { :; bun test; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "ordinary function keyword argument preserves later command",
+			command: `printf '%s\n' function; bun test`,
+			want:    true,
+		},
+		{
 			name:    "function after then keeps body opaque",
 			command: `if true; then prepare() { :; bun test; }; fi; vitest --run`,
 		},

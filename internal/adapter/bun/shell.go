@@ -91,17 +91,18 @@ func runsBunTests(source string) bool {
 		if !ok {
 			return false
 		}
-		if shellFunctionPrefix(words) {
-			// A shell word followed by () is a definition header, even when
-			// its name is not a portable identifier. Its body is never evidence.
-			end, definition, ok := shellFunctionDefinition(source, end, word == "function")
-			if !ok {
-				return false
-			}
-			if definition {
-				i = end
-				continue
-			}
+		// Empty-parameter function headers are structural, even after syntax
+		// outside our command-prefix subset (case arms, background jobs, or
+		// zsh modifiers and multiple names). Never expose their bodies.
+		// Only the optional function keyword needs prefix disambiguation.
+		keyword := word == "function" && shellFunctionKeywordPrefix(words)
+		end, definition, ok := shellFunctionDefinition(source, end, keyword)
+		if !ok {
+			return false
+		}
+		if definition {
+			i = end
+			continue
 		}
 		words = append(words, word)
 		i = end
@@ -196,9 +197,10 @@ func shellWord(source string, i int) (string, int, bool) {
 	return word.String(), i, quote == 0
 }
 
-// Reserved words and command modifiers can prefix a function definition.
-// Recognizing them here does not make them literal Bun command prefixes.
-func shellFunctionPrefix(words []string) bool {
+// Reserved words and command modifiers can prefix the function keyword.
+// This disambiguates keyword headers only, never structural name() headers,
+// and does not make these words literal Bun command prefixes.
+func shellFunctionKeywordPrefix(words []string) bool {
 	for i := 0; i < len(words); i++ {
 		word := words[i]
 		switch word {

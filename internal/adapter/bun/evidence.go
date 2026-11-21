@@ -312,7 +312,7 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 		conditional bool
 	}
 	var stack []delimiter
-	var memberParens []int
+	var memberEnds []int
 	invalid, angles := 0, 0
 	for i, token := range tokens {
 		if token.kind != 'p' {
@@ -329,7 +329,7 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 				// an executable `void\ncallee()` operand as an erased type.
 				if token.text == "void" && i+1 < len(tokens) && tokens[i+1].lineBefore &&
 					len(stack) > 0 && stack[len(stack)-1].text == "{" &&
-					evidenceTypeMemberStart(tokens, i+1, &memberParens) {
+					evidenceTypeMemberStart(tokens, i+1, &memberEnds) {
 					tokens[i+1].property = true
 				}
 				if token.text == "extends" && len(stack) > 0 {
@@ -428,6 +428,12 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 			if !mapped && !(token.text == "-" && evidenceNegativeType(tokens, i)) {
 				invalid++
 			}
+		case "...":
+			// Rest belongs to tuple elements and function parameters, never
+			// object types. An object spread instead supplies runtime syntax.
+			if len(stack) > 0 && stack[len(stack)-1].text == "{" {
+				invalid++
+			}
 		case "*", "/", "%", "^", "~", "<=", "&&", "||", "??", "!", "++", "--", "?.":
 			invalid++
 		}
@@ -514,8 +520,8 @@ func evidenceRuntimeTypeCall(tokens []evidenceToken, i int) bool {
 
 // Newline-separated type members need no semicolon. A property annotation or
 // a method return annotation distinguishes them from unary runtime operands.
-// Cache parenthesis ends only when a method boundary actually needs them.
-func evidenceTypeMemberStart(tokens []evidenceToken, i int, parenEnds *[]int) bool {
+// Cache delimiter ends only when a method boundary actually needs them.
+func evidenceTypeMemberStart(tokens []evidenceToken, i int, memberEnds *[]int) bool {
 	if i+1 >= len(tokens) || tokens[i].kind != 'i' && tokens[i].kind != 's' && tokens[i].kind != 'n' {
 		return false
 	}
@@ -523,20 +529,43 @@ func evidenceTypeMemberStart(tokens []evidenceToken, i int, parenEnds *[]int) bo
 	if next == ":" || next == "?" {
 		return true
 	}
-	if next != "(" {
+	if next != "(" && next != "<" {
 		return false
 	}
-	if *parenEnds == nil {
-		ends := evidenceParenStarts(tokens)
-		for close, start := range ends {
-			if start > 0 {
-				ends[start-1] = close
+	if *memberEnds == nil {
+		ends := make([]int, len(tokens))
+		var local [16]int
+		stack := local[:0]
+		for index, token := range tokens {
+			if token.kind != 'p' {
+				continue
+			}
+			switch token.text {
+			case "(", "<", "[", "{":
+				stack = append(stack, index)
+			case ")", ">", "]", "}":
+				if n := len(stack); n > 0 {
+					open := tokens[stack[n-1]].text
+					if open == "(" && token.text == ")" || open == "<" && token.text == ">" ||
+						open == "[" && token.text == "]" || open == "{" && token.text == "}" {
+						ends[stack[n-1]] = index
+						stack = stack[:n-1]
+					}
+				}
 			}
 		}
-		*parenEnds = ends
+		*memberEnds = ends
 	}
-	end := (*parenEnds)[i+1]
-	return end > i+1 && end+1 < len(tokens) && tokens[end+1].text == ":"
+	parameters := i + 1
+	if next == "<" {
+		end := (*memberEnds)[parameters]
+		if end <= parameters || end+1 >= len(tokens) || tokens[end+1].text != "(" {
+			return false
+		}
+		parameters = end + 1
+	}
+	end := (*memberEnds)[parameters]
+	return end > parameters && end+1 < len(tokens) && tokens[end+1].text == ":"
 }
 
 // A template can stand alone as a literal type, but cannot be applied to a
@@ -567,6 +596,14 @@ func evidenceRuntimeTypeOperand(tokens []evidenceToken, i int) bool {
 	switch tokens[i].text {
 	case "class":
 		return true // class expressions are never erased type operands
+	case "yield":
+		if next.text == "is" && i > 0 && (tokens[i-1].text == "=>" || tokens[i-1].text == "asserts") {
+			return false // a predicate parameter name, not a yield expression
+		}
+		if next.text == "*" {
+			return true
+		}
+		fallthrough
 	case "await", "void":
 		return !next.property && (next.kind == 'n' || next.kind == 's' || next.kind == 'x' ||
 			next.kind == 'i' && next.text != "extends")
@@ -586,7 +623,7 @@ func evidenceNegativeType(tokens []evidenceToken, i int) bool {
 		return true
 	}
 	switch tokens[i-1].text {
-	case "<", ",", "|", "&", "(", "[", ":", "=", "?", "=>", "extends", "in", "as", "satisfies", "keyof":
+	case "<", ",", "|", "&", "(", "[", ":", "=", "?", "=>", "extends", "in", "is", "as", "satisfies", "keyof":
 		return true
 	}
 	return false
@@ -848,6 +885,9 @@ func evidenceIdentifier(source string, start int) (string, int, bool) {
 // Retain a pending body only when a declaration name actually follows.
 func evidenceDeclarationHead(source string, i int, keyword string) bool {
 	i = skipJSXTrivia(source, i)
+	if keyword == "global" {
+		return i < len(source) && source[i] == '{'
+	}
 	if i >= len(source) {
 		return false
 	}
@@ -972,8 +1012,15 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			i += n
 			continue
 		}
-		if c == '/' && i+1 < len(source) && source[i+1] == '/' {
-			i += 2
+		htmlClose := (lineBefore || len(tokens) == 0 && !stopAtBrace) && strings.HasPrefix(source[i:], "-->")
+		if c == '/' && i+1 < len(source) && source[i+1] == '/' || htmlClose {
+			// Bun accepts the legacy closing line comment, but not <!--.
+			// Only a line boundary permits it; a-->b remains operators.
+			if htmlClose {
+				i += 3
+			} else {
+				i += 2
+			}
 			for i < len(source) && evidenceLineTerminator(source[i:]) == 0 {
 				i++
 			}
@@ -999,12 +1046,16 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				restrictedStatement = 0
 			}
 		}
-		if lineBefore && c == '/' {
+		literalStart := c == '\'' || c == '"' || c >= '0' && c <= '9' ||
+			c == '.' && i+1 < len(source) && source[i+1] >= '0' && source[i+1] <= '9'
+		prefixStart := c == '!' && !strings.HasPrefix(source[i:], "!=") || c == '~' ||
+			strings.HasPrefix(source[i:], "++") || strings.HasPrefix(source[i:], "--")
+		if lineBefore && (c == '/' || literalStart || prefixStart) {
 			for _, annotation := range []*evidenceTypeAlias{&typeAlias, &variable} {
 				if annotation.stage == 't' && !canStartRegexp &&
 					annotation.braceDepth == len(braces) && annotation.parenDepth == len(parens) &&
 					annotation.bracketDepth == bracketDepth && annotation.angleDepth == typeAngles {
-					// A slash cannot continue a completed TypeScript type.
+					// These tokens cannot continue a completed TypeScript type.
 					canStartRegexp = true
 					statementExpected = true
 					annotation.stage = 0
@@ -1020,10 +1071,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				}
 			}
 		}
-		literalStart := c == '\'' || c == '"' || c >= '0' && c <= '9' ||
-			c == '.' && i+1 < len(source) && source[i+1] >= '0' && source[i+1] <= '9'
-		if lineBefore && !canStartRegexp && (literalStart || c == '!' && !strings.HasPrefix(source[i:], "!=") || c == '~' ||
-			strings.HasPrefix(source[i:], "++") || strings.HasPrefix(source[i:], "--")) {
+		if lineBefore && !canStartRegexp && (literalStart || prefixStart) {
 			// Literals and these prefix operators cannot continue a completed
 			// concise body across a line terminator. Division, calls, tagged
 			// templates, and binary operators can still continue its expression.
@@ -1223,7 +1271,8 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				}
 				classes = append(classes, evidenceClass{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth, declaration: statementExpected, classBody: true, angleDepth: typeAngles})
 			}
-			if mode.typescript && (token.text == "interface" || token.text == "enum" || token.text == "namespace" || token.text == "module") &&
+			if mode.typescript && (token.text == "interface" || token.text == "enum" || token.text == "namespace" || token.text == "module" ||
+				token.text == "global" && len(tokens) > 0 && tokens[len(tokens)-1].text == "declare") &&
 				(statementExpected || len(tokens) > 0 && (tokens[len(tokens)-1].text == "declare" || tokens[len(tokens)-1].text == "const")) &&
 				evidenceDeclarationHead(source, i, token.text) {
 				classes = append(classes, evidenceClass{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth, declaration: true, angleDepth: typeAngles})
@@ -1331,7 +1380,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			bodyPending := bodyIndex >= 0 && functionBodies[bodyIndex].braceDepth == len(braces) &&
 				functionBodies[bodyIndex].parenDepth == len(parens) && functionBodies[bodyIndex].bracketDepth == bracketDepth &&
 				functionBodies[bodyIndex].angleDepth == typeAngles
-			typeSyntax := mode.typescript && (typeAssertion || typeAlias.stage == 't' || variable.stage == 't' ||
+			typeSyntax := mode.typescript && (typeAngles > 0 || typeAssertion || typeAlias.stage == 't' || variable.stage == 't' ||
 				bodyPending && functionBodies[bodyIndex].returnType ||
 				len(parens) > 0 && parens[len(parens)-1].typeSyntax ||
 				len(braces) > 0 && (braces[len(braces)-1].typeSyntax || braces[len(braces)-1].fieldType))
@@ -1469,13 +1518,14 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				canStartRegexp = true
 				statementExpected = false
 			case "(":
-				paren := evidenceParen{functionBody: pendingFunction && functionAngleDepth == typeAngles, declaration: functionDeclaration, generator: functionGenerator, async: functionAsync, typeSyntax: typeSyntax}
+				functionParameters := pendingFunction && functionAngleDepth == typeAngles
+				paren := evidenceParen{functionBody: functionParameters, declaration: functionDeclaration, generator: functionGenerator, async: functionAsync, typeSyntax: typeSyntax}
 				if !paren.functionBody {
 					paren.async = len(tokens) > 0 && !token.lineBefore &&
 						(tokens[len(tokens)-1].text == "async" || tokens[len(tokens)-1].text == ">" && tokens[len(tokens)-1].async)
 				}
 				if memberLevel && braces[len(braces)-1].methodHead {
-					paren.functionBody = true
+					paren.functionBody = !typeSyntax
 					paren.declaration = braces[len(braces)-1].classBody
 					paren.generator = braces[len(braces)-1].methodGenerator
 					paren.async = braces[len(braces)-1].methodAsync
@@ -1484,7 +1534,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					braces[len(braces)-1].memberHead = false
 					braces[len(braces)-1].methodHead = false
 				}
-				if paren.functionBody {
+				if functionParameters {
 					pendingFunction = false
 				}
 				if paren.functionBody {
@@ -1578,7 +1628,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				canStartRegexp = true
 				if n := len(braces); n > 0 {
 					canStartRegexp = braces[n-1].regexpAfter
-					if n > 1 && braces[n-1].statement && braces[n-2].classBody {
+					if n > 1 && braces[n-1].statement && braces[n-2].classBody && !braces[n-2].initialized {
 						braces[n-2].memberHead = true
 						braces[n-2].fieldType = false
 						braces[n-2].initialized = false
