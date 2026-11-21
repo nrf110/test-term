@@ -103,10 +103,12 @@ components. Backslash-newline continuations preserve expansion openers and logic
 comment boundaries, and can join `&&` and `||` command prefixes. Continued `<<`
 operators inside opaque command scopes conservatively provide no script evidence.
 Arithmetic expansions distinguish shifts from heredocs. Function bodies stay opaque,
-including keyword-only definitions after pipelines/background commands or inside
-`case` arms, multiple zsh names, and negation, `time`, grouping, or zsh modifiers.
-Nested parameter-default braces remain opaque; unsupported compound function bodies
-and command substitutions provide no script evidence.
+including keyword-only definitions after pipelines/background commands, zsh
+`coproc`/`repeat` prefixes, or parenthesized `case` arms, multiple zsh names, and
+negation, `time`, grouping, or zsh modifiers. Empty array assignments preserve
+following command prefixes. Nested parameter-default braces remain opaque;
+unsupported compound function bodies and command substitutions, including redirected
+compounds and zsh `repeat`/`foreach` scopes, provide no script evidence.
 Carriage returns remain literal shell-word bytes, not separators. Backtick-shaped
 heredoc delimiters remain literal. ANSI-C delimiter escapes are decoded only when
 Bash 3.2 and zsh agree; locale-translated delimiters, ambiguous SOH/DEL bytes, and
@@ -115,7 +117,8 @@ Quoted SOH/DEL delimiters remain unsupported regardless of quote style.
 Tab-stripped heredocs retain unambiguous continuation boundaries; shell-dependent
 continued terminators provide no script evidence.
 Double-quoted parameter defaults retain their enclosing quote context, including
-zsh's literal apostrophes; nested command substitutions have independent quoting.
+zsh's literal apostrophes; Bash parameter-removal patterns honor their own quoting.
+Nested command substitutions have independent quoting.
 ANSI-shaped text inside backtick substitutions cannot hide their closing backtick.
 Executable JSX expressions, constrained and `const` TSX generic arrows (including
 opening comments), TypeScript angle,
@@ -128,24 +131,28 @@ mode. Bun-accepted legacy escapes are recognized in strict and module sources as
 well as CommonJS; native closing HTML line comments remain opaque.
 Literal module arguments may also use balanced parentheses and erased assertions,
 including complete template-literal types with negative numeric interpolations.
-Negative literal types after `keyof` and predicate `is`, newline-separated members
-after completed return types, and generic/optional method signatures are recognized.
+Negative literal types after `keyof` and predicate `is`, contextual `await`/`yield`
+predicate parameters, modifier-prefixed newline members after completed return types,
+and generic/optional method signatures are recognized.
 JSX qualified names, self-closing tags,
 and closing tags accept native trivia without exposing literal child text as code.
 JSX and template expression containers preserve argument boundaries. Type-argument
 and erased-assertion lookahead is shared across call matching instead of repeatedly
 scanning comparison suffixes. Runtime calls (including computed and grouped callees),
-tagged templates, class expressions, object spreads, yield expressions, method
-implementations, conditionals, runtime-only operators, and regexp literals cannot
-masquerade as type arguments;
+tagged templates, class expressions, object spreads, yield expressions,
+single-parameter async arrows, runtime `import.meta` and `super`/private-member
+expressions, method implementations, conditionals, runtime-only operators, and
+regexp literals cannot masquerade as type arguments;
 instantiation expressions preserve `instanceof`, XOR, template-tag, `<=`, and `<<`
 continuations. Direct `require` calls may include Bun's ignored extra arguments;
 dynamic imports retain their own argument boundaries. Conditional assertions and
 defaulted generic function assertions preserve executable module calls.
-Member-decorator expressions remain executable evidence, while decorated generator
-bodies retain generator context. Decorator names do not become async method modifiers.
+Member-decorator expressions and decorated computed-method bodies remain executable
+evidence, while decorated generator bodies retain generator context. Decorator names
+do not become async method modifiers.
 Regular expressions remain distinct from division after ASI declarations,
-TypeScript aliases and variable annotations, generic interface/class declarations,
+TypeScript aliases (including after expression ASI), uninitialized JS/TS bindings,
+variable annotations, generic interface/class declarations,
 decorated or modified class declarations, typed function/method bodies (including
 string/numeric/private names, function-typed fields, and computed-method ASI
 boundaries), ambient signatures with or without return annotations, `declare global`,
@@ -160,7 +167,9 @@ introduce runtime scope; constraint methods retain their enclosing function head
 Class-field initializers remain executable after nested function bodies.
 Typed `using`/`await using` declarations and completed destructuring patterns,
 including empty bindings, retain their erased annotation context.
-Concise arrows, completed annotations, and standalone blocks honor ASI, including literal- and punctuation-led statements;
+Concise arrows, completed annotations, and standalone blocks honor ASI, including
+literal- and punctuation-led statements and runtime IIFEs after completed annotations
+or ambient signatures;
 conditional colons restore enclosing arrow scopes. Contextual `of`, `yield`, and
 `await`, decimal conditionals, optional TypeScript members, multi-binding annotations,
 assertion types, and `extends` operands preserve regexp/division context. Standalone
@@ -173,10 +182,11 @@ Discovery lists test files without executing them and honors the case-sensitive
 matching Bun's handling of unknown keys. Package manifests accept comments, Unicode
 trivia, single-quoted strings, trailing commas, a leading UTF-8 BOM, and native
 hexadecimal/vertical-tab string escapes. Native radix, fractional, and separated
-numeric literals normalize to JSON without changing their values or script contents.
-The first top-level `scripts` property wins; duplicate
-script names retain their last value, matching native Bun. Non-string script entries
-do not suppress valid native-test commands in other entries.
+numeric literals, including trivia after unary minus, normalize to JSON without
+changing their values or script contents. The first top-level `scripts` property
+wins; duplicate script names retain their last nonempty string value, matching
+native Bun. Empty and non-string values do not erase earlier commands or suppress
+valid native-test commands in other entries.
 Relative `test.root` values resolve from the physical project directory, including
 projects opened through symlinks;
 missing or dangling configured roots produce discovery errors. A matching test
@@ -197,8 +207,9 @@ Project markers must also be regular files or symlinks to them. Special
 Directory symlinks are followed once per physical directory, bounding cycles and
 duplicate aliases. Unrelated cyclic file links do not prevent discovery; cyclic
 test candidates and explicit roots still report errors. Runtime-only file aliases
-are recovered lazily for selected reruns, including generated trees omitted by static
-discovery. Recovery searches the configured test root before unrelated project paths.
+are recovered lazily for selected reruns, including case-insensitive native alias
+names and generated trees omitted by static discovery. Recovery searches the
+configured test root before unrelated project paths.
 Suites and cases populate live during execution, including nested describes,
 skipped tests, and repeated `test.each` cases. Empty describes retain internal
 metadata but appear only when a test descendant needs their hierarchy; empty files
@@ -213,7 +224,8 @@ acknowledgement, without sleeps or process-wide exit prevention. `tt` also reads
 Bun's native JUnit report to repair missing terminal events on shutdown paths that
 bypass teardown, when live declarations establish their identities.
 Focused runs can omit unstarted declarations; these become skipped only after live
-execution and ancestry establish which subset the report identifies. Ambiguous
+execution and ancestry establish which subset the report identifies. Coupled
+reconciliation can exchange optional owners with omitted declarations; ambiguous
 omissions remain reporting errors.
 Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
 duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
@@ -224,8 +236,9 @@ Each shared anonymous suite keeps one include/omit decision across all its child
 including duplicate declarations sharing a name and line. Structural, cardinality,
 and completed-outcome constraints propagate across declaration groups; genuinely
 ambiguous identities or outcomes remain reporting errors.
-Joint report-path states coalesce equivalent include/omit subsets across shared
-prefixes, including distinct concrete lineages and overlapping 64-scope windows.
+Concrete prefix-count equalities constrain overlapping 64-scope windows before
+ordered-name matching. Joint report-path states then coalesce equivalent
+include/omit subsets across shared prefixes and distinct concrete lineages.
 Anonymous describes and nesting beyond that native report ancestry window retain
 their full live hierarchy during reconciliation.
 Ancestry components remain distinct even when suite names contain NUL characters.

@@ -394,6 +394,7 @@ func TestDetectBunJSXAndTrailingCommaEvidence(t *testing.T) {
 		{"TS initialized type keeps multiline division", "let value:number=8\n/2;require('bun:test');", ".ts", true},
 		{"TS label is not a variable annotation", "let value=8;label:value\n/2;require('bun:test');", ".ts", true},
 		{"TS let contextual label is not a declaration", "const value=8;let:value\n/2;require('bun:test');", ".ts", true},
+		{"JS let contextual label is not a declaration", "const value=8;let:value\n/2;require('bun:test');", ".cjs", true},
 		{"TS variable annotation query continuation", "let source=8;let value:typeof\nsource\n/require('bun:test')/.test('');", ".ts", false},
 		{"TS annotation ASI before label block", "let value:number\nlabel:{} /require('bun:test')/.test('');", ".ts", false},
 		{"TS type identifier keeps multiline division", "const type=8;const ratio=type\n/2;require('bun:test');", ".ts", true},
@@ -1227,6 +1228,96 @@ func TestDetectBunEvidenceGrammarBoundaries(t *testing.T) {
 		{"empty binding annotation retains actual load", `const {}:()=>unknown = (await require("bun:test"), {});`, ".ts", true},
 		{"destructuring default retains actual arrow scope", `const {value=()=>await/require("bun:test")}:object = {};`, ".ts", true},
 		{"empty binding typed inside ordinary function", `function f(){const await=8;const {}:()=>unknown = await/require("bun:test");}`, ".ts", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":       `{}`,
+				"case.test" + tc.ext: tc.source,
+			})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDetectBunEvidenceASIAndRuntimeTypes(t *testing.T) {
+	// Exact accepted-source review fixtures are paired with real module loads
+	// and opaque regexp text at the neighboring declaration/type boundaries.
+	cases := []struct {
+		name   string
+		source string
+		ext    string
+		want   bool
+	}{
+		{"readonly-newline", "const {test}=require<{foo:void\nreadonly bar:string}>(\"bun:test\");test(\"native-readonly\",()=>{});", ".ts", true},
+		{"get-newline", "const {test}=require<{foo:void\nget bar():string}>(\"bun:test\");test(\"native-get\",()=>{});", ".ts", true},
+		{"readonly optional newline member", "require<{foo:void\nreadonly bar?:string}>(\"bun:test\");", ".ts", true},
+		{"getter after grouped return type", "require<{foo():(number|string)\nget bar():string}>(\"bun:test\");", ".ts", true},
+		{"modifier names remain property names", "require<{foo:void\nreadonly:string\nget():string}>(\"bun:test\");", ".ts", true},
+		{"readonly newline other module", "require<{foo:void\nreadonly bar:string}>(\"ordinary\");", ".ts", false},
+		{"get runtime call remains executable", "const get=()=>1;const value=(require < void\nget(),1 > (\"bun:test\"));", ".ts", false},
+		{"type-after-asi", "const value=0\ntype Alias=number\n/require(\"bun:test\")/.test(\"\");console.log(\"TYPE_ASI_OK\");", ".ts", false},
+		{"type alias after expression in function", "function f(){0\ntype Alias=number\n/require(\"bun:test\")/.test(\"\");}", ".ts", false},
+		{"generic type alias after ASI", "0\ntype Alias<T>={value:T}\n/require(\"bun:test\")/.test(\"\");", ".tsx", false},
+		{"type alias ASI preserves actual module", "const value=0\ntype Alias=number\nrequire(\"bun:test\");", ".ts", true},
+		{"contextual type call after ASI", "const type=(value)=>value;0\ntype(()=>{require(\"bun:test\");});", ".ts", true},
+		{"contextual type call keeps regexp opaque", "const type=(value)=>value;0\ntype(()=>/require(\"bun:test\")/.test(\"\"));", ".ts", false},
+		{"await-predicate", `require<(await:unknown)=>await is number>("bun:test").test("native-await-predicate",()=>{});`, ".ts", true},
+		{"await-assertion", `require<(await:unknown)=>asserts await is number>("bun:test").test("native-await-assertion",()=>{});`, ".ts", true},
+		{"await assertion without narrowing", `require<(await:unknown)=>asserts await>("bun:test");`, ".ts", true},
+		{"yield assertion remains a predicate", `require<(yield:unknown)=>asserts yield is number>("bun:test");`, ".ts", true},
+		{"await is runtime operand outside predicate", `const is=0;const value=(require < (await is),1 > ("bun:test"));`, ".ts", false},
+		{"decorated-computed", `export {};function dec(){};class X{@dec ["f"]():void{require("bun:test").test("native",()=>{});}}new X().f();`, ".ts", true},
+		{"called decorator computed method", `function dec(){};class X{@dec() ["f"]():void{require("bun:test");}}`, ".ts", true},
+		{"parenthesized decorator computed method", `const registry={dec(){}};class X{@(registry["dec"]) ["f"]():void{require("bun:test");}}`, ".ts", true},
+		{"decorated computed key is executable", `function dec(){};class X{@dec [require("bun:test").name]():void{}}`, ".ts", true},
+		{"decorated computed async method keeps regexp opaque", `function dec(){};class X{@dec async ["f"]():Promise<void>{await /require("bun:test")/.test("");}}`, ".ts", false},
+		{"decorator argument computed access keeps regexp opaque", `function dec(...args:any[]){};class X{@dec([/require("bun:test")/]) ["f"]():void{}}`, ".ts", false},
+		{"alias-iife", "type X=number\n(()=>{require(\"bun:test\").test(\"native\",()=>{});})();", ".ts", true},
+		{"variable-iife", "let x:number\n(()=>{require(\"bun:test\").test(\"native\",()=>{});})();", ".ts", true},
+		{"ambient-iife", "declare function f():number\n(()=>{require(\"bun:test\").test(\"native\",()=>{});})();", ".ts", true},
+		{"unannotated ambient IIFE", "declare function f()\n(()=>{require(\"bun:test\");})();", ".ts", true},
+		{"function type annotation before IIFE", "let callback:()=>number\n(()=>{require(\"bun:test\");})();", ".ts", true},
+		{"unfinished alias continues grouped function type", "type X=number |\n(()=>number)\n(()=>{require(\"bun:test\");})();", ".ts", true},
+		{"completed alias before async IIFE keeps regexp opaque", "type X=number\n(async()=>{await /require(\"bun:test\")/.test(\"\");})();", ".ts", false},
+		{"completed variable before async IIFE keeps regexp opaque", "let x:number\n(async()=>{await /require(\"bun:test\")/.test(\"\");})();", ".ts", false},
+		{"completed ambient signature before async IIFE keeps regexp opaque", "declare function f():number\n(async()=>{await /require(\"bun:test\")/.test(\"\");})();", ".ts", false},
+		{"import query continues across newline", "type X=import\n(\"ordinary\").Value\n(async()=>{await /require(\"bun:test\")/.test(\"\");})();", ".ts", false},
+		{"ambient import query before IIFE", "declare function f(): import\n(\"ordinary\").Value\n(()=>{require(\"bun:test\");})();", ".ts", true},
+		{"runtime call continues concise arrow", "const f=()=>0\n(()=>{require(\"bun:test\");})();", ".ts", true},
+		{"async-arrow-comparison", `const value=(require < (async x=>1),1 > ("bun:test"));console.log("RESULT",value);`, ".ts", false},
+		{"async arrow comparison restores regexp goal", `const value=(require < (async x=>1),1 > /require("bun:test")/.test(""));`, ".ts", false},
+		{"async arrow body keeps regexp opaque", `const value=(require < (async x=>await /require("bun:test")/.test("")),1 > ("ordinary"));`, ".ts", false},
+		{"async arrow body retains module load", `const value=(require < (async x=>require("bun:test")),1 > ("ordinary"));`, ".ts", true},
+		{"async named function type parameter", `require<(async:unknown)=>unknown>("bun:test");`, ".ts", true},
+		{"async named generic type parameter", `require<<async>(value:async)=>async>("bun:test");`, ".ts", true},
+		{"let-uninitialized", "let value\n/require(\"bun:test\")/.test(\"\");console.log(\"done\");", ".ts", false},
+		{"var-js-uninitialized", "var value\n/require(\"bun:test\")/.test(\"\");console.log(\"done\");", ".cjs", false},
+		{"let JS uninitialized", "let value\n/require(\"bun:test\")/.test(\"\");", ".js", false},
+		{"var TS uninitialized", "var value\n/require(\"bun:test\")/.test(\"\");", ".ts", false},
+		{"multiple uninitialized bindings", "let first,second\n/require(\"bun:test\")/.test(\"\");", ".ts", false},
+		{"commented uninitialized binding", "var value/*\n*//require(\"bun:test\")/.test(\"\");", ".cjs", false},
+		{"uninitialized declaration preserves following module", "let value\n/require(\"ordinary\")/.test(\"\");require(\"bun:test\");", ".ts", true},
+		{"uninitialized declaration before IIFE", "let value\n(()=>{require(\"bun:test\");})();", ".cjs", true},
+		{"initialized declaration keeps division", "let value=8\n/require(\"bun:test\");", ".cjs", true},
+		{"uninitialized state ends before later expression division", "let value\nconsole.log(0)\n/require(\"bun:test\");", ".cjs", true},
+		{"uninitialized state ends before array expression", "let value\n[0].map(x=>x)\n/require(\"bun:test\");", ".ts", true},
+		{"import-meta-comparison", `const result=(require < import.meta,1 > ("bun:test"));console.log("RESULT",result);`, ".ts", false},
+		{"super member comparison", `class Base{foo=0;}class X extends Base{f(){return (require < super.foo,1 > ("bun:test"));}}new X().f();`, ".ts", false},
+		{"super computed member comparison", `class Base{foo=0;}class X extends Base{f(){return (require < super["foo"],1 > ("bun:test"));}}new X().f();`, ".ts", false},
+		{"private member comparison", `class X{#value=0;f(){return (require < this.#value,1 > ("bun:test"));}}new X().f();`, ".ts", false},
+		{"import meta comparison restores regexp goal", `const result=(require < import.meta,1 > /require("bun:test")/.test(""));`, ".ts", false},
+		{"super comparison restores regexp goal", `class Base{foo=0;}class X extends Base{f(){return (require < super.foo,1 > /require("bun:test")/.test(""));}}`, ".ts", false},
+		{"private comparison restores regexp goal", `class X{#value=0;f(){return (require < this.#value,1 > /require("bun:test")/.test(""));}}`, ".ts", false},
+		{"member comparison preserves actual module", `const result=(require < import.meta,1 > ("ordinary"));require("bun:test");`, ".ts", true},
+		{"super member type query remains erased", `class Base{foo=0;}class X extends Base{f(){return require<typeof super.foo>("bun:test");}}new X().f();`, ".ts", true},
+		{"private member type query remains erased", `class X{#value=0;f(){return require<typeof this.#value>("bun:test");}}new X().f();`, ".ts", true},
+		{"this member type remains erased", `class X{foo=0;f(){return require<this.foo>("bun:test");}}new X().f();`, ".ts", true},
+		{"this indexed type remains erased", `class X{foo=0;f(){return require<this["foo"]>("bun:test");}}new X().f();`, ".ts", true},
+		{"qualified import name remains a type", `require<Native.import.Value>("bun:test");`, ".ts", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

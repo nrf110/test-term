@@ -96,13 +96,16 @@ func runsBunTests(source string) bool {
 		// zsh modifiers and multiple names). Never expose their bodies.
 		// Disambiguate the optional keyword at its own command boundary.
 		keyword := word == "function" && shellFunctionKeywordPrefix(words)
-		end, definition, ok := shellFunctionDefinition(source, end, keyword)
-		if !ok {
-			return false
-		}
-		if definition {
-			i = end
-			continue
+		if !shellAssignment(word) {
+			var definition bool
+			end, definition, ok = shellFunctionDefinition(source, end, keyword)
+			if !ok {
+				return false
+			}
+			if definition {
+				i = end
+				continue
+			}
 		}
 		words = append(words, word)
 		i = end
@@ -206,7 +209,9 @@ func shellFunctionKeywordPrefix(words []string) bool {
 	// Inspect only the suffix, so printf's ordinary "function" argument
 	// remains an argument after a pipeline, background job, or case pattern.
 	for i := len(words) - 1; i >= 0; i-- {
-		if words[i] == "|" || words[i] == "&" || words[i] == ")" {
+		parenthesizedPattern := strings.HasPrefix(words[i], "(") && strings.HasSuffix(words[i], ")") &&
+			(i == 0 || i >= 3 && words[i-3] == "case" && words[i-1] == "in" && shellFunctionKeywordPrefix(words[:i-3]))
+		if words[i] == "|" || words[i] == "&" || words[i] == ")" || parenthesizedPattern {
 			words = words[i+1:]
 			break
 		}
@@ -228,7 +233,12 @@ func shellFunctionKeywordPrefix(words []string) bool {
 					i++ // exec's alternate argv[0]
 				}
 			}
-		case "if", "then", "elif", "else", "while", "until", "do", "!", "{", "noglob", "nocorrect":
+		case "repeat":
+			if i+1 == len(words) {
+				return false
+			}
+			i++ // zsh's repeat count precedes the command.
+		case "if", "then", "elif", "else", "while", "until", "do", "!", "{", "noglob", "nocorrect", "coproc":
 		default:
 			return false
 		}
@@ -323,7 +333,7 @@ func shellExpansion(source string, open int, doubleQuoted bool) (int, bool) {
 }
 
 func shellCompoundStart(source string, i int) bool {
-	for _, word := range [...]string{"case", "if", "then", "elif", "else", "fi", "for", "select", "while", "until", "do", "done", "function", "time", "coproc", "!"} {
+	for _, word := range [...]string{"case", "if", "then", "elif", "else", "fi", "for", "select", "while", "until", "do", "done", "function", "time", "coproc", "repeat", "foreach", "!"} {
 		end := i
 		matched := true
 		for j := range len(word) {
@@ -348,9 +358,77 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 	return shellOpaqueScope(source, i, close, shellCommand, false)
 }
 
+// Removal patterns, unlike default operands, honor Bash single quotes even
+// inside a double-quoted expansion. Identify the operator, not hashes in a
+// default value or the leading hash of a length expansion.
+func shellParameterPattern(source string, i int) bool {
+	i = shellContinuationEnd(source, i)
+	if i < len(source) && source[i] == '!' {
+		i = shellContinuationEnd(source, i+1)
+	}
+	start := i
+	for i < len(source) {
+		c := source[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+			break
+		}
+		i = shellContinuationEnd(source, i+1)
+	}
+	if i == start && i < len(source) && strings.ContainsRune("@*?$!-", rune(source[i])) {
+		i = shellContinuationEnd(source, i+1)
+	}
+	if i == start {
+		return false
+	}
+	if i < len(source) && source[i] == '[' {
+		end, ok := shellOpaqueScope(source, i+1, ']', shellArithmetic, false)
+		if !ok {
+			return false
+		}
+		i = shellContinuationEnd(source, end)
+	}
+	return i < len(source) && (source[i] == '#' || source[i] == '%')
+}
+
+// A leading redirection does not consume a compound command's keyword
+// position in zsh. Skip its target without interpreting it as a command.
+func shellScopeRedirection(source string, i int) (int, bool, bool) {
+	start := i
+	for i < len(source) && source[i] >= '0' && source[i] <= '9' {
+		i = shellContinuationEnd(source, i+1)
+	}
+	if i == len(source) || source[i] != '<' && source[i] != '>' {
+		return start, false, true
+	}
+	operator := source[i]
+	i = shellContinuationEnd(source, i+1)
+	if i < len(source) && operator == '<' && source[i] == '<' {
+		return i, true, false // Heredocs need a command grammar.
+	}
+	if i < len(source) && source[i] == '(' {
+		end, ok := shellOpaque(source, i+1, ')')
+		return end, true, ok
+	}
+	if i < len(source) && (source[i] == '&' || source[i] == '>' || operator == '>' && source[i] == '|') {
+		i = shellContinuationEnd(source, i+1)
+	}
+	for i < len(source) {
+		if source[i] == ' ' || source[i] == '\t' {
+			i++
+		} else if next := shellContinuationEnd(source, i); next != i {
+			i = next
+		} else {
+			break
+		}
+	}
+	word, end, ok := shellWord(source, i)
+	return end, true, ok && word != ""
+}
+
 func shellOpaqueScope(source string, i int, close byte, scope shellScope, doubleQuoted bool) (int, bool) {
 	var quote byte
 	parameterBraces := 0
+	patternQuotes := scope == shellParameter && doubleQuoted && shellParameterPattern(source, i)
 	// Continuations do not create word boundaries; escaped characters and
 	// quoted or expanded words do not turn a following hash into a comment.
 	wordBoundary := true
@@ -378,7 +456,7 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 			i++
 			continue
 		}
-		if quote == 0 && !doubleQuoted && c == '$' {
+		if quote == 0 && (!doubleQuoted || patternQuotes) && c == '$' {
 			if next < len(source) && source[next] == '\'' {
 				end, ok := shellANSIQuote(source, next+1, nil)
 				if !ok {
@@ -407,6 +485,17 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 				return i + 1, scope != shellFunction || commandStart
 			}
 		}
+		if (scope == shellCommand || scope == shellFunction) && quote == 0 && (wordBoundary || c == '<' || c == '>') {
+			end, redirect, ok := shellScopeRedirection(source, i)
+			if !ok {
+				return end, false
+			}
+			if redirect {
+				i = end
+				wordBoundary = true
+				continue
+			}
+		}
 		if (scope == shellCommand || scope == shellFunction) && quote == 0 && wordBoundary {
 			if c == '{' && shellTokenEnd(source, i+1) {
 				return i, false
@@ -415,7 +504,7 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 				return i, false
 			}
 		}
-		if quote != '\'' && (c == '`' || c == '$' && next < len(source) && (source[next] == '(' || source[next] == '{') || scope != shellParameter && quote == 0 && c == '(') {
+		if quote != '\'' && (c == '`' || c == '$' && next < len(source) && (source[next] == '(' || source[next] == '{') || scope != shellParameter && quote == 0 && (c == '(' || scope == shellArithmetic && c == '[')) {
 			var end int
 			var ok bool
 			if c == '$' {
@@ -427,7 +516,11 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 				if scope == shellArithmetic {
 					nestedScope = shellArithmetic
 				}
-				end, ok = shellOpaqueScope(source, i+1, ')', nestedScope, false)
+				nestedClose := byte(')')
+				if c == '[' {
+					nestedClose = ']'
+				}
+				end, ok = shellOpaqueScope(source, i+1, nestedClose, nestedScope, false)
 			}
 			i = end
 			if !ok {
@@ -439,9 +532,6 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 		}
 		// Parameter-default text is opaque expansion content, not a command
 		// scope: its hashes, parentheses, and redirection text are literal.
-		if (scope == shellCommand || scope == shellFunction) && quote == 0 && c == '<' && next < len(source) && source[next] == '<' {
-			return i, false
-		}
 		if (scope == shellCommand || scope == shellFunction) && quote == 0 && c == '#' && wordBoundary {
 			for i < len(source) && source[i] != '\n' {
 				i++
@@ -454,9 +544,10 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 			commandStart = false
 		}
 		wordBoundary = quote == 0 && strings.ContainsRune(" \t\n;|&()<>", rune(c))
-		// In a double-quoted parameter word, apostrophes remain literal.
-		// Nested command scopes start fresh instead of inheriting this context.
-		if c == '"' || c == '\'' && !doubleQuoted {
+		// Default operands retain zsh's literal apostrophes under double
+		// quoting; Bash removal patterns have their own single-quote scope.
+		// Nested commands still start fresh rather than inheriting either.
+		if c == '"' || c == '\'' && (!doubleQuoted || patternQuotes) {
 			if quote == 0 {
 				quote = c
 			} else if quote == c {

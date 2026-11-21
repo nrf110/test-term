@@ -44,9 +44,12 @@ func New() *Adapter {
 // Name implements adapter.Adapter.
 func (a *Adapter) Name() string { return "bun" }
 
+const testFilePattern = `(?:\.test|_test|\.spec|_spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)$`
+
 var (
-	testFileRe = regexp.MustCompile(`(?:\.test|_test|\.spec|_spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)$`)
-	skipDirs   = map[string]bool{
+	testFileRe        = regexp.MustCompile(testFilePattern)
+	runtimeTestFileRe = regexp.MustCompile("(?i)" + testFilePattern)
+	skipDirs          = map[string]bool{
 		"node_modules": true, "vendor": true, "testdata": true,
 		"dist": true, "build": true, "coverage": true,
 	}
@@ -133,13 +136,12 @@ func packageRunsBunTests(root string) bool {
 			return false
 		}
 	}
-	var scripts map[string]json.RawMessage
+	var scripts bunPackageScripts
 	if json.Unmarshal(pkg["scripts"], &scripts) != nil {
 		return false
 	}
-	for _, value := range scripts {
-		var command string
-		if json.Unmarshal(value, &command) == nil && runsBunTests(command) {
+	for _, command := range scripts {
+		if runsBunTests(command) {
 			return true
 		}
 	}
@@ -177,6 +179,41 @@ func (pkg *bunPackageManifest) UnmarshalJSON(contents []byte) error {
 		return err
 	}
 	*pkg = properties
+	return nil
+}
+
+// Bun ignores unusable script values, retaining the last nonempty string for
+// each name rather than allowing a later null or empty value to erase it.
+type bunPackageScripts map[string]string
+
+func (scripts *bunPackageScripts) UnmarshalJSON(contents []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(contents))
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if token != json.Delim('{') {
+		return errors.New("Bun package scripts must be an object")
+	}
+	commands := make(bunPackageScripts)
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return err
+		}
+		var command string
+		if json.Unmarshal(value, &command) == nil && command != "" {
+			commands[key.(string)] = command
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return err
+	}
+	*scripts = commands
 	return nil
 }
 
@@ -325,9 +362,9 @@ func normalizeBunPackageNumber(source []byte) ([]byte, int) {
 	i := 0
 	negative := source[0] == '-'
 	if negative {
-		i++
+		i = bunPackageTriviaEnd(source, i+1)
 	}
-	if i == len(source) {
+	if i < 0 || i == len(source) {
 		return nil, 0
 	}
 	start := i
@@ -404,9 +441,15 @@ func normalizeBunPackageNumber(source []byte) ([]byte, int) {
 	}
 	if !leadingZero && !separated && integerEnd > start &&
 		(fractionStart < 0 || fractionEnd > fractionStart) {
+		if negative && start > 1 {
+			// The normalizer owns this buffer. Compact trivia without
+			// allocating a second spelling of an ordinary number.
+			copy(source[1:], source[start:i])
+			return source[:1+i-start], i
+		}
 		return source[:i], i
 	}
-	out := make([]byte, 0, i+2)
+	out := make([]byte, 0, i-start+3)
 	if negative {
 		out = append(out, '-')
 	}
@@ -440,6 +483,47 @@ func normalizeBunPackageNumber(source []byte) ([]byte, int) {
 		}
 	}
 	return out, i
+}
+
+// A native unary minus can be separated from its numeric operand by trivia.
+func bunPackageTriviaEnd(source []byte, i int) int {
+	for i < len(source) {
+		switch source[i] {
+		case ' ', '\t', '\r', '\n', '\v', '\f':
+			i++
+			continue
+		case '/':
+			if i+1 < len(source) && source[i+1] == '/' {
+				i += 2
+				for i < len(source) {
+					r, width := utf8.DecodeRune(source[i:])
+					if r == '\n' || r == '\r' || r == '\u2028' || r == '\u2029' {
+						break
+					}
+					i += width
+				}
+				continue
+			}
+			if i+1 < len(source) && source[i+1] == '*' {
+				end := bytes.Index(source[i+2:], []byte("*/"))
+				if end < 0 {
+					return -1
+				}
+				i += end + 4
+				continue
+			}
+		default:
+			if source[i] >= utf8.RuneSelf {
+				r, width := utf8.DecodeRune(source[i:])
+				if unicode.Is(unicode.Zs, r) || r == '\u2028' || r == '\u2029' || r == '\ufeff' {
+					i += width
+					continue
+				}
+			}
+		}
+		break
+	}
+	return i
 }
 
 func bunPackageDigits(source []byte, start, base int) (int, bool) {
@@ -559,8 +643,14 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 	if err != nil {
 		return err
 	}
+	filePattern := testFileRe
+	if generated {
+		// Runtime-only aliases follow Bun's case-insensitive filename
+		// matching; the inexpensive static discovery boundary is unchanged.
+		filePattern = runtimeTestFileRe
+	}
 	if !info.IsDir() {
-		if !testFileRe.MatchString(filepath.Base(root)) {
+		if !filePattern.MatchString(filepath.Base(root)) {
 			return nil
 		}
 		// Keep an explicitly configured file alias runnable even when its
@@ -602,7 +692,7 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 			name := entry.Name()
 			excluded := strings.HasPrefix(name, ".") || skipDirs[name] && (!generated || name == "node_modules")
 			directory := entry.IsDir()
-			testFile := !directory && testFileRe.MatchString(name)
+			testFile := !directory && filePattern.MatchString(name)
 			if excluded && (directory || !testFile) {
 				continue
 			}

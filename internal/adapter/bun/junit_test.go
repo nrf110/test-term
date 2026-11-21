@@ -2231,3 +2231,165 @@ func TestJUnitJointPathFeasibility(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileOverlappingNativeScopeWindows(t *testing.T) {
+	// Bun 1.3.5: 80 nested scopes, the first 26 explicitly named
+	// "(unnamed)" and the rest anonymous, with a test at depths 64..80.
+	// All inspector names are identical. The report retains windows of
+	// exactly 64 scopes, so successive report paths have lengths 26..10.
+	for _, completed := range []int{0, 8, 17} {
+		t.Run(fmt.Sprintf("completed=%d", completed), func(t *testing.T) {
+			session := engine.New()
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+			enterFile(t, p, "/PROJECT/windows.test.ts")
+			now := time.Unix(100, 0)
+			nextID, parent := 1, 0
+			var tests []int
+			for depth := range 80 {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/windows.test.ts","line":3}}`, nextID, parent))
+				parent = nextID
+				nextID++
+				if depth >= 63 {
+					feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"at %d","url":"/PROJECT/windows.test.ts","line":3}}`, nextID, parent, depth))
+					tests = append(tests, nextID)
+					nextID++
+				}
+			}
+			for _, id := range tests[:completed] {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":"pass"}}`, id))
+			}
+			if completed > 0 && completed < len(tests) {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, tests[completed]))
+			}
+			var report strings.Builder
+			report.WriteString(`<testsuites><testsuite file="windows.test.ts">`)
+			report.WriteString(strings.Repeat(`<testsuite name="(unnamed)">`, 26))
+			for i := range tests {
+				if i > 0 {
+					report.WriteString(`</testsuite>`)
+				}
+				fmt.Fprintf(&report, `<testcase name="at %d" line="3"/>`, 63+i)
+			}
+			report.WriteString(strings.Repeat(`</testsuite>`, 11))
+			report.WriteString(`</testsuites>`)
+			before := len(rec.events)
+			if err := p.reconcile([]byte(report.String())); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range tests {
+				record := p.records[id]
+				node := session.Get(record.stableID)
+				if node == nil || node.Status != event.StatusPass || node.ParentID != p.records[record.found.ParentID].stableID {
+					t.Fatalf("shifted window lost its concrete test owner: %+v", node)
+				}
+				if node.Location.File != "/PROJECT/windows.test.ts" || node.Location.Line != 3 {
+					t.Fatalf("shifted window changed source identity: %+v", node.Location)
+				}
+			}
+			finished := 0
+			for _, e := range rec.events[before:] {
+				if e.Type == event.TypeNodeFinished {
+					finished++
+				}
+			}
+			if finished != len(tests)-completed {
+				t.Fatalf("repaired %d outcomes, want %d missing terminals", finished, len(tests)-completed)
+			}
+			if p.running() || p.unresolved() {
+				t.Fatal("shifted windows left an unfinished inspector record")
+			}
+		})
+	}
+}
+
+func TestReconcileFocusedOptionalLineageOwners(t *testing.T) {
+	for _, scenario := range []struct {
+		name          string
+		equalCounts   bool
+		nestedMarkers int
+		rootMarkers   int
+		startedY      int
+		completedY    int
+		wantY         int
+		wantError     bool
+	}{
+		{name: "native-lost-tail", nestedMarkers: 2, rootMarkers: 1, wantY: 9},
+		{name: "native-active-selected-owner", nestedMarkers: 2, rootMarkers: 1, startedY: 9, wantY: 9},
+		{name: "native-completed-selected-owner", nestedMarkers: 2, rootMarkers: 1, completedY: 9, wantY: 9},
+		{name: "opposite-anonymity", nestedMarkers: 1, rootMarkers: 2, wantY: 6},
+		{name: "executed-owner-cannot-be-omitted", nestedMarkers: 2, rootMarkers: 1, startedY: 6, wantError: true},
+		{name: "equal-marker-counts-remain-ambiguous", equalCounts: true, nestedMarkers: 1, rootMarkers: 1, wantError: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session := engine.New()
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+			enterFile(t, p, "/PROJECT/flow.test.ts")
+			now := time.Unix(100, 0)
+			// Native declarations from the five-line focused fixture. Suites
+			// 1 and 2 have identical inspector names but distinct identities.
+			for _, found := range []foundRecord{
+				{ID: 1, Line: 4, Name: "(unnamed)", Type: "describe"},
+				{ID: 2, Line: 5, Name: "(unnamed)", Type: "describe"},
+				{ID: 3, Line: 2, Name: "marker", ParentID: 1, Type: "test"},
+				{ID: 4, Line: 2, Name: "marker", ParentID: 1, Type: "test"},
+				{ID: 5, Line: 3, Name: "S", ParentID: 1, Type: "describe"},
+				{ID: 6, Line: 3, Name: "y", ParentID: 5, Type: "test"},
+				{ID: 7, Line: 2, Name: "marker", ParentID: 2, Type: "test"},
+				{ID: 8, Line: 3, Name: "S", ParentID: 2, Type: "describe"},
+				{ID: 9, Line: 3, Name: "y", ParentID: 8, Type: "test"},
+			} {
+				if scenario.equalCounts && found.ID == 4 {
+					continue
+				}
+				found.URL = "/PROJECT/flow.test.ts"
+				params, err := json.Marshal(found)
+				if err != nil {
+					t.Fatal(err)
+				}
+				feed(t, p, now, `{"method":"TestReporter.found","params":`+string(params)+`}`)
+			}
+			// The original lost-tail replay preserves only this start.
+			feed(t, p, now, `{"method":"TestReporter.start","params":{"id":3}}`)
+			if scenario.startedY != 0 {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, scenario.startedY))
+			}
+			if scenario.completedY != 0 {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":"pass"}}`, scenario.completedY))
+			}
+			report := `<testsuites><testsuite file="flow.test.ts"><testsuite name="(unnamed)">` +
+				strings.Repeat(`<testcase name="marker" line="2"/>`, scenario.nestedMarkers) +
+				`</testsuite>` + strings.Repeat(`<testcase name="marker" line="2"/>`, scenario.rootMarkers) +
+				`<testsuite name="S"><testcase name="y" line="3"/></testsuite></testsuite></testsuites>`
+			before := len(rec.events)
+			err := p.reconcile([]byte(report))
+			if scenario.wantError {
+				if err == nil || !strings.Contains(err.Error(), "Bun JUnit") {
+					t.Fatalf("assigned an unproven focused owner: %v", err)
+				}
+				if len(rec.events) != before {
+					t.Fatalf("rejected focused report changed outcomes: %+v", rec.events[before:])
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []int{3, 4, 6, 7, 9} {
+				record := p.records[id]
+				want := event.StatusPass
+				if record.found.Name == "y" && id != scenario.wantY {
+					want = event.StatusSkip
+				}
+				node := session.Get(record.stableID)
+				if node == nil || node.Status != want || node.ParentID != p.records[record.found.ParentID].stableID {
+					t.Fatalf("focused report changed concrete owner %d: %+v, want %s", id, node, want)
+				}
+			}
+			if p.running() || p.unresolved() {
+				t.Fatal("focused report left an unfinished inspector record")
+			}
+		})
+	}
+}

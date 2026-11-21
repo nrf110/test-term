@@ -889,6 +889,16 @@ func (s *junitCoupling) find(choice *junitRecordChoice) ([]*junitAssignment, err
 			}
 			unresolved = err
 		}
+		// A focused run can omit every declaration on this lineage. Merely
+		// trying its report paths cannot force the relaxed flow to replace
+		// that owner with an optional declaration on another concrete branch.
+		s.targets[key] = -1
+		if result, err := s.find(choice); err == nil {
+			delete(s.targets, key)
+			return result, nil
+		} else {
+			unresolved = err
+		}
 		delete(s.targets, key)
 	}
 	s.failed[state] = true
@@ -1004,6 +1014,10 @@ func (s *junitCoupling) matchRequirements(requirements []junitPathRequirement) b
 		parent := nodes[i].parent
 		nodes[parent].children = append(nodes[parent].children, i)
 	}
+	decisions, feasible := s.requirementCardinalities(nodes, requirements, targets, byScope)
+	if !feasible {
+		return false
+	}
 	var visit func(int, []byte) bool
 	visit = func(id int, consumed []byte) bool {
 		node := &nodes[id]
@@ -1012,7 +1026,7 @@ func (s *junitCoupling) matchRequirements(requirements []junitPathRequirement) b
 			return feasible
 		}
 		name := nativeJUnitName(node.scope.found.Name)
-		decision := s.constraints[node.scope]
+		decision := decisions[id]
 		next := make([]byte, len(consumed))
 		for _, keep := range []bool{false, true} {
 			if (!keep && (name != "(unnamed)" || decision == 1)) || (keep && decision == -1) {
@@ -1071,6 +1085,126 @@ func (s *junitCoupling) matchRequirements(requirements []junitPathRequirement) b
 		}
 	}
 	return true
+}
+
+// Every report path fixes the number of kept scopes on its concrete window,
+// regardless of their names. Represent those totals as differences between
+// forest-prefix counts. Equalities merge count vertices with an offset; bounds
+// on parallel edges then expose forced decisions across shifted windows. For
+// example, adjacent 64-scope windows whose totals decrease by one must keep
+// the departing scope and drop the arriving scope. Propagate those equalities
+// before running the ordered-name automata, rather than remembering all early
+// include/omit combinations in their consumed-prefix vector.
+//
+// This is only a pruning step: the automata still prove the complete ordered
+// paths, including constraints not settled by parallel-edge bounds.
+func (s *junitCoupling) requirementCardinalities(nodes []junitRequirementNode, requirements []junitPathRequirement, targets [][]string, byScope map[*testRecord]int) ([]int8, bool) {
+	parent := make([]int, len(nodes))
+	offset := make([]int, len(nodes))
+	size := make([]int, len(nodes))
+	for i := range parent {
+		parent[i], size[i] = i, 1
+	}
+	var find func(int) int
+	find = func(id int) int {
+		if parent[id] != id {
+			previous := parent[id]
+			parent[id] = find(previous)
+			offset[id] += offset[previous]
+		}
+		return parent[id]
+	}
+	// count[b] - count[a] = difference.
+	join := func(a, b, difference int) bool {
+		ra, rb := find(a), find(b)
+		difference += offset[a] - offset[b]
+		if ra == rb {
+			return difference == 0
+		}
+		if size[ra] < size[rb] {
+			parent[ra], offset[ra] = rb, -difference
+			size[rb] += size[ra]
+		} else {
+			parent[rb], offset[rb] = ra, difference
+			size[ra] += size[rb]
+		}
+		return true
+	}
+	decisions := make([]int8, len(nodes))
+	for id := 1; id < len(nodes); id++ {
+		decision := s.constraints[nodes[id].scope]
+		if nodes[id].scope.found.Name != "(unnamed)" {
+			decision = 1
+		}
+		decisions[id] = decision
+		if decision != 0 {
+			kept := 0
+			if decision == 1 {
+				kept = 1
+			}
+			if !join(nodes[id].parent, id, kept) {
+				return nil, false
+			}
+		}
+	}
+	for i, requirement := range requirements {
+		scopes := requirement.lineage.scopes
+		if len(scopes) == 0 {
+			continue
+		}
+		first, last := byScope[scopes[0]], byScope[scopes[len(scopes)-1]]
+		if !join(nodes[first].parent, last, len(targets[i])) {
+			return nil, false
+		}
+	}
+	type edge struct{ from, to int }
+	type bound struct{ lower, upper int }
+	bounds := make(map[edge]bound, len(nodes))
+	for {
+		clear(bounds)
+		for id := 1; id < len(nodes); id++ {
+			before := nodes[id].parent
+			a, b := find(before), find(id)
+			difference := offset[id] - offset[before]
+			if a == b {
+				if difference < 0 || difference > 1 {
+					return nil, false
+				}
+				decisions[id] = -1
+				if difference == 1 {
+					decisions[id] = 1
+				}
+				continue
+			}
+			lower, upper := -difference, 1-difference
+			if a > b {
+				a, b, lower, upper = b, a, -upper, -lower
+			}
+			key := edge{a, b}
+			if previous, ok := bounds[key]; ok {
+				lower, upper = max(lower, previous.lower), min(upper, previous.upper)
+			}
+			if lower > upper {
+				return nil, false
+			}
+			bounds[key] = bound{lower, upper}
+		}
+		changed := false
+		for edge, bound := range bounds {
+			if bound.lower != bound.upper {
+				continue
+			}
+			// Earlier joins in this pass may already have merged this pair.
+			a, b := find(edge.from), find(edge.to)
+			if !join(edge.from, edge.to, bound.lower) {
+				return nil, false
+			}
+			changed = changed || a != b
+		}
+		if !changed {
+			return decisions, true
+		}
+	}
 }
 
 func (a *junitAssignment) eachChosen(visit func(*testRecord, junitOutcomeKey)) {

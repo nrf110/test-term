@@ -13,6 +13,153 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 	}
 	cases := []scriptCase{
 		{
+			name:    "keyword function after repeat keeps body opaque",
+			command: `repeat 1 function prepare { :; bun test; }; printf 'DONE\n'`,
+		},
+		{
+			name:    "literal command after repeated keyword function",
+			command: `repeat 1 function prepare { :; bun test; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "repeat preserves ordinary function argument",
+			command: `repeat 1 printf function; bun test`,
+			want:    true,
+		},
+		{
+			name:    "keyword function after coproc keeps body opaque",
+			command: `coproc function prepare { :; bun test; }; wait; printf 'DONE\n'`,
+		},
+		{
+			name:    "literal command after coproc keyword function",
+			command: `coproc function prepare { :; bun test; }; wait; bun test`,
+			want:    true,
+		},
+		{
+			name:    "coproc preserves ordinary function argument",
+			command: `coproc printf function; wait; bun test`,
+			want:    true,
+		},
+		{
+			name:    "parenthesized case arm keeps keyword function opaque",
+			command: `case native in (native) function prepare { :; bun test; };; esac; printf 'DONE\n'`,
+		},
+		{
+			name:    "literal command after parenthesized case arm function",
+			command: `case native in (native) function prepare { :; bun test; };; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "later parenthesized case arm keeps function opaque",
+			command: `case native in (other) :;; (native) function prepare { :; bun test; };; esac; printf done`,
+		},
+		{
+			name:    "parenthesized case arm preserves ordinary function argument",
+			command: `case native in (native) printf function;; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "zsh parenthesized argument preserves ordinary function argument",
+			command: `printf '%s\n' (native) function; bun test`,
+			want:    true,
+		},
+		{
+			name:    "case words in arguments do not introduce function keyword",
+			command: `printf case native in (native) function; bun test`,
+			want:    true,
+		},
+		{
+			name:    "empty array assignment preserves outer command",
+			command: `FILES=(); bun test`,
+			want:    true,
+		},
+		{
+			name:    "nonempty array assignment preserves outer command",
+			command: `FILES=(one); bun test`,
+			want:    true,
+		},
+		{
+			name:    "empty array with spaces is not a function",
+			command: "FILES=( \\\n); env MODE=native bun test",
+			want:    true,
+		},
+		{
+			name:    "array values cannot supply command evidence",
+			command: `FILES=(bun test); printf done`,
+		},
+		{
+			name:    "redirected case substitution cannot expose arm commands",
+			command: `printf '%s\n' $(< /dev/null case x in x) printf SAFE;; y) :; bun test;; esac); printf 'AFTER\n'`,
+		},
+		{
+			name:    "fd redirected case substitution cannot expose arm commands",
+			command: `printf '%s\n' $(2>/dev/null case x in x) printf SAFE;; y) :; bun test;; esac); printf 'AFTER\n'`,
+		},
+		{
+			name:    "repeated case substitution cannot expose arm commands",
+			command: `printf '%s\n' $(repeat 1 case x in x) printf SAFE;; y) :; bun test;; esac); printf 'AFTER\n'`,
+		},
+		{
+			name:    "foreach substitution cannot expose arm commands",
+			command: `printf '%s\n' $(foreach x (a) case x in x) printf SAFE;; y) :; bun test;; esac; end); printf 'AFTER\n'`,
+		},
+		{
+			name:    "redirected ordinary substitution preserves outer command",
+			command: `printf '%s\n' "$(< /dev/null printf SAFE)"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "multiple fd redirects preserve outer command",
+			command: `printf '%s\n' "$(0</dev/null 2>/dev/null printf SAFE)"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "redirect target does not consume keyword position",
+			command: `printf '%s\n' "$(< case case x in x) printf SAFE;; y) :; bun test;; esac)"; printf done`,
+		},
+		{
+			name:    "redirected case argument is not a compound command",
+			command: `printf '%s\n' "$(printf '%s' < /dev/null case)"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "repeat and foreach arguments are not compound starters",
+			command: `printf '%s\n' "$(printf '%s' repeat foreach)"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "redirected function body cannot expose case arm commands",
+			command: `prepare() { < /dev/null case x in x) printf SAFE;; y) :; bun test;; esac; }; printf done`,
+		},
+		{
+			name:    "Bash quoted removal pattern keeps command text opaque",
+			command: `x=value; printf '%s\n' "${x#'}"; : ); bun test; # '}"; printf 'AFTER\n'`,
+		},
+		{
+			name:    "literal command after Bash quoted removal pattern",
+			command: `x=value; printf '%s\n' "${x#'}"; : ); bun test; # '}"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "default hash retains literal apostrophe semantics",
+			command: `GREETING="${GREETING:-it's # ready}" bun test`,
+			want:    true,
+		},
+		{
+			name:    "length expansion does not change default quote semantics",
+			command: `printf '%s\n' "${#GREETING}" "${GREETING:-it's ready}"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested array removal pattern keeps command text opaque",
+			command: `printf '%s\n' "${VALUES[INDICES[0]]#'}"; : ); bun test; # '}"; printf done`,
+		},
+		{
+			name:    "nested array removal pattern preserves outer command",
+			command: `printf '%s\n' "${VALUES[INDICES[0]]#'quoted pattern'}"; bun test`,
+			want:    true,
+		},
+		{
 			name:    "uninvoked function statements are opaque",
 			command: `prepare() { printf ready; bun test; }; vitest --run`,
 		},
@@ -1497,6 +1644,24 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			scriptCase{
 				name:    "real command after modified function " + prefix,
 				command: prefix + ` prepare() { :; bun test; }; bun test`,
+				want:    true,
+			},
+		)
+	}
+	for _, operator := range []string{"##", "%", "%%"} {
+		cases = append(cases,
+			scriptCase{
+				name:    "quoted removal pattern " + operator,
+				command: `printf '%s\n' "${VALUE` + operator + `'}"; : ); bun test; # '}"; printf done`,
+			},
+			scriptCase{
+				name:    "outer command after quoted removal pattern " + operator,
+				command: `printf '%s\n' "${VALUE` + operator + `'}"; : ); bun test; # '}"; bun test`,
+				want:    true,
+			},
+			scriptCase{
+				name:    "ordinary quoted removal pattern " + operator,
+				command: `printf '%s\n' "${VALUE` + operator + `'quoted pattern'}"; bun test`,
 				want:    true,
 			},
 		)

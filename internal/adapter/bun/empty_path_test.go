@@ -384,7 +384,7 @@ func TestRealBunRuntimeOnlyAliasSelections(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "project")
 	writeBunFiles(t, root, map[string]string{"package.json": bunScriptPackage(t, "bun test")})
-	titles := []string{"dist", "vendor", "testdata", "build", "coverage", "outside", "directory"}
+	titles := []string{"dist", "vendor", "testdata", "build", "coverage", "outside", "directory", "uppercase"}
 	sources := make(map[string]string)
 	for _, title := range titles {
 		source := filepath.Join(root, title, "source")
@@ -399,6 +399,10 @@ func TestRealBunRuntimeOnlyAliasSelections(t *testing.T) {
 			if err := os.Symlink(filepath.Join(base, "shared"), filepath.Join(root, "tests")); err != nil {
 				t.Fatal(err)
 			}
+		}
+		if title == "uppercase" {
+			source = filepath.Join(root, "dist", "uppercase-source")
+			alias = filepath.Join(root, "dist", "uppercase.TEST.ts")
 		}
 		writeBunFiles(t, filepath.Dir(source), map[string]string{
 			filepath.Base(source): "import {test} from 'bun:test';test('" + title + "',()=>{});",
