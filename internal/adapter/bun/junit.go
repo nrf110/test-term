@@ -308,8 +308,8 @@ func (p *runParser) reconcile(data []byte) error {
 							keep, drop := pattern, pattern
 							keep.keep |= bit
 							drop.drop |= bit
-							canKeep := intersectsJUnitPaths(paths.matching(keep), possible)
-							canDrop := intersectsJUnitPaths(paths.matching(drop), possible)
+							canKeep := paths.intersects(keep, possible)
+							canDrop := paths.intersects(drop, possible)
 							if !canKeep && !canDrop {
 								return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: conflicting suite ancestry", key.name, key.file)
 							}
@@ -548,8 +548,9 @@ func (paths *junitPathConstraints) matching(pattern junitPathPattern) []int {
 	}
 	slices.Reverse(names)
 	states := []int{0}
+	next := make(map[int]bool)
 	for i, name := range names {
-		next := make(map[int]bool)
+		clear(next)
 		bit := uint64(1) << i
 		for _, parent := range states {
 			if name == "(unnamed)" && pattern.keep&bit == 0 {
@@ -569,6 +570,46 @@ func (paths *junitPathConstraints) matching(pattern junitPathPattern) []int {
 	slices.Sort(states)
 	paths.cache[pattern] = states
 	return states
+}
+
+// A single possible report path needs no traversal of unrelated report branches.
+// Match its reversed components in place; descending updates retain the previous
+// optional-scope state. Native report windows have at most 64 components.
+func (paths *junitPathConstraints) intersects(pattern junitPathPattern, possible map[int]bool) bool {
+	if len(possible) != 1 {
+		return intersectsJUnitPaths(paths.matching(pattern), possible)
+	}
+	for path, allowed := range possible {
+		if !allowed {
+			return false
+		}
+		var target [64]string
+		length := 0
+		for current := path; current != 0; current = paths.index.nodes[current].parent {
+			if length == len(target) {
+				return intersectsJUnitPaths(paths.matching(pattern), possible)
+			}
+			target[length] = paths.index.nodes[current].name
+			length++
+		}
+		depth := 0
+		for current := pattern.path; current != 0; current = paths.index.nodes[current].parent {
+			depth++
+		}
+		var states [65]bool
+		states[0] = true
+		for current := pattern.path; current != 0; current = paths.index.nodes[current].parent {
+			depth--
+			bit := uint64(1) << depth
+			name := paths.index.nodes[current].name
+			for at := length; at >= 0; at-- {
+				states[at] = name == "(unnamed)" && pattern.keep&bit == 0 && states[at] ||
+					at > 0 && pattern.drop&bit == 0 && states[at-1] && target[at-1] == name
+			}
+		}
+		return states[length]
+	}
+	return false
 }
 
 func intersectsJUnitPaths(a []int, b map[int]bool) bool {
@@ -960,6 +1001,7 @@ type junitRequirementPosition struct {
 
 type junitRequirementNode struct {
 	scope     *testRecord
+	name      string
 	parent    int
 	children  []int
 	positions []junitRequirementPosition
@@ -996,7 +1038,7 @@ func (s *junitCoupling) matchRequirements(requirements []junitPathRequirement) b
 			if !ok {
 				id = len(nodes)
 				byScope[scope] = id
-				nodes = append(nodes, junitRequirementNode{scope: scope})
+				nodes = append(nodes, junitRequirementNode{scope: scope, name: nativeJUnitName(scope.found.Name)})
 			}
 			if parent != 0 {
 				nodes[id].parent = parent
@@ -1025,7 +1067,7 @@ func (s *junitCoupling) matchRequirements(requirements []junitPathRequirement) b
 		if feasible, seen := node.memo[key]; seen {
 			return feasible
 		}
-		name := nativeJUnitName(node.scope.found.Name)
+		name := node.name
 		decision := decisions[id]
 		next := make([]byte, len(consumed))
 		for _, keep := range []bool{false, true} {
@@ -1095,6 +1137,9 @@ func (s *junitCoupling) matchRequirements(requirements []junitPathRequirement) b
 // the departing scope and drop the arriving scope. Propagate those equalities
 // before running the ordered-name automata, rather than remembering all early
 // include/omit combinations in their consumed-prefix vector.
+// Mandatory named scopes also fix prefix totals: optional "(unnamed)" scopes
+// cannot consume a named report component. Pair named components in order and
+// constrain both sides of each anchor before exploring include/omit choices.
 //
 // This is only a pruning step: the automata still prove the complete ordered
 // paths, including constraints not settled by parallel-edge bounds.
@@ -1155,6 +1200,30 @@ func (s *junitCoupling) requirementCardinalities(nodes []junitRequirementNode, r
 		first, last := byScope[scopes[0]], byScope[scopes[len(scopes)-1]]
 		if !join(nodes[first].parent, last, len(targets[i])) {
 			return nil, false
+		}
+		// Every non-unnamed component has exactly one mandatory named scope.
+		// Even repeated names pair in order, since optional scopes can only
+		// contribute "(unnamed)". Their positions fix window-prefix counts.
+		at := 0
+		for _, scope := range scopes {
+			id := byScope[scope]
+			name := nodes[id].name
+			if name == "(unnamed)" {
+				continue
+			}
+			for at < len(targets[i]) && targets[i][at] == "(unnamed)" {
+				at++
+			}
+			if at == len(targets[i]) || targets[i][at] != name ||
+				!join(nodes[first].parent, id, at+1) {
+				return nil, false
+			}
+			at++
+		}
+		for ; at < len(targets[i]); at++ {
+			if targets[i][at] != "(unnamed)" {
+				return nil, false
+			}
 		}
 	}
 	type edge struct{ from, to int }

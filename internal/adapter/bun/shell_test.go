@@ -13,6 +13,97 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 	}
 	cases := []scriptCase{
 		{
+			name:    "redirected keyword function keeps body opaque",
+			command: `> /dev/null function prepare { :; bun test; }; printf "DONE\n"; whence -w prepare`,
+		},
+		{
+			name:    "fd redirected keyword function keeps body opaque",
+			command: `2>/dev/null 0</dev/null function prepare { :; bun test; }; printf done`,
+		},
+		{
+			name:    "literal command after redirected keyword function",
+			command: `> /dev/null function prepare { :; bun test; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "redirected ordinary function argument preserves outer command",
+			command: `> /dev/null printf function; bun test`,
+			want:    true,
+		},
+		{
+			name:    "redirect target function is not a declaration",
+			command: `printf ready > function; bun test`,
+			want:    true,
+		},
+		{
+			name:    "Bun command words can be function declaration names",
+			command: `bun test prepare() { :; }; printf "DONE\n"; whence -w bun test prepare`,
+		},
+		{
+			name:    "literal command after Bun named function declarations",
+			command: `bun test prepare() { :; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "Bun named function declarations after pipeline are opaque",
+			command: `printf ready | bun test prepare() { :; }; printf done`,
+		},
+		{
+			name:    "function declaration preserves preceding Bun pipeline command",
+			command: `bun test | prepare() { :; }; printf done`,
+			want:    true,
+		},
+		{
+			name:    "function declaration preserves preceding Bun background command",
+			command: `bun test & prepare() { :; }; wait`,
+			want:    true,
+		},
+		{
+			name:    "Bash quoted replacement pattern keeps command text opaque",
+			command: `x=value; printf '%s\n' "${x/'}"; : ); bun test; # '/}"; printf 'AFTER\n'`,
+		},
+		{
+			name:    "literal command after Bash quoted replacement pattern",
+			command: `x=value; printf '%s\n' "${x/'}"; : ); bun test; # '/}"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "legacy arithmetic subscript keeps command text opaque",
+			command: `typeset -A arr; arr['; bun test; ']=1; printf '%s\n' $[arr[; bun test; ]]; printf 'AFTER\n'`,
+		},
+		{
+			name:    "literal command after legacy arithmetic subscript",
+			command: `typeset -A arr; arr['; bun test; ']=1; printf '%s\n' $[arr[; bun test; ]]; bun test`,
+			want:    true,
+		},
+		{
+			name:    "double quoted legacy arithmetic subscript preserves outer command",
+			command: `printf '%s\n' "$[arr[; bun test; ]]"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "legacy arithmetic inside command substitution remains opaque",
+			command: `printf '%s\n' "$(printf '%s\n' $[arr[; bun test; ]])"; printf done`,
+		},
+		{
+			name:    "nested legacy arithmetic preserves outer command",
+			command: `printf '%s\n' "$(printf '%s\n' $[arr[; bun test; ]])"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "legacy arithmetic cannot close parameter expansion",
+			command: `printf '%s\n' "${VALUE:-$[arr[}; bun test; ]]}"; printf done`,
+		},
+		{
+			name:    "legacy arithmetic in parameter expansion preserves outer command",
+			command: `printf '%s\n' "${VALUE:-$[arr[}; bun test; ]]}"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "unclosed legacy arithmetic does not expose commands",
+			command: `printf '%s\n' $[arr[; bun test;`,
+		},
+		{
 			name:    "keyword function after repeat keeps body opaque",
 			command: `repeat 1 function prepare { :; bun test; }; printf 'DONE\n'`,
 		},
@@ -1662,6 +1753,32 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			scriptCase{
 				name:    "ordinary quoted removal pattern " + operator,
 				command: `printf '%s\n' "${VALUE` + operator + `'quoted pattern'}"; bun test`,
+				want:    true,
+			},
+		)
+	}
+	for _, option := range []string{"-v", "-V", "-pv", "-pV"} {
+		cases = append(cases,
+			scriptCase{
+				name:    "command query preserves following Bun command " + option,
+				command: `command ` + option + ` function; bun test`,
+				want:    true,
+			},
+			scriptCase{
+				name:    "command query operands are not Bun evidence " + option,
+				command: `command ` + option + ` function bun test; printf done`,
+			},
+		)
+	}
+	for _, operator := range []string{"//", "/#", "/%"} {
+		cases = append(cases,
+			scriptCase{
+				name:    "quoted replacement pattern " + operator,
+				command: `printf '%s\n' "${VALUE` + operator + `'}"; : ); bun test; # '/}"; printf done`,
+			},
+			scriptCase{
+				name:    "outer command after quoted replacement pattern " + operator,
+				command: `printf '%s\n' "${VALUE` + operator + `'}"; : ); bun test; # '/}"; bun test`,
 				want:    true,
 			},
 		)

@@ -590,7 +590,11 @@ func readTestConfig(root string) (bunConfig, error) {
 	path := joinPath(root, "bunfig.toml")
 	err := checkProjectMarker(path)
 	if err == nil {
-		_, err = toml.DecodeFile(path, &document)
+		var contents []byte
+		contents, err = os.ReadFile(path)
+		if err == nil {
+			document, err = decodeBunConfig(string(contents))
+		}
 	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return config, nil
@@ -613,6 +617,171 @@ func readTestConfig(root string) (bunConfig, error) {
 		}
 	}
 	return config, nil
+}
+
+// Bun permits reopening tables, while the TOML decoder deliberately rejects it.
+// Let that decoder identify real table headers (not header-shaped string/array
+// contents), temporarily give reopened sections fresh keys, then merge their
+// distinct fields back. All syntax and duplicate-value checks remain enabled.
+func decodeBunConfig(source string) (map[string]any, error) {
+	type reopening struct {
+		name    string
+		key     toml.Key
+		indices []int
+		prior   map[string]any
+	}
+	var reopened []reopening
+	normalized := source
+	var reserved string
+	for {
+		var document map[string]any
+		metadata, err := toml.Decode(normalized, &document)
+		if err == nil {
+			for _, section := range reopened {
+				target, _, ok := bunConfigTable(document, section.key, section.indices)
+				if !ok {
+					return nil, fmt.Errorf("cannot reopen Bun configuration table %s", section.key)
+				}
+				fields := document[section.name].(map[string]any)
+				if err := mergeBunConfigTable(section.prior, fields, section.key, &metadata, toml.Key{section.name}); err != nil {
+					return nil, err
+				}
+				if err := mergeBunConfigTable(target, fields, section.key, nil, nil); err != nil {
+					return nil, err
+				}
+				delete(document, section.name)
+			}
+			return document, nil
+		}
+		var parseError toml.ParseError
+		if !errors.As(err, &parseError) {
+			return nil, err
+		}
+		position := parseError.Position.Start
+		start := strings.LastIndexByte(normalized[:position], '\n') + 1
+		end := len(normalized)
+		if next := strings.IndexByte(normalized[position:], '\n'); next >= 0 {
+			end = position + next
+		}
+		header := strings.TrimSpace(normalized[start:end])
+		if !strings.HasPrefix(header, "[") || strings.HasPrefix(header, "[[") {
+			return nil, err
+		}
+		var section map[string]any
+		headerMetadata, headerErr := toml.Decode(header, &section)
+		if headerErr != nil || len(headerMetadata.Keys()) != 1 {
+			return nil, err
+		}
+		key := headerMetadata.Keys()[0]
+		var prefix map[string]any
+		if _, prefixErr := toml.Decode(normalized[:start], &prefix); prefixErr != nil {
+			return nil, err
+		}
+		// Reconstruct the earlier declaration state before retaining this
+		// section's target. An inline-table assignment may not overwrite an
+		// existing table, but a later table header may reopen an inline table.
+		for _, earlier := range reopened {
+			target, _, ok := bunConfigTable(prefix, earlier.key, earlier.indices)
+			if !ok {
+				return nil, err
+			}
+			fields := prefix[earlier.name].(map[string]any)
+			if mergeErr := mergeBunConfigTable(target, fields, earlier.key, nil, nil); mergeErr != nil {
+				return nil, mergeErr
+			}
+		}
+		prior, indices, ok := bunConfigTable(prefix, key, nil)
+		if !ok {
+			// A scalar or array cannot be reopened as an ordinary table.
+			return nil, err
+		}
+		if reserved == "" {
+			// A quoted user key can spell an ASCII generated name with Unicode
+			// escapes. Include those spellings when choosing a collision-free key.
+			reserved = bunConfigUnicodeEscapeRe.ReplaceAllStringFunc(source, func(escape string) string {
+				value, unquoteErr := strconv.Unquote(`"` + escape + `"`)
+				if unquoteErr != nil {
+					return escape
+				}
+				return value
+			})
+		}
+		name := "__tt_bun_reopened_" + strconv.Itoa(len(reopened))
+		for strings.Contains(reserved, name) || strings.Contains(normalized, name) {
+			name += "_"
+		}
+		reopened = append(reopened, reopening{name: name, key: key, indices: indices, prior: prior})
+		normalized = normalized[:start] + "[" + name + "]" + normalized[end:]
+	}
+}
+
+var bunConfigUnicodeEscapeRe = regexp.MustCompile(`\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})`)
+
+// Record array-of-table indices at the header, not at the end of the document:
+// reopening a child of one element must not modify a later array element.
+func bunConfigTable(document map[string]any, key toml.Key, indices []int) (map[string]any, []int, bool) {
+	table := document
+	resolved := indices
+	if indices == nil {
+		resolved = make([]int, len(key))
+	}
+	for i, part := range key {
+		if indices == nil {
+			resolved[i] = -1
+		}
+		switch value := table[part].(type) {
+		case map[string]any:
+			table = value
+		case []map[string]any:
+			if i == len(key)-1 {
+				return nil, nil, false
+			}
+			index := len(value) - 1
+			if indices != nil {
+				index = indices[i]
+			}
+			if index < 0 || index >= len(value) {
+				return nil, nil, false
+			}
+			table = value[index]
+			if indices == nil {
+				resolved[i] = index
+			}
+		default:
+			return nil, nil, false
+		}
+	}
+	return table, resolved, true
+}
+
+func mergeBunConfigTable(target, fields map[string]any, key toml.Key, metadata *toml.MetaData, sourceKey toml.Key) error {
+	for name, value := range fields {
+		existing, exists := target[name]
+		if !exists {
+			target[name] = value
+			continue
+		}
+		path := append(append(toml.Key(nil), key...), name)
+		left, leftTable := existing.(map[string]any)
+		right, rightTable := value.(map[string]any)
+		if !leftTable || !rightTable {
+			return fmt.Errorf("Bun configuration key %s has already been defined", path)
+		}
+		var sourcePath toml.Key
+		if metadata != nil {
+			sourcePath = append(append(toml.Key(nil), sourceKey...), name)
+			// Reopened section keys cannot contain explicit subtable headers:
+			// a Hash type here is an assigned inline table, not an implicit
+			// container created by a dotted key.
+			if metadata.Type(sourcePath...) == "Hash" {
+				return fmt.Errorf("Bun configuration key %s has already been defined", path)
+			}
+		}
+		if err := mergeBunConfigTable(left, right, path, metadata, sourcePath); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // walkTestFiles is shared by import-based detection and static discovery. The
@@ -650,7 +819,7 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 		filePattern = runtimeTestFileRe
 	}
 	if !info.IsDir() {
-		if !filePattern.MatchString(filepath.Base(root)) {
+		if !generated && !filePattern.MatchString(filepath.Base(root)) {
 			return nil
 		}
 		// Keep an explicitly configured file alias runnable even when its

@@ -461,6 +461,84 @@ func TestRealBunRuntimeOnlyAliasSelections(t *testing.T) {
 	}
 }
 
+func TestRealBunConfiguredExtensionlessAliasSelections(t *testing.T) {
+	requireBun(t)
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{
+		"package.json": bunScriptPackage(t, "bun test"),
+		"bunfig.toml":  "[test]\nroot='entry.ts'\n",
+		"source":       "import {test} from 'bun:test';test('configured entry',()=>{});",
+	})
+	if err := os.Symlink("source", filepath.Join(root, "entry.ts")); err != nil {
+		t.Fatal(err)
+	}
+	a := New()
+	s := engine.New()
+	ctx := runContext(t)
+	if err := a.Discover(ctx, root, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if roots := s.Snapshot(); len(roots) != 0 {
+		t.Fatalf("configured alias broadened static filename discovery: %+v", roots)
+	}
+	if err := a.Run(ctx, root, adapter.Selection{}, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	n := named(t, s, "configured entry")
+	source, err := canonicalPath(filepath.Join(root, "source"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.Location == nil || n.Location.File != source || n.ParentID != "bun:source" {
+		t.Fatalf("configured alias lost its canonical source: %+v", n)
+	}
+	for _, selection := range []string{n.ID, n.ParentID} {
+		finished := make(map[string]event.Status)
+		if err := a.Run(ctx, root, adapter.Selection{NodeIDs: []string{selection}}, func(e event.Event) {
+			s.Apply(e)
+			if e.Type == event.TypeNodeFinished {
+				finished[e.NodeID] = e.Status
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(finished) != 1 || finished[n.ID] != event.StatusPass {
+			t.Fatalf("configured alias selection %q did not rerun its test: %v", selection, finished)
+		}
+		if summary := s.Summary(); summary.Total != 1 || summary.Passed != 1 || s.Get(runtimeID) != nil {
+			t.Fatalf("configured alias selection changed outcomes: %+v", summary)
+		}
+	}
+}
+
+func TestRealBunReopenedConfiguration(t *testing.T) {
+	requireBun(t)
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{
+		"bunfig.toml":    "[test]\nroot='.'\n[test]\ncoverage=false\n",
+		"helper.ts":      `export {test} from "bun:test";`,
+		"native.test.ts": `import {test} from "./helper";test("reopened config",()=>{});`,
+	})
+	a := New()
+	if detection, ok := a.Detect(root); !ok || detection.RootDir != root {
+		t.Fatalf("native reopened config was not detected: %+v, %v", detection, ok)
+	}
+	s := engine.New()
+	ctx := runContext(t)
+	if err := a.Discover(ctx, root, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Run(ctx, root, adapter.Selection{}, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if n := named(t, s, "reopened config"); n.Status != event.StatusPass || n.ParentID != "bun:native.test.ts" {
+		t.Fatalf("reopened native config changed the runtime test: %+v", n)
+	}
+	if summary := s.Summary(); summary.Total != 1 || summary.Passed != 1 || s.Get(runtimeID) != nil {
+		t.Fatalf("reopened native config did not pass: %+v", summary)
+	}
+}
+
 func TestRealBunChangedEntrypointAliases(t *testing.T) {
 	requireBun(t)
 	cases := []struct {

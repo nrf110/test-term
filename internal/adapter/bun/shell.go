@@ -72,6 +72,16 @@ func runsBunTests(source string) bool {
 			i = end
 			continue
 		}
+		if c == '<' || c == '>' || c >= '0' && c <= '9' {
+			end, redirect, ok := shellScopeRedirection(source, i)
+			if redirect && ok {
+				// Retain the redirect as one opaque token. It blocks literal
+				// Bun prefixes without consuming a function-keyword position.
+				words = append(words, source[i:end])
+				i = end
+				continue
+			}
+		}
 		if c == '(' {
 			end, ok := shellOpaque(source, i+1, ')')
 			if !ok {
@@ -103,6 +113,9 @@ func runsBunTests(source string) bool {
 				return false
 			}
 			if definition {
+				// zsh treats all names in this command prefix as declarations.
+				// Preserve only preceding pipeline/background command evidence.
+				words = words[:shellFunctionPrefixStart(words)]
 				i = end
 				continue
 			}
@@ -172,7 +185,7 @@ func shellWord(source string, i int) (string, int, bool) {
 			i += 2
 			continue
 		}
-		if quote != '\'' && (c == '`' || c == '$' && next < len(source) && (source[next] == '(' || source[next] == '{')) {
+		if quote != '\'' && (c == '`' || c == '$' && next < len(source) && (source[next] == '(' || source[next] == '{' || source[next] == '[')) {
 			var end int
 			var ok bool
 			if c == '$' {
@@ -200,10 +213,9 @@ func shellWord(source string, i int) (string, int, bool) {
 	return word.String(), i, quote == 0
 }
 
-// Reserved words and command modifiers can prefix the function keyword.
-// This disambiguates keyword headers only, never structural name() headers,
-// and does not make these words literal Bun command prefixes.
-func shellFunctionKeywordPrefix(words []string) bool {
+// shellFunctionPrefixStart excludes preceding pipeline/background commands and
+// case patterns from a structural declaration's prefix.
+func shellFunctionPrefixStart(words []string) int {
 	// These operators delimit function-keyword positions even though they
 	// are not supported prefixes for recognizing literal Bun commands.
 	// Inspect only the suffix, so printf's ordinary "function" argument
@@ -212,10 +224,16 @@ func shellFunctionKeywordPrefix(words []string) bool {
 		parenthesizedPattern := strings.HasPrefix(words[i], "(") && strings.HasSuffix(words[i], ")") &&
 			(i == 0 || i >= 3 && words[i-3] == "case" && words[i-1] == "in" && shellFunctionKeywordPrefix(words[:i-3]))
 		if words[i] == "|" || words[i] == "&" || words[i] == ")" || parenthesizedPattern {
-			words = words[i+1:]
-			break
+			return i + 1
 		}
 	}
+	return 0
+}
+
+// Reserved words, redirections, and command modifiers can prefix the function
+// keyword without becoming supported literal Bun command prefixes.
+func shellFunctionKeywordPrefix(words []string) bool {
+	words = words[shellFunctionPrefixStart(words):]
 	for i := 0; i < len(words); i++ {
 		word := words[i]
 		switch word {
@@ -229,6 +247,9 @@ func shellFunctionKeywordPrefix(words []string) bool {
 				if words[i] == "--" {
 					break
 				}
+				if word == "command" && strings.ContainsAny(words[i], "vV") {
+					return false // Query operands are not command positions.
+				}
 				if word == "exec" && words[i] == "-a" && i+1 < len(words) {
 					i++ // exec's alternate argv[0]
 				}
@@ -240,7 +261,10 @@ func shellFunctionKeywordPrefix(words []string) bool {
 			i++ // zsh's repeat count precedes the command.
 		case "if", "then", "elif", "else", "while", "until", "do", "!", "{", "noglob", "nocorrect", "coproc":
 		default:
-			return false
+			end, redirect, ok := shellScopeRedirection(word, 0)
+			if !redirect || !ok || end != len(word) {
+				return false
+			}
 		}
 	}
 	return true
@@ -317,6 +341,9 @@ func shellTokenEnd(source string, i int) bool {
 }
 
 func shellExpansion(source string, open int, doubleQuoted bool) (int, bool) {
+	if source[open] == '[' {
+		return shellOpaqueScope(source, open+1, ']', shellArithmetic, false)
+	}
 	if source[open] == '{' {
 		return shellOpaqueScope(source, open+1, '}', shellParameter, doubleQuoted)
 	}
@@ -358,9 +385,9 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 	return shellOpaqueScope(source, i, close, shellCommand, false)
 }
 
-// Removal patterns, unlike default operands, honor Bash single quotes even
-// inside a double-quoted expansion. Identify the operator, not hashes in a
-// default value or the leading hash of a length expansion.
+// Removal and replacement patterns honor Bash single quotes even inside a
+// double-quoted expansion. Identify the operator, not hashes in a default value
+// or the leading hash of a length expansion.
 func shellParameterPattern(source string, i int) bool {
 	i = shellContinuationEnd(source, i)
 	if i < len(source) && source[i] == '!' {
@@ -387,7 +414,7 @@ func shellParameterPattern(source string, i int) bool {
 		}
 		i = shellContinuationEnd(source, end)
 	}
-	return i < len(source) && (source[i] == '#' || source[i] == '%')
+	return i < len(source) && strings.ContainsRune("#%/", rune(source[i]))
 }
 
 // A leading redirection does not consume a compound command's keyword
@@ -504,7 +531,7 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 				return i, false
 			}
 		}
-		if quote != '\'' && (c == '`' || c == '$' && next < len(source) && (source[next] == '(' || source[next] == '{') || scope != shellParameter && quote == 0 && (c == '(' || scope == shellArithmetic && c == '[')) {
+		if quote != '\'' && (c == '`' || c == '$' && next < len(source) && (source[next] == '(' || source[next] == '{' || source[next] == '[') || scope != shellParameter && quote == 0 && (c == '(' || scope == shellArithmetic && c == '[')) {
 			var end int
 			var ok bool
 			if c == '$' {
@@ -545,8 +572,8 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 		}
 		wordBoundary = quote == 0 && strings.ContainsRune(" \t\n;|&()<>", rune(c))
 		// Default operands retain zsh's literal apostrophes under double
-		// quoting; Bash removal patterns have their own single-quote scope.
-		// Nested commands still start fresh rather than inheriting either.
+		// quoting; Bash patterns have their own single-quote scope. Nested
+		// commands still start fresh rather than inheriting either.
 		if c == '"' || c == '\'' && (!doubleQuoted || patternQuotes) {
 			if quote == 0 {
 				quote = c

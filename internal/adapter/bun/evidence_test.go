@@ -1099,7 +1099,6 @@ func TestDetectBunEvidenceGrammarBoundaries(t *testing.T) {
 		{"runtime negative yield is not a predicate", `function* g(){const value=(require < (yield -1),1 > ("bun:test"));}`, ".ts", false},
 		{"generic-member-after-void", "require<{foo():void\nbar<T>():T}>(\"bun:test\").test(\"native\",()=>{});", ".ts", true},
 		{"nested generic type member after void", "require<{foo():void\nbar<T extends {value:U},U=number>(value:T):U}>(\"bun:test\");", ".ts", true},
-		{"generic runtime call after void remains runtime", "const value=(require < {x:void\ncallee<number>()},1 > (\"bun:test\"));", ".ts", false},
 		{"negative template interpolation type", "const {test}=require<`${-1}`>(\"bun:test\");test(\"native\",()=>{});", ".ts", true},
 		{"negative template interpolation union", "const {test}=require<`x${-1 | -2}`>(\"bun:test\");test(\"native\",()=>{});", ".ts", true},
 		{"negative runtime operand is not a type", `const value=(require < -Number(1),1 > ('bun:test'));console.log(value);`, ".ts", false},
@@ -1181,7 +1180,6 @@ func TestDetectBunEvidenceGrammarBoundaries(t *testing.T) {
 		{"contextual yield generic indexed type", `require<yield<{value:number}>["value"]>("bun:test");`, ".ts", true},
 		{"contextual unary names remain members", `require<{void():{};await<T>():T;yield:()=>{}}>("bun:test");`, ".ts", true},
 		{"newline void operand remains runtime", "const value=(require < void\n1,1 > ('bun:test'));", ".ts", false},
-		{"newline void property call remains runtime", "function bar(){}const value=(require < {foo:void\nbar()},1 > ('bun:test'));", ".ts", false},
 		{"optional generic method type", `require<{method?<T>():T}>("bun:test").test("native",()=>{});`, ".ts", true},
 		{"optional constrained generic method type", `require<{method?<T extends object = {}>():T}>("bun:test");`, ".ts", true},
 		{"optional generic other module", `require<{method?<T>():T}>("ordinary");`, ".ts", false},
@@ -1318,6 +1316,69 @@ func TestDetectBunEvidenceASIAndRuntimeTypes(t *testing.T) {
 		{"this member type remains erased", `class X{foo=0;f(){return require<this.foo>("bun:test");}}new X().f();`, ".ts", true},
 		{"this indexed type remains erased", `class X{foo=0;f(){return require<this["foo"]>("bun:test");}}new X().f();`, ".ts", true},
 		{"qualified import name remains a type", `require<Native.import.Value>("bun:test");`, ".ts", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":       `{}`,
+				"case.test" + tc.ext: tc.source,
+			})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDetectBunEvidenceSourceBoundaries(t *testing.T) {
+	// Bun resolves complete member signatures as erased type syntax, including
+	// unannotated methods. Runtime arrows and private accesses remain expressions.
+	cases := []struct {
+		name   string
+		source string
+		ext    string
+		want   bool
+	}{
+		{"newline setter", "const {test}=require<{foo:void\nset bar(value:string)}>(\"bun:test\");test(\"native setter\",()=>{});", ".ts", true},
+		{"newline unnamed call", "const {test}=require<{foo:number\n(name:string):void}>(\"bun:test\");test(\"native call\",()=>{});", ".ts", true},
+		{"newline unannotated method", "const {test}=require<{foo:void\nbar()}>(\"bun:test\");test(\"native method\",()=>{});", ".ts", true},
+		{"newline readonly index", "const {test}=require<{foo:void\nreadonly [key:string]:number}>(\"bun:test\");test(\"native index\",()=>{});", ".ts", true},
+		{"newline generic call", "require<{foo:number\n<T>(name:T):void}>(\"bun:test\");", ".ts", true},
+		{"newline generic unannotated method", "require<{foo:void\nbar<T>(value:T)}>(\"bun:test\");", ".ts", true},
+		{"newline setter after closed type", "require<{foo:Promise<void>\nset bar(value:string)}>(\"bun:test\");", ".ts", true},
+		{"newline unannotated method wins ambiguous unary parse", "function bar(){}const value=(require < {foo:void\nbar()},1 > (\"bun:test\"));", ".ts", true},
+		{"grouped unary call stays runtime", "function bar(){}const value=(require < {foo:void\n(bar())},1 > (\"bun:test\"));", ".ts", false},
+		{"member signature does not supply module argument", "require<{foo:void\nbar()}>(\"ordinary\");", ".ts", false},
+		{"arbitrary private receiver", `class X{#value=0;f(other){return (require < other.#value,1 > ("bun:test"));}}console.log(new X().f(new X()));`, ".ts", false},
+		{"qualified private receiver", `class X{#value=0;f(other){const holder={other};return (require < holder.other.#value,1 > ("bun:test"));}}`, ".ts", false},
+		{"computed private receiver", `class X{#value=0;f(other){return (require < [other][0].#value,1 > ("bun:test"));}}`, ".ts", false},
+		{"private comparison restores regexp", `class X{#value=0;f(other){return (require < other.#value,1 > /require("bun:test")/.test(""));}}`, ".ts", false},
+		{"private receiver named typeof is not query", `class X{#value=0;f(other){const holder={typeof:other};return (require < holder.typeof.#value,1 > ("bun:test"));}}`, ".ts", false},
+		{"arbitrary receiver typeof query", `class X{#value=0;f(other){return require<typeof other.#value>("bun:test");}}`, ".ts", true},
+		{"qualified receiver typeof query", `class X{#value=0;f(other){const holder={other};return require<typeof holder.other.#value>("bun:test");}}`, ".ts", true},
+		{"private comparison retains real load", `class X{#value=0;f(other){return (require < other.#value,1 > ("ordinary"));}}require("bun:test");`, ".ts", true},
+		{"bare synchronous arrow comparison", `const result=(require < (x=>1),1 > ("bun:test"));console.log(result);`, ".ts", false},
+		{"bare synchronous arrow restores regexp", `const result=(require < (x=>1),1 > /require("bun:test")/.test(""));`, ".ts", false},
+		{"bare arrow body still executes module call", `const result=(require < (x=>require("bun:test")),1 > ("ordinary"));`, ".ts", true},
+		{"parenthesized untyped erased signature", `require<(x)=>1>("bun:test");`, ".ts", true},
+		{"parenthesized typed erased signature", `require<(x:string)=>number>("bun:test");`, ".ts", true},
+		{"generic erased signature", `require<<T>(x:T)=>T>("bun:test");`, ".ts", true},
+		{"let in is expression", "function unused(){var let=8; let in {}\n/2;}require(\"bun:test\").test(\"native\",()=>{});", ".cjs", true},
+		{"let instanceof is expression", "function unused(){var let=8; let instanceof Object\n/2;}require(\"bun:test\").test(\"native\",()=>{});", ".cjs", true},
+		{"let object binding keeps erased annotation", "let {value}:()=>unknown=(await /require(\"bun:test\")/.test(\"\"),{value:0});", ".ts", false},
+		{"let array binding keeps erased annotation", "let [value]:()=>unknown=(await /require(\"bun:test\")/.test(\"\"),[0]);", ".ts", false},
+		{"let of is valid binding name", "let of\n/require(\"bun:test\")/.test(\"\");", ".cjs", false},
+		{"with after expression ASI", "0\nwith({}){} /require(\"bun:test\")/.test(\"\");console.log(\"with accepted\");", ".cjs", false},
+		{"with after commented ASI", "function f(){0/*\n*/with({}){} /require(\"bun:test\")/.test(\"\");}", ".cjs", false},
+		{"with ASI preserves actual module", "0\nwith({}){} /require(\"ordinary\")/.test(\"\");require(\"bun:test\");", ".cjs", true},
+		{"escaped break label ASI", "outer:while(true){break \\u006futer\n/require(\"bun:test\")/.test(\"\");}console.log(\"BREAK_OK\");", ".js", false},
+		{"escaped continue label ASI", "let i=0;outer:while(i++<1){continue \\u{6f}uter\n/require(\"bun:test\")/.test(\"\");}console.log(\"CONTINUE_OK\");", ".js", false},
+		{"escaped label commented ASI", "outer:while(true){break \\u006futer/*\n*//require(\"bun:test\")/.test(\"\");}", ".js", false},
+		{"escaped label retains later real call", "outer:while(true){break \\u006futer\n/require(\"ordinary\")/.test(\"\");}require(\"bun:test\");", ".js", true},
+		{"BOM hashbang opaque module text", "\ufeff#!require(\"bun:test\")\nconsole.log(\"HASHBANG_OK\");", ".js", false},
+		{"BOM hashbang retains following module", "\ufeff#!require(\"ordinary\")\nrequire(\"bun:test\");", ".js", true},
+		{"BOM without hashbang retains module", "\ufeffrequire(\"bun:test\");", ".js", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

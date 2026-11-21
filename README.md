@@ -97,15 +97,17 @@ Install [Bun](https://bun.com/docs/installation) 1.3.5 or newer on PATH, then ru
 Using Bun only as a package manager or to launch Vitest does not enable this adapter.
 Quoted command examples (including ANSI-C strings), nested command substitutions,
 heredoc input (including ANSI-C quoting, literal substitution-shaped delimiters,
-continued logical lines, and indented continued headers), hashbangs, commented-out imports,
+continued logical lines, and indented continued headers), BOM-prefixed hashbangs, commented-out imports,
 and JSX text remain opaque to detection, including JSX tag comments and generic
 components. Backslash-newline continuations preserve expansion openers and logical
 comment boundaries, and can join `&&` and `||` command prefixes. Continued `<<`
 operators inside opaque command scopes conservatively provide no script evidence.
-Arithmetic expansions distinguish shifts from heredocs. Function bodies stay opaque,
-including keyword-only definitions after pipelines/background commands, zsh
-`coproc`/`repeat` prefixes, or parenthesized `case` arms, multiple zsh names, and
-negation, `time`, grouping, or zsh modifiers. Empty array assignments preserve
+Arithmetic expansions, including zsh `$[...]`, keep subscripts opaque and distinguish
+shifts from heredocs. Function bodies stay opaque, including keyword-only definitions
+after pipelines/background commands, leading redirections, zsh `coproc`/`repeat`
+prefixes, or parenthesized `case` arms, multiple zsh names, and negation, `time`,
+grouping, or zsh modifiers. `command -v`/`-V` operands remain ordinary query arguments.
+Empty array assignments preserve
 following command prefixes. Nested parameter-default braces remain opaque;
 unsupported compound function bodies and command substitutions, including redirected
 compounds and zsh `repeat`/`foreach` scopes, provide no script evidence.
@@ -117,7 +119,7 @@ Quoted SOH/DEL delimiters remain unsupported regardless of quote style.
 Tab-stripped heredocs retain unambiguous continuation boundaries; shell-dependent
 continued terminators provide no script evidence.
 Double-quoted parameter defaults retain their enclosing quote context, including
-zsh's literal apostrophes; Bash parameter-removal patterns honor their own quoting.
+zsh's literal apostrophes; Bash parameter-removal and replacement patterns honor their own quoting.
 Nested command substitutions have independent quoting.
 ANSI-shaped text inside backtick substitutions cannot hide their closing backtick.
 Executable JSX expressions, constrained and `const` TSX generic arrows (including
@@ -133,15 +135,16 @@ Literal module arguments may also use balanced parentheses and erased assertions
 including complete template-literal types with negative numeric interpolations.
 Negative literal types after `keyof` and predicate `is`, contextual `await`/`yield`
 predicate parameters, modifier-prefixed newline members after completed return types,
-and generic/optional method signatures are recognized.
+setters, unnamed call signatures, readonly indexes, and unannotated or generic/optional
+method signatures are recognized.
 JSX qualified names, self-closing tags,
 and closing tags accept native trivia without exposing literal child text as code.
 JSX and template expression containers preserve argument boundaries. Type-argument
 and erased-assertion lookahead is shared across call matching instead of repeatedly
 scanning comparison suffixes. Runtime calls (including computed and grouped callees),
 tagged templates, class expressions, object spreads, yield expressions,
-single-parameter async arrows, runtime `import.meta` and `super`/private-member
-expressions, method implementations, conditionals, runtime-only operators, and
+bare-parameter synchronous/async arrows, runtime `import.meta` and `super`/private-member
+expressions on arbitrary receivers, method implementations, conditionals, runtime-only operators, and
 regexp literals cannot masquerade as type arguments;
 instantiation expressions preserve `instanceof`, XOR, template-tag, `<=`, and `<<`
 continuations. Direct `require` calls may include Bun's ignored extra arguments;
@@ -156,7 +159,8 @@ variable annotations, generic interface/class declarations,
 decorated or modified class declarations, typed function/method bodies (including
 string/numeric/private names, function-typed fields, and computed-method ASI
 boundaries), ambient signatures with or without return annotations, `declare global`,
-restricted statements (including generator `yield`) and `debugger` after ASI, prefix
+restricted statements (including escaped jump labels and generator `yield`), `with`
+and `debugger` after ASI, prefix
 updates, superclass arrays, `for await` loops, `using` loop bindings, class static
 blocks, conditionals,
 catch blocks, and member calls, including private members. Parameter defaults,
@@ -176,6 +180,7 @@ assertion types, and `extends` operands preserve regexp/division context. Standa
 `namespace` and `module` identifiers do not introduce declarations. Unicode line endings, JSX delimiter trivia,
 whitespace, and trailing-comma calls are honored. Parameter defaults remain opaque,
 while genuine command prefixes after them still count.
+Contextual `let in`/`let instanceof` expressions are not mistaken for binding declarations.
 
 Discovery lists test files without executing them and honors the case-sensitive
 `scripts` property in `package.json` and `[test].root` keys in `bunfig.toml`,
@@ -187,6 +192,8 @@ changing their values or script contents. The first top-level `scripts` property
 wins; duplicate script names retain their last nonempty string value, matching
 native Bun. Empty and non-string values do not erase earlier commands or suppress
 valid native-test commands in other entries.
+Bun-compatible TOML table reopenings merge distinct fields; duplicate values and
+scalar/table conflicts remain configuration errors.
 Relative `test.root` values resolve from the physical project directory, including
 projects opened through symlinks;
 missing or dangling configured roots produce discovery errors. A matching test
@@ -197,7 +204,8 @@ project boundaries, mapped sources that do not exist on disk, and configured roo
 File IDs escape `%`
 and `:` without changing displayed filenames, keeping raw paths distinct from
 generated suite/test IDs. Symlink entrypoints retain their runnable filenames for
-selected reruns, independently of their canonical source locations. Cached aliases
+selected reruns, including explicitly configured files without test suffixes,
+independently of their canonical source locations. Cached aliases
 are revalidated before selection, so removed or retargeted links cannot redirect reruns.
 Only regular test files and symlinks to regular files are runnable. FIFOs, sockets,
 and other special files are ignored, including when configured as the file root.
@@ -236,9 +244,10 @@ Each shared anonymous suite keeps one include/omit decision across all its child
 including duplicate declarations sharing a name and line. Structural, cardinality,
 and completed-outcome constraints propagate across declaration groups; genuinely
 ambiguous identities or outcomes remain reporting errors.
-Concrete prefix-count equalities constrain overlapping 64-scope windows before
-ordered-name matching. Joint report-path states then coalesce equivalent
-include/omit subsets across shared prefixes and distinct concrete lineages.
+Concrete prefix-count equalities constrain overlapping 64-scope windows, including
+segments around mandatory named scopes, before ordered-name matching. Single-path
+checks avoid traversing unrelated report branches; joint report-path states coalesce
+equivalent include/omit subsets across shared prefixes and distinct concrete lineages.
 Anonymous describes and nesting beyond that native report ancestry window retain
 their full live hierarchy during reconciliation.
 Ancestry components remain distinct even when suite names contain NUL characters.

@@ -20,6 +20,7 @@ type evidenceToken struct {
 	interpolation bool // opening punctuation for a template's expression/type
 	functionBody  bool // declared function/method implementation, not a type literal
 	typeArrow     bool // erased function type, not a runtime lexical scope
+	typeQuery     bool // identifier/private-name chain rooted in a typeof query
 }
 
 // importsBunTests works on lexical tokens, so comments can separate tokens but
@@ -430,7 +431,11 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 				invalid++
 			}
 		case "=>":
-			if token.async && !token.typeArrow {
+			if !token.typeArrow && (token.async || i > 0 && tokens[i-1].kind == 'i') {
+				invalid++
+			}
+		case "#":
+			if evidenceRuntimePrivateAccess(tokens[:i]) {
 				invalid++
 			}
 		case "*", "/", "%", "^", "~", "<=", "&&", "||", "??", "!", "++", "--", "?.":
@@ -500,7 +505,7 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 }
 
 func evidenceRuntimeTypeCall(tokens []evidenceToken, i int) bool {
-	if i == 0 {
+	if i == 0 || tokens[i].property {
 		return false
 	}
 	previous := tokens[i-1]
@@ -537,30 +542,34 @@ func markEvidenceTypeMember(tokens []evidenceToken, i int, memberEnds *[]int) {
 	}
 }
 
-// Newline-separated type members need no semicolon. A property annotation or
-// a method return annotation distinguishes them from unary runtime operands.
-// Cache delimiter ends only when a method boundary actually needs them.
+// Newline-separated type members need no semicolon or return annotation.
+// Delimiter ends distinguish complete signatures from runtime operands; cache
+// them only when a call, method, or index boundary actually needs them.
 func evidenceTypeMemberStart(tokens []evidenceToken, i int, memberEnds *[]int) bool {
-	if i+1 >= len(tokens) || tokens[i].kind != 'i' && tokens[i].kind != 's' && tokens[i].kind != 'n' {
+	if i+1 >= len(tokens) {
 		return false
 	}
 	// Modifiers precede the actual property/method name. Mark that name too,
 	// so its parameter list is not mistaken for a runtime call.
-	for tokens[i].kind == 'i' && (tokens[i].text == "readonly" || tokens[i].text == "get") &&
-		i+2 < len(tokens) && (tokens[i+1].kind == 'i' || tokens[i+1].kind == 's' || tokens[i+1].kind == 'n') {
+	for tokens[i].kind == 'i' && (tokens[i].text == "readonly" || tokens[i].text == "get" || tokens[i].text == "set") &&
+		i+2 < len(tokens) && (tokens[i+1].kind == 'i' || tokens[i+1].kind == 's' || tokens[i+1].kind == 'n' ||
+		tokens[i].text == "readonly" && tokens[i+1].text == "[") {
 		i++
 	}
-	next := tokens[i+1].text
-	if next == ":" || next == "?" {
-		tokens[i].property = true
-		return true
+	parameters := i
+	if tokens[i].kind == 'i' || tokens[i].kind == 's' || tokens[i].kind == 'n' {
+		next := tokens[i+1].text
+		if next == ":" || next == "?" {
+			tokens[i].property = true
+			return true
+		}
+		parameters++
 	}
-	if next != "(" && next != "<" {
+	if tokens[parameters].text != "(" && tokens[parameters].text != "<" && tokens[parameters].text != "[" {
 		return false
 	}
 	evidenceTypeDelimiterEnds(tokens, memberEnds)
-	parameters := i + 1
-	if next == "<" {
+	if tokens[parameters].text == "<" {
 		end := (*memberEnds)[parameters]
 		if end <= parameters || end+1 >= len(tokens) || tokens[end+1].text != "(" {
 			return false
@@ -568,7 +577,12 @@ func evidenceTypeMemberStart(tokens []evidenceToken, i int, memberEnds *[]int) b
 		parameters = end + 1
 	}
 	end := (*memberEnds)[parameters]
-	if end > parameters && end+1 < len(tokens) && tokens[end+1].text == ":" {
+	if end <= parameters || end+1 >= len(tokens) {
+		return false
+	}
+	next := tokens[end+1]
+	if next.text == ":" || tokens[parameters].text != "[" &&
+		(next.text == "}" || next.text == ";" || next.text == "," || next.lineBefore) {
 		tokens[i].property = true
 		return true
 	}
@@ -635,8 +649,6 @@ func evidenceRuntimeTypeOperand(tokens []evidenceToken, i int, memberEnds *[]int
 		return next.text == "." // import.meta has no erased type form
 	case "super":
 		return (i == 0 || tokens[i-1].text != "typeof") && (next.text == "." || next.text == "[")
-	case "this":
-		return (i == 0 || tokens[i-1].text != "typeof") && next.text == "." && i+2 < len(tokens) && tokens[i+2].text == "#"
 	case "yield", "await":
 		if next.text == "is" && i > 0 && (tokens[i-1].text == "=>" || tokens[i-1].text == "asserts") {
 			return false // a predicate parameter name, not a runtime operand
@@ -675,6 +687,14 @@ func evidenceRuntimeTypeOperand(tokens []evidenceToken, i int, memberEnds *[]int
 		return next.text != "(" && next.text != "<"
 	}
 	return false
+}
+
+// A private access is runtime syntax unless its receiver belongs to a typeof
+// query. Carry that query bit through identifier chains while lexing instead
+// of rescanning arbitrarily long qualified receivers for every private name.
+func evidenceRuntimePrivateAccess(tokens []evidenceToken) bool {
+	n := len(tokens)
+	return n >= 2 && (tokens[n-1].text == "." || tokens[n-1].text == "?.") && !tokens[n-2].typeQuery
 }
 
 func evidenceNegativeType(tokens []evidenceToken, i int) bool {
@@ -960,7 +980,7 @@ func evidenceDeclarationHead(source string, i int, keyword string) bool {
 		i = skipEvidenceQuote(source, i)
 	} else {
 		name, end, valid := evidenceIdentifier(source, i)
-		if !valid || name == "" {
+		if !valid || name == "" || keyword == "let" && (name == "in" || name == "instanceof") {
 			return false
 		}
 		i = end
@@ -1092,7 +1112,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			}
 		}
 		c := source[i]
-		if i == 0 && strings.HasPrefix(source, "#!") {
+		if (i == 0 || i == len("\ufeff") && strings.HasPrefix(source, "\ufeff")) && strings.HasPrefix(source[i:], "#!") {
 			for i < len(source) && evidenceLineTerminator(source[i:]) == 0 {
 				i++
 			}
@@ -1131,7 +1151,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				canStartRegexp = true
 				statementExpected = true
 				restrictedStatement = 0
-			} else if restrictedStatement == 2 && identifierStart(c) {
+			} else if restrictedStatement == 2 && (identifierStart(c) || c == '\\') {
 				restrictedStatement = 3
 			} else {
 				restrictedStatement = 0
@@ -1261,6 +1281,13 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				statementExpected = false
 				break
 			}
+			if n := len(tokens); n > 0 {
+				previous := tokens[n-1]
+				token.typeQuery = previous.kind == 'i' && previous.text == "typeof" && !previous.property &&
+					(n < 2 || tokens[n-2].text != "." && tokens[n-2].text != "?." && tokens[n-2].text != "#") ||
+					n >= 2 && (previous.text == "." || previous.text == "?.") && tokens[n-2].typeQuery ||
+					n >= 3 && previous.text == "#" && (tokens[n-2].text == "." || tokens[n-2].text == "?.") && tokens[n-3].typeQuery
+			}
 			member := len(tokens) > 0 && (tokens[len(tokens)-1].text == "." || tokens[len(tokens)-1].text == "?." ||
 				tokens[len(tokens)-1].text == "#" && len(tokens) > 1 && (tokens[len(tokens)-2].text == "." || tokens[len(tokens)-2].text == "?."))
 			if member {
@@ -1318,7 +1345,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 			}
 			if token.lineBefore && !canStartRegexp && statementLevel {
 				switch token.text {
-				case "function", "class", "async", "export", "const", "let", "var", "if", "while", "for", "switch", "try", "return", "debugger", "break", "continue":
+				case "function", "class", "async", "export", "const", "let", "var", "if", "while", "for", "with", "switch", "try", "return", "debugger", "break", "continue":
 					statementExpected = true
 				case "await":
 					statementExpected = evidenceCurrentMode(mode, braces, parens, arrows).scope.async
@@ -1607,8 +1634,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					instantiationInvalid++
 				}
 			case "#":
-				if n := len(tokens); n >= 2 && tokens[n-1].text == "." && tokens[n-2].text == "this" &&
-					(n < 3 || tokens[n-3].text != "typeof" && tokens[n-3].text != "." && tokens[n-3].text != "?.") {
+				if evidenceRuntimePrivateAccess(tokens) {
 					instantiationInvalid++
 				}
 			case ";", "=", "+", "-":
@@ -1853,7 +1879,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					typeSyntax = false // the implementation arrow ends its return annotation
 				}
 				token.typeArrow = typeSyntax
-				if token.async && !typeSyntax {
+				if !typeSyntax && (token.async || len(tokens) > 0 && tokens[len(tokens)-1].kind == 'i') {
 					instantiationInvalid++
 				}
 				if next := skipJSXTrivia(source, i); !typeSyntax && next < len(source) && source[next] != '{' {

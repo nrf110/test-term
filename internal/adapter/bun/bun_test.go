@@ -458,6 +458,77 @@ func TestBunCaseSensitiveConfiguration(t *testing.T) {
 	}
 }
 
+func TestBunReopenedConfigurationTables(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		want         []string
+	}{
+		{"native test table", "[test]\nroot='.'\n[test]\ncoverage=false\n", []string{"bun:native.test.ts", "bun:tests/inner.test.ts"}},
+		{"reenter after another table", "[test]\nroot='tests'\n[install]\noptional=false\n[test]\ncoverage=false\n", []string{"bun:tests/inner.test.ts"}},
+		{"quoted equivalent headers", "[\"te\\u0073t\"]\nroot='tests'\n['test'] # reopened\ncoverage=false\n", []string{"bun:tests/inner.test.ts"}},
+		{"dotted headers", "[test.options]\nfirst=true\n[test]\nroot='tests'\n[test.options]\nsecond=false\n", []string{"bun:tests/inner.test.ts"}},
+		{"inline table", "test={root='tests'}\n[test]\ncoverage=false\n", []string{"bun:tests/inner.test.ts"}},
+		{"inline table before later header", "[test]\nroot='tests'\n[test]\noptions={first=true}\n[test.options]\nsecond=false\n", []string{"bun:tests/inner.test.ts"}},
+		{"dotted extension of inline table", "[test]\nroot='tests'\noptions={first=true}\n[test]\noptions.second=false\n", []string{"bun:tests/inner.test.ts"}},
+		{"multiline strings and arrays", "note=\"\"\"\n[test]\nroot='missing'\n\"\"\"\nlabels=[\n'[test]', # not a header\n'root=missing',\n]\n[test]\nroot='tests'\n[test]\ncoverage=false\n", []string{"bun:tests/inner.test.ts"}},
+		{"reserved-looking key", "\"\\u005f_tt_bun_reopened_0\"='untouched'\n[test]\nroot='tests'\n[test]\ncoverage=false\n", []string{"bun:tests/inner.test.ts"}},
+		{"array child context", "[[group]]\n[group.child]\nfirst=1\n[group.child]\nsecond=2\n[[group]]\n[group.child]\nsecond=3\n[test]\nroot='tests'\n", []string{"bun:tests/inner.test.ts"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"bunfig.toml":         tc.config,
+				"helper.ts":           `export {test} from "bun:test";`,
+				"native.test.ts":      `import {test} from "./helper";test("native",()=>{});`,
+				"tests/inner.test.ts": `import {test} from "../helper";test("inner",()=>{});`,
+			})
+			a := New()
+			if detection, ok := a.Detect(root); !ok || detection.RootDir != root {
+				t.Fatalf("valid reopened config was not detected: %+v, %v", detection, ok)
+			}
+			var got []string
+			if err := a.Discover(context.Background(), root, func(e event.Event) { got = append(got, e.NodeID) }); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("reopened config discovered %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBunReopenedConfigurationRetainsErrors(t *testing.T) {
+	for _, config := range []string{
+		"[test]\nroot='.'\n[test]\nroot='tests'\n",
+		"[test]\nroot='.'\n[test]\ncoverage=\n",
+		"[test]\nroot='.'\n[test]\nroot=42\n",
+		"[test]\nroot='.'\n[test]\noptions.first=true\n[test.options]\nfirst=false\n",
+		"[test]\nroot='.'\n[test]\noptions=true\n[test.options]\nfirst=false\n",
+		"[test]\nroot='.'\noptions={first=true}\n[test]\noptions={second=false}\n",
+		"[test]\nroot='.'\n[test]\noptions={first=true}\n[test]\noptions={second=false}\n",
+		"[test.options]\nfirst=true\n[test]\nroot='.'\n[test]\noptions={second=false}\n",
+		"test=false\n[test]\nroot='.'\n",
+		"[[group]]\nfirst=1\n[group]\nsecond=2\n[test]\nroot='.'\n",
+		"[[group]]\n[group.child]\nvalue=1\n[group.child]\nvalue=2\n[[group]]\n[group.child]\nother=3\n[test]\nroot='.'\n",
+	} {
+		t.Run(config, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"bunfig.toml":    config,
+				"package.json":   bunScriptPackage(t, "bun test"),
+				"native.test.ts": "",
+			})
+			var got []event.Event
+			if err := New().Discover(context.Background(), root, func(e event.Event) { got = append(got, e) }); err == nil || !strings.Contains(err.Error(), "read Bun test configuration") {
+				t.Fatalf("invalid reopened config did not surface its error: %v", err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("invalid config emitted runnable nodes: %+v", got)
+			}
+		})
+	}
+}
+
 func TestDiscoverBunErrorsAndEmpty(t *testing.T) {
 	for _, contents := range []string{"[test", "[test]\nroot = 42\n", "test = 'not a table'\n"} {
 		t.Run(contents, func(t *testing.T) {

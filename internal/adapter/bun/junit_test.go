@@ -2146,6 +2146,13 @@ func TestJUnitJointPathFeasibility(t *testing.T) {
 		{found: &foundRecord{Name: "(unnamed)"}},
 		{found: &foundRecord{Name: "tail"}},
 	}
+	repeatedNamed := []*testRecord{
+		{found: &foundRecord{Name: "marker"}},
+		{found: &foundRecord{Name: "(unnamed)"}},
+		{found: &foundRecord{Name: "marker"}},
+		{found: &foundRecord{Name: "(unnamed)"}},
+		{found: &foundRecord{Name: "tail"}},
+	}
 	type requirement struct {
 		scopes []*testRecord
 		names  []string
@@ -2177,6 +2184,21 @@ func TestJUnitJointPathFeasibility(t *testing.T) {
 			requirements: []requirement{
 				{named[:3], []string{"outer::\x00", "(unnamed)"}},
 				{named, []string{"outer::\x00", "tail"}},
+			},
+		},
+		{
+			name: "repeated-named-anchors",
+			requirements: []requirement{
+				{repeatedNamed[:4], []string{"marker", "(unnamed)", "marker"}},
+				{repeatedNamed, []string{"marker", "(unnamed)", "marker", "tail"}},
+			},
+			feasible: true,
+		},
+		{
+			name: "repeated-named-anchor-contradiction",
+			requirements: []requirement{
+				{repeatedNamed[:4], []string{"marker", "(unnamed)", "marker"}},
+				{repeatedNamed, []string{"marker", "marker", "(unnamed)", "tail"}},
 			},
 		},
 		{
@@ -2298,6 +2320,79 @@ func TestReconcileOverlappingNativeScopeWindows(t *testing.T) {
 			}
 			if p.running() || p.unresolved() {
 				t.Fatal("shifted windows left an unfinished inspector record")
+			}
+		})
+	}
+}
+
+func TestReconcileNamedScopeWindows(t *testing.T) {
+	// Native Bun 1.3.5 retains 64-scope windows with a mandatory marker at
+	// depth 47. All report paths have length 35, but their marker positions
+	// move left: total cardinalities alone do not constrain these choices.
+	for _, completed := range []int{0, 8, 17} {
+		t.Run(fmt.Sprintf("completed=%d", completed), func(t *testing.T) {
+			session := engine.New()
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+			enterFile(t, p, "/PROJECT/named-windows.test.ts")
+			now := time.Unix(100, 0)
+			nextID, parent := 1, 0
+			var tests []int
+			for depth := range 80 {
+				name := "(unnamed)"
+				if depth == 47 {
+					name = "marker"
+				}
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":%q,"type":"describe","url":"/PROJECT/named-windows.test.ts","line":2}}`, nextID, parent, name))
+				parent = nextID
+				nextID++
+				if depth >= 63 {
+					feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"at %d","url":"/PROJECT/named-windows.test.ts","line":2}}`, nextID, parent, depth))
+					tests = append(tests, nextID)
+					nextID++
+				}
+			}
+			for _, id := range tests[:completed] {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":"pass"}}`, id))
+			}
+			if completed > 0 && completed < len(tests) {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, tests[completed]))
+			}
+			var report strings.Builder
+			report.WriteString(`<testsuites><testsuite file="named-windows.test.ts">`)
+			for i := range tests {
+				report.WriteString(strings.Repeat(`<testsuite name="(unnamed)">`, 26-i))
+				report.WriteString(`<testsuite name="marker">`)
+				report.WriteString(strings.Repeat(`<testsuite name="(unnamed)">`, 8+i))
+				fmt.Fprintf(&report, `<testcase name="at %d" line="2"/>`, 63+i)
+				report.WriteString(strings.Repeat(`</testsuite>`, 35))
+			}
+			report.WriteString(`</testsuite></testsuites>`)
+			before := len(rec.events)
+			if err := p.reconcile([]byte(report.String())); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range tests {
+				record := p.records[id]
+				node := session.Get(record.stableID)
+				if node == nil || node.Status != event.StatusPass || node.ParentID != p.records[record.found.ParentID].stableID {
+					t.Fatalf("named window changed its concrete owner or outcome: %+v", node)
+				}
+				if node.Location.File != "/PROJECT/named-windows.test.ts" || node.Location.Line != 2 {
+					t.Fatalf("named window changed source identity: %+v", node.Location)
+				}
+			}
+			finished := 0
+			for _, e := range rec.events[before:] {
+				if e.Type == event.TypeNodeFinished {
+					finished++
+				}
+			}
+			if finished != len(tests)-completed {
+				t.Fatalf("repaired %d outcomes, want %d missing terminals", finished, len(tests)-completed)
+			}
+			if p.running() || p.unresolved() {
+				t.Fatal("named windows left unfinished declarations")
 			}
 		})
 	}
