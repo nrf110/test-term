@@ -224,8 +224,9 @@ Project markers must also be regular files or symlinks to them. Special
 `package.json` files provide no script evidence, and discovery rejects special
 `bunfig.toml` files without opening them.
 Directory symlinks are followed once per physical directory, bounding cycles and
-duplicate aliases. Unrelated cyclic file links do not prevent discovery; cyclic
-test candidates and explicit roots still report errors. Runtime-only file aliases
+duplicate aliases. Unrelated cyclic file links do not prevent discovery. Cyclic
+test candidates do not hide valid siblings from detection or partial discovery;
+their access errors and explicit-root failures still surface. Runtime-only file aliases
 are recovered lazily for selected reruns, including case-insensitive native alias
 names and generated trees omitted by static discovery. Recovery searches the
 configured test root before unrelated project paths.
@@ -236,6 +237,8 @@ remain discoverable. Bun's configuration and preloads remain in effect.
 Configured `rerunEach` executions reuse declaration identities without merging
 distinct same-line cases. Earlier repeated outcomes remain available for report
 validation but cannot overwrite the latest execution's public result.
+Repeated declarations refresh test and suite source metadata without changing
+their identities, including clearing navigation targets when source becomes unknown.
 Declaration counters and dependency waitlists publish new cases without rescanning
 the complete declaration history.
 
@@ -245,8 +248,12 @@ is still running even for fast generated suites. These barriers resume on
 acknowledgement, without sleeps or process-wide exit prevention. `tt` also reads
 Bun's native JUnit report to repair missing terminal events on shutdown paths that
 bypass teardown, when live declarations establish their identities.
-Missing reports are accepted for zero-test runs only after loaded entrypoints
-acknowledge normal teardown; premature exits during evaluation or hooks are errors.
+An additional temporary native preload installs the observer after project preloads,
+without rewriting project files or configuration. Observer code is excluded from
+project coverage.
+Missing reports are accepted for zero-test runs only after both file-local and
+global teardown complete and an inspector flush resumes; premature exits during
+evaluation or hooks are errors.
 Focused runs can omit unstarted declarations; these become skipped only after live
 execution and ancestry establish which subset the report identifies. Coupled
 reconciliation can exchange optional owners with omitted declarations; ambiguous

@@ -6,12 +6,11 @@ import (
 	"github.com/nrf110/test-term/internal/event"
 )
 
-// Install before Inspector.initialized, hence before project preloads/plugins.
+// The additional native preload runs after project preloads and before test files.
 // Bun calls the JSC loader for every entrypoint, even when all imports are cached
 // or extensionless paths bypass plugin dispatch. Observe before evaluation.
 // Console metadata and declarations share the ordered inspector socket.
-// Native hooks bracket each file's execution with acknowledged flush barriers:
-// Bun can exit before queued inspector declarations and results reach the socket.
+// Native hooks bracket execution with acknowledged inspector flush barriers.
 const entrypointObserver = `(() => {
   const emit = console.debug.bind(console);
   const stringify = JSON.stringify;
@@ -49,6 +48,13 @@ const entrypointObserver = `(() => {
       emit(prefix + stringify(main));
     }
   };
+  // Registered after project preloads, hence after their global teardown hooks.
+  // Publish completion only once the preceding flush has actually resumed.
+  jest().afterAll(async () => {
+    await flushInspector();
+    emit(prefix + stringify("\u0002"));
+    return flushInspector();
+  }, 2147483647);
   const loader = globalThis.Loader;
   const load = loader?.loadAndEvaluateModule;
   if (typeof load !== "function") {

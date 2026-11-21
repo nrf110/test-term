@@ -18,20 +18,22 @@ func TestBunMissingReportAllowance(t *testing.T) {
 	const suite = `{"method":"TestReporter.found","params":{"id":1,"url":"empty.test.ts","line":1,"name":"empty","type":"describe"}}`
 	const test = `{"method":"TestReporter.found","params":{"id":1,"url":"empty.test.ts","line":1,"name":"declared","type":"test"}}`
 	cases := []struct {
-		name       string
-		messages   []string
-		readErr    error
-		waitErr    error
-		waiting    bool
-		incomplete bool
-		nextFile   bool
-		want       bool
+		name             string
+		messages         []string
+		readErr          error
+		waitErr          error
+		waiting          bool
+		incomplete       bool
+		nextFile         bool
+		globalIncomplete bool
+		want             bool
 	}{
 		{name: "no declarations", readErr: os.ErrNotExist, want: true},
 		{name: "describe only", messages: []string{suite}, readErr: os.ErrNotExist, want: true},
 		{name: "declared but unexecuted test", messages: []string{test}, readErr: os.ErrNotExist, want: true},
 		{name: "entrypoint exited before teardown", messages: []string{test}, readErr: os.ErrNotExist, incomplete: true},
 		{name: "later entrypoint has not completed", readErr: os.ErrNotExist, nextFile: true},
+		{name: "global teardown has not completed", readErr: os.ErrNotExist, globalIncomplete: true},
 		{name: "finished test", messages: []string{test, `{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`}, readErr: os.ErrNotExist},
 		{name: "running test", messages: []string{test, `{"method":"TestReporter.start","params":{"id":1}}`}, readErr: os.ErrNotExist},
 		{name: "unresolved event", messages: []string{`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`}, readErr: os.ErrNotExist},
@@ -65,6 +67,9 @@ func TestBunMissingReportAllowance(t *testing.T) {
 					t.Fatal(err)
 				}
 				feed(t, p, time.Now(), string(message))
+			}
+			if !tc.globalIncomplete {
+				feed(t, p, time.Now(), `{"method":"Console.messageAdded","params":{"message":{"text":"OWNER:\"\\u0002\""}}}`)
 			}
 			if tc.nextFile {
 				enterFile(t, p, filepath.Join(p.root, "next.test.ts"))

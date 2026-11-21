@@ -93,6 +93,7 @@ type runParser struct {
 	currentFile      string
 	currentPass      int
 	entrypoints      map[string]entrypointState
+	teardownComplete bool
 	ownerPrefix      string
 	flush            func(int) error
 	records          map[int]*testRecord
@@ -165,6 +166,10 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 			}
 			state.complete = true
 			p.entrypoints[source.path] = state
+			return nil
+		}
+		if file == "\x02" {
+			p.teardownComplete = true
 			return nil
 		}
 		return p.beginFile(file)
@@ -356,6 +361,7 @@ func (p *runParser) beginFile(file string) error {
 	state.complete = false
 	p.entrypoints[source.path] = state
 	p.currentPass = state.pass
+	p.teardownComplete = false
 	clear(p.occurrences)
 	return nil
 }
@@ -416,22 +422,23 @@ func (p *runParser) resolve() error {
 // without publishing it until a real test needs the complete ancestor chain.
 func (p *runParser) publish(record *testRecord) {
 	if previous, published := p.discovered[record.stableID]; published {
-		if previous != nil && previous != record {
-			if previous.pass > record.pass {
-				record.superseded = true
-			} else {
-				previous.superseded = true
-				p.discovered[record.stableID] = record
-			}
+		if previous == nil || previous == record {
+			return
 		}
-		return
+		if previous.pass > record.pass {
+			record.superseded = true
+			return
+		}
+		// Rediscover the newest declaration and its ancestors without resetting
+		// their completed state; the engine upserts source metadata in place.
+		previous.superseded = true
 	}
 	parentID := p.fileIDs[record.runnable]
 	if record.found.ParentID > 0 {
 		parent := p.records[record.found.ParentID]
 		p.publish(parent)
 		parentID = parent.stableID
-	} else {
+	} else if _, published := p.discovered[parentID]; !published {
 		p.ensure(parentID, "", fileDisplayName(parentID), event.KindFile, &event.Location{File: record.runnable})
 	}
 	p.ensure(record.stableID, parentID, record.found.Name, record.kind, record.location)
@@ -439,12 +446,11 @@ func (p *runParser) publish(record *testRecord) {
 }
 
 func (p *runParser) ensure(id, parent, name string, kind event.Kind, loc *event.Location) {
-	if _, published := p.discovered[id]; published {
-		return
-	}
 	p.discovered[id] = nil
 	if loc != nil {
 		p.locs[id] = *loc
+	} else {
+		delete(p.locs, id)
 	}
 	if parent == "" {
 		p.files[id] = loc.File

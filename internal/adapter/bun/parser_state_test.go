@@ -61,6 +61,97 @@ func TestParserIncrementalDependenciesPreserveDeclarationOrder(t *testing.T) {
 	}
 }
 
+func TestParserRepeatedDeclarationsRefreshNewestSource(t *testing.T) {
+	for _, nested := range []bool{false, true} {
+		for _, source := range []string{"/PROJECT/second.ts", ""} {
+			t.Run(fmt.Sprintf("nested=%v/source=%q", nested, source), func(t *testing.T) {
+				s := engine.New()
+				p := newRunParser("/PROJECT", s.Apply)
+				now := time.Unix(100, 0)
+				const runnable = "/PROJECT/repeat.test.ts"
+				suiteID := "bun:repeat.test.ts::suite:repeated@2#1"
+				leafID := "bun:repeat.test.ts::test:same@4#1"
+				locations := map[string]int{leafID: 4}
+				if nested {
+					leafID = suiteID + "::test:same@4#1"
+					locations = map[string]int{suiteID: 2, leafID: 4}
+				}
+				declare := func(base int, source, script string) {
+					t.Helper()
+					enterFile(t, p, runnable)
+					var parent int
+					if nested {
+						parent = base
+						data, err := json.Marshal(foundRecord{ID: base, URL: source, ScriptID: script, Line: 2, Name: "repeated", Type: "describe"})
+						if err != nil {
+							t.Fatal(err)
+						}
+						feed(t, p, now, `{"method":"TestReporter.found","params":`+string(data)+`}`)
+					}
+					data, err := json.Marshal(foundRecord{ID: base + 1, ParentID: parent, URL: source, ScriptID: script, Line: 4, Name: "same"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					feed(t, p, now, `{"method":"TestReporter.found","params":`+string(data)+`}`)
+				}
+				checkSource := func() {
+					t.Helper()
+					for id, line := range locations {
+						n := s.Get(id)
+						if n == nil {
+							t.Fatalf("declaration lost stable identity %s", id)
+						}
+						loc, ok := p.locs[id]
+						if source == "" {
+							if n.Location != nil || ok {
+								t.Fatalf("source-less repeat retained source for %s: node=%+v cache=%+v", id, n.Location, loc)
+							}
+						} else {
+							want := event.Location{File: source, Line: line}
+							if n.Location == nil || *n.Location != want || !ok || loc != want {
+								t.Fatalf("repeat source for %s: node=%+v cache=%+v; want %+v", id, n.Location, loc, want)
+							}
+						}
+						if p.files[id] != runnable {
+							t.Fatalf("source refresh changed runnable ownership for %s: %q", id, p.files[id])
+						}
+					}
+				}
+				declare(1, "/PROJECT/first.ts", "")
+				feed(t, p, now, `{"method":"TestReporter.start","params":{"id":2}}`)
+				feed(t, p, now.Add(125*time.Millisecond), `{"method":"TestReporter.end","params":{"id":2,"status":"fail"}}`)
+				// An earlier pass can finish before its source mapping arrives.
+				declare(3, "", "older")
+				feed(t, p, now, `{"method":"TestReporter.start","params":{"id":4}}`)
+				feed(t, p, now.Add(250*time.Millisecond), `{"method":"TestReporter.end","params":{"id":4,"status":"fail"}}`)
+				declare(5, source, "")
+				checkSource()
+				if n := s.Get(leafID); n.Status != event.StatusFail || n.DurationMs != 125 || n.Failure == nil || n.Failure.Message != "Bun test failed" {
+					t.Fatalf("rediscovery changed completed result before the next execution: %+v", n)
+				}
+				if nested {
+					if n := s.Get(suiteID); n.Status != event.StatusFail || n.DurationMs != 125 {
+						t.Fatalf("suite rediscovery changed descendant aggregate: %+v", n)
+					}
+				}
+				feed(t, p, now, `{"method":"TestReporter.start","params":{"id":6}}`)
+				feed(t, p, now.Add(75*time.Millisecond), `{"method":"TestReporter.end","params":{"id":6,"status":"pass"}}`)
+				feed(t, p, now, `{"method":"Debugger.scriptParsed","params":{"scriptId":"older","url":"/PROJECT/first.ts"}}`)
+				checkSource()
+				if n := s.Get(leafID); n.Status != event.StatusPass || n.DurationMs != 75 || n.Failure != nil {
+					t.Fatalf("older buffered declaration overwrote the latest completion: %+v", n)
+				}
+				if sum := s.Summary(); sum.Total != 1 || sum.Passed != 1 || len(collectNodes(s)) != len(locations)+1 {
+					t.Fatalf("repeats duplicated declarations or lost latest outcome: %+v", sum)
+				}
+				if p.unresolved() || p.running() || p.terminal[p.records[4].resultID()].Status != event.StatusFail {
+					t.Fatal("older buffered execution was not independently completed")
+				}
+			})
+		}
+	}
+}
+
 func TestParserLargeDuplicateDeclarationsPublishLive(t *testing.T) {
 	const count = 50000
 	published := 0

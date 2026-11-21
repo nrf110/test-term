@@ -179,3 +179,108 @@ plugin.clearAll();
 		}
 	}
 }
+
+func TestRealBunGlobalTeardownCompletion(t *testing.T) {
+	requireBun(t)
+	t.Setenv("CI", "false")
+	for _, tc := range []struct {
+		name      string
+		firstExit bool
+		lastExit  bool
+	}{
+		{name: "normal"},
+		{name: "first preload exits", firstExit: true},
+		{name: "last preload exits", lastExit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := ownershipProject(t)
+			hook := func(label string, exit bool) string {
+				body := `console.log("` + label + `");`
+				if exit {
+					body += `process.exit(0);`
+				}
+				return `import {afterAll} from "bun:test"; afterAll(()=>{` + body + `});`
+			}
+			writeBunFiles(t, dir, map[string]string{
+				"bunfig.toml": "[test]\npreload=['./first.ts','./last.ts']\n",
+				"first.ts":    hook("FIRST-GLOBAL-DONE", tc.firstExit),
+				"last.ts":     hook("LAST-GLOBAL-DONE", tc.lastExit),
+				"focus.test.ts": `import {describe,test,afterAll} from "bun:test";
+describe.only("empty",()=>{});
+test("excluded",()=>{throw new Error("must not run");});
+afterAll(()=>console.log("LOCAL-DONE"));
+`,
+			})
+			s := engine.New()
+			var stdout strings.Builder
+			err := New().Run(runContext(t), dir, adapter.Selection{}, func(e event.Event) {
+				s.Apply(e)
+				if e.Type == event.TypeOutput && e.Stream == event.StreamStdout {
+					stdout.WriteString(e.Text)
+				}
+			})
+			if tc.firstExit || tc.lastExit {
+				if err == nil || !strings.Contains(err.Error(), "reading Bun final report") {
+					t.Fatalf("early global teardown exit hid lost results: %v", err)
+				}
+				if n := s.Get(runtimeID); n == nil || n.Status != event.StatusError || n.Failure == nil {
+					t.Fatalf("early global teardown exit lacks diagnostic: %+v", n)
+				}
+				if n := named(t, s, "excluded"); n.Status == event.StatusPass || n.Status == event.StatusSkip || n.Status == event.StatusRunning {
+					t.Fatalf("incomplete run fabricated excluded outcome: %+v", n)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("normal global teardown failed: %v", err)
+			}
+			if n := s.Get(runtimeID); n != nil {
+				t.Fatalf("normal empty focus manufactured diagnostic: %+v", n)
+			}
+			if n := named(t, s, "excluded"); n.Status != event.StatusSkip || n.Failure != nil {
+				t.Fatalf("normal empty focus lost excluded declaration: %+v", n)
+			}
+			output := stdout.String()
+			local, first, last := strings.Index(output, "LOCAL-DONE"), strings.Index(output, "FIRST-GLOBAL-DONE"), strings.Index(output, "LAST-GLOBAL-DONE")
+			if local < 0 || first <= local || last <= first || strings.Count(output, "FIRST-GLOBAL-DONE") != 1 || strings.Count(output, "LAST-GLOBAL-DONE") != 1 {
+				t.Fatalf("observer changed project teardown ordering or repetition: %q", output)
+			}
+		})
+	}
+}
+
+func TestRealBunObserverPreservesCoverageThresholds(t *testing.T) {
+	requireBun(t)
+	for _, uncovered := range []bool{false, true} {
+		t.Run(map[bool]string{false: "covered", true: "uncovered"}[uncovered], func(t *testing.T) {
+			dir := ownershipProject(t)
+			source := "export function double(x:number){return x*2;}\n"
+			if uncovered {
+				source += "export function unused(){return 0;}\n"
+			}
+			writeBunFiles(t, dir, map[string]string{
+				"bunfig.toml": "[test]\ncoverage=true\ncoverageThreshold=1\ncoverageSkipTestFiles=false\n",
+				"math.ts":     source,
+				"math.test.ts": `import {test,expect} from "bun:test";
+import {double} from "./math";
+test("double",()=>expect(double(2)).toBe(4));
+`,
+			})
+			s := engine.New()
+			err := New().Run(runContext(t), dir, adapter.Selection{}, s.Apply)
+			if uncovered {
+				if err == nil {
+					t.Fatal("observer suppressed a real coverage threshold failure")
+				}
+				if n := s.Get(runtimeID); n == nil || n.Status != event.StatusError || n.Failure == nil {
+					t.Fatalf("coverage failure lacks visible diagnostic: %+v", n)
+				}
+			} else if err != nil {
+				t.Fatalf("observer changed fully covered project outcome: %v", err)
+			}
+			if n := named(t, s, "double"); n.Status != event.StatusPass || n.Failure != nil {
+				t.Fatalf("coverage handling overwrote completed test: %+v", n)
+			}
+		})
+	}
+}

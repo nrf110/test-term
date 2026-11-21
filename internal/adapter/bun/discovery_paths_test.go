@@ -51,6 +51,38 @@ func TestBunUnrelatedCyclicLinks(t *testing.T) {
 	}
 }
 
+func TestBunCyclicTestLinkDoesNotHideNativeSibling(t *testing.T) {
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{
+		"package.json": "{}",
+		"z.test.ts":    "import {test} from 'bun:test'; test('actual', () => {});",
+	})
+	if err := os.Symlink("a.test.ts", filepath.Join(root, "a.test.ts")); err != nil {
+		t.Fatal(err)
+	}
+	a := New()
+	detection, ok := a.Detect(root)
+	if !ok || detection.RootDir != root {
+		t.Fatalf("cyclic test link hid later native import: %+v, %v", detection, ok)
+	}
+	var nodes []event.Event
+	err := a.Discover(context.Background(), root, func(e event.Event) { nodes = append(nodes, e) })
+	if !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("cyclic test link discovery error = %v; want ELOOP", err)
+	}
+	wantFile, err := canonicalPath(filepath.Join(root, "z.test.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 1 || nodes[0].NodeID != "bun:z.test.ts" || nodes[0].NodeKind != event.KindFile ||
+		nodes[0].Location == nil || nodes[0].Location.File != wantFile {
+		t.Fatalf("cyclic test link hid valid discovered sibling: %+v", nodes)
+	}
+	if loc, ok := a.Locate("bun:z.test.ts"); !ok || loc.File != wantFile {
+		t.Fatalf("valid sibling Locate = %+v, %v; want %q", loc, ok, wantFile)
+	}
+}
+
 func TestBunSymlinkParentComponents(t *testing.T) {
 	root := t.TempDir()
 	writeBunFiles(t, root, map[string]string{

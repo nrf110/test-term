@@ -1053,6 +1053,7 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 		return ctx.Err()
 	}
 	visited := make(map[string]bool)
+	var candidateErr error
 	var walk func(string, string) error
 	walk = func(logical, physical string) error {
 		if err := ctx.Err(); err != nil {
@@ -1094,7 +1095,12 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 					if !testFile && errors.Is(err, syscall.ELOOP) {
 						continue
 					}
-					return err
+					// Retain the access error without hiding valid sibling
+					// candidates from detection or partial discovery.
+					if candidateErr == nil {
+						candidateErr = err
+					}
+					continue
 				}
 				directory = err == nil && info.IsDir()
 				if err == nil && !directory && !info.Mode().IsRegular() {
@@ -1123,10 +1129,10 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 		return ctx.Err()
 	}
 	err = walk(physicalRoot, physicalRoot)
-	if err == fs.SkipAll {
-		return nil
+	if err != nil && err != fs.SkipAll {
+		return err
 	}
-	return err
+	return candidateErr
 }
 
 // Bun reports canonical entrypoints, even for file symlinks. Validate cached

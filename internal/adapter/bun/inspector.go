@@ -143,7 +143,17 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 	}
 	defer os.RemoveAll(reportDir)
 	reportPath := filepath.Join(reportDir, "results.xml")
-	args = append(args, "--reporter=junit", "--reporter-outfile="+reportPath)
+	// Keep adapter instrumentation out of native project coverage, including
+	// configurations that opt test files into coverage.
+	observerDir := filepath.Join(reportDir, "node_modules", "tt-bun-observer")
+	if err := os.MkdirAll(observerDir, 0700); err != nil {
+		return report(fmt.Errorf("creating Bun observer directory: %w", err))
+	}
+	observerPath := filepath.Join(observerDir, "observer.js")
+	if err := os.WriteFile(observerPath, []byte(fmt.Sprintf(entrypointObserver, p.ownerPrefix)), 0600); err != nil {
+		return report(fmt.Errorf("creating Bun entrypoint observer: %w", err))
+	}
+	args = append(args, "--reporter=junit", "--reporter-outfile="+reportPath, "--preload="+observerPath)
 	childCtx, cancel := context.WithCancel(ctx)
 	ioCtx, stopIO := context.WithCancel(context.Background())
 	r := &inspectorRun{parser: p, emit: emit, events: make(chan inspectorEvent, 256), ioCtx: ioCtx, stopIO: stopIO, cancel: cancel}
@@ -267,11 +277,11 @@ func (r *inspectorRun) start(cmd *exec.Cmd) error {
 }
 
 // Bun omits JUnit for successful runs that execute no tests, including empty
-// focused describes. An acknowledged teardown proves that every loaded file
-// reached normal completion rather than exiting from evaluation or a hook.
+// focused describes. Completion after both file-local and global teardown, and
+// a resumed inspector flush, distinguishes these from premature process exits.
 func (r *inspectorRun) missingReportAllowed(err error) bool {
 	p := r.parser
-	if !errors.Is(err, os.ErrNotExist) || !r.waitSeen || r.waitErr != nil || p.hadDiagnostic || p.running() || p.unresolved() {
+	if !errors.Is(err, os.ErrNotExist) || !r.waitSeen || r.waitErr != nil || !p.teardownComplete || p.hadDiagnostic || p.running() || p.unresolved() {
 		return false
 	}
 	for _, state := range p.entrypoints {
@@ -384,7 +394,6 @@ func (r *inspectorRun) initialize(ctx context.Context) error {
 		{"Debugger.setPauseOnExceptions", map[string]string{"state": "none"}},
 		{"LifecycleReporter.enable", nil}, {"TestReporter.enable", nil},
 		{"Console.enable", nil},
-		{"Runtime.evaluate", map[string]any{"expression": fmt.Sprintf(entrypointObserver, r.parser.ownerPrefix)}},
 		{"Inspector.initialized", nil},
 	}
 	r.nextRequest = len(commands)
