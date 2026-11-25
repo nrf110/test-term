@@ -62,8 +62,16 @@ func runsBunTests(source string) bool {
 			}
 			continue
 		}
-		if c == '<' && next < len(source) && source[next] == '<' {
-			doc, end, ok := shellHeredocHeader(source, next+1)
+		redirectStart := i
+		for redirectStart < len(source) && source[redirectStart] >= '0' && source[redirectStart] <= '9' {
+			redirectStart = shellContinuationEnd(source, redirectStart+1)
+		}
+		second := next
+		if redirectStart != i {
+			second = shellContinuationEnd(source, redirectStart+1)
+		}
+		if redirectStart < len(source) && source[redirectStart] == '<' && second < len(source) && source[second] == '<' {
+			doc, end, ok := shellHeredocHeader(source, second+1)
 			if !ok {
 				return false
 			}
@@ -275,26 +283,43 @@ func shellFunctionKeywordPrefix(words []string) bool {
 			}
 			i++ // zsh's repeat count precedes the command.
 		case "for", "foreach":
-			// zsh's short loop places the command directly after its
-			// variable and parenthesized word list, without do.
-			if i+2 >= len(words) ||
-				!strings.HasPrefix(words[i+2], "(") || !strings.HasSuffix(words[i+2], ")") {
+			// zsh's short loops allow multiple iterator names before the
+			// parenthesized word list, without a following do keyword.
+			start := i + 1
+			for i+1 < len(words) && !strings.HasPrefix(words[i+1], "(") {
+				i++
+			}
+			if i < start || i+1 == len(words) || !strings.HasSuffix(words[i+1], ")") {
 				return false
 			}
-			i += 2
+			i++
 		case "if", "elif", "while", "until":
-			// zsh's short form allows a parenthesized condition followed
-			// directly by a brace group, without then/do or a separator.
-			if i+1 < len(words) && strings.HasPrefix(words[i+1], "(") && strings.HasSuffix(words[i+1], ")") {
+			// zsh's short form accepts either a parenthesized condition or
+			// a [[ ... ]] condition directly before a brace group.
+			if i+1 < len(words) && words[i+1] == "[[" {
+				i += 2
+				for i < len(words) && words[i] != "]]" {
+					i++
+				}
+				if i == len(words) {
+					return false
+				}
+			} else if i+1 < len(words) && strings.HasPrefix(words[i+1], "(") && strings.HasSuffix(words[i+1], ")") {
 				i++
 			}
 		case "}":
-			// A later short-conditional branch can follow a completed brace
-			// group in the same command prefix.
-			if i+1 == len(words) || words[i+1] != "else" && words[i+1] != "elif" {
+			// Short conditional branches and zsh's always cleanup can
+			// follow a completed brace group in the same command prefix.
+			if i+1 == len(words) || words[i+1] != "else" && words[i+1] != "elif" && words[i+1] != "always" {
 				return false
 			}
-		case "then", "else", "do", "!", "{", "noglob", "nocorrect", "coproc":
+		case "coproc":
+			// Bash permits a name only before a coprocess brace body.
+			// Do not consume ordinary command names or their arguments.
+			if i+2 < len(words) && words[i+2] == "{" {
+				i++
+			}
+		case "then", "else", "do", "always", "!", "{", "noglob", "nocorrect":
 		default:
 			end, redirect, ok := shellScopeRedirection(word, 0)
 			if !redirect || !ok || end != len(word) {
@@ -428,6 +453,15 @@ func shellParameterPrefix(source string, i int) (int, bool, bool) {
 	if i < len(source) && source[i] == '!' {
 		i = shellContinuationEnd(source, i+1)
 	}
+	if i < len(source) && source[i] == '#' {
+		next := shellContinuationEnd(source, i+1)
+		if next < len(source) {
+			c := source[next]
+			if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || strings.ContainsRune("@*?$!-", rune(c)) {
+				i = next // Length operator; ${#} itself is a special parameter.
+			}
+		}
+	}
 	start := i
 	for i < len(source) {
 		c := source[i]
@@ -436,7 +470,7 @@ func shellParameterPrefix(source string, i int) (int, bool, bool) {
 		}
 		i = shellContinuationEnd(source, i+1)
 	}
-	if i == start && i < len(source) && strings.ContainsRune("@*?$!-", rune(source[i])) {
+	if i == start && i < len(source) && strings.ContainsRune("@*?$!#-", rune(source[i])) {
 		i = shellContinuationEnd(source, i+1)
 	}
 	if i == start {

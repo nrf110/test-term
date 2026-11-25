@@ -96,8 +96,9 @@ Install [Bun](https://bun.com/docs/installation) 1.3.5 or newer on PATH, then ru
 `tt` in a project using `bun:test`. No reporter package or npm install is needed.
 Using Bun only as a package manager or to launch Vitest does not enable this adapter.
 Quoted command examples (including ANSI-C strings), nested command substitutions,
-heredoc input (including ANSI-C quoting, literal substitution/arithmetic-shaped delimiters,
-continued logical lines, and indented continued headers), BOM-prefixed hashbangs, commented-out imports,
+heredoc input (including numeric file descriptors, ANSI-C quoting, literal
+substitution/arithmetic-shaped delimiters, continued logical lines, and indented
+continued headers), BOM-prefixed hashbangs, commented-out imports,
 and JSX text remain opaque to detection, including JSX tag comments and generic
 components. Backslash-newline continuations preserve expansion openers and logical
 comment boundaries, and can join `&&` and `||` command prefixes. Continued `<<`
@@ -105,11 +106,13 @@ operators inside opaque command scopes conservatively provide no script evidence
 Arithmetic expansions, including zsh `$[...]`, keep subscripts opaque and distinguish
 shifts from heredocs. Function bodies stay opaque, including keyword-only definitions
 after pipelines/background commands, multi-character leading redirections, zsh short
-conditionals (including later `else` branches), short `for`/`foreach` headers, `coproc`/`repeat` prefixes, parenthesized `case` arms, multiple zsh names,
-and negation, `time`, grouping, or zsh modifiers. `command -v`/`-V` operands remain ordinary query arguments.
+conditionals (including bracket conditions and later `else` branches), multi-iterator
+short `for`/`foreach` headers, named `coproc`/`repeat` prefixes, `always` cleanup blocks,
+parenthesized `case` arms, multiple zsh names, and negation, `time`, grouping, or zsh
+modifiers. `command -v`/`-V` operands remain ordinary query arguments.
 Empty array assignments, completed function pipelines, and zsh `&|` disown operators
 preserve following command prefixes. Nested parameter-default braces and quoted
-substring-arithmetic subscripts remain opaque; unsupported compound function bodies
+substring-arithmetic and parameter-length subscripts remain opaque; unsupported compound function bodies
 and command substitutions, including zsh clobber-redirection-prefixed compounds and
 `repeat`/`foreach` scopes, provide no script evidence.
 Shell-dependent nested quoting in heredoc delimiters is rejected conservatively
@@ -145,9 +148,10 @@ with private or keyword-named members, and ordinary namespace-qualified keyword
 types, preserve callee and module-argument assertions.
 JSX qualified names, self-closing tags,
 and closing tags accept native trivia without exposing literal child text as code.
-Erased generic function types are not JSX. Nested JSX expressions share one token
-accumulator rather than copying descendant tokens at every enclosing tag; failed
-recognition shares suffix results per lexical goal.
+Erased generic function types in parameter annotations, interfaces, and generic-call
+arguments are not JSX. Nested JSX children and executable expression containers
+share one token accumulator rather than copying descendant tokens at every enclosing
+tag or container; failed recognition shares suffix results per lexical goal.
 JSX and template expression containers preserve argument boundaries. Type-argument
 and erased-assertion lookahead is shared across call matching instead of repeatedly
 scanning comparison suffixes. Runtime calls (including computed and grouped callees),
@@ -159,6 +163,9 @@ instantiation expressions preserve `instanceof`, XOR, template-tag, `<=`, and `<
 continuations. Direct `require` calls may include Bun's ignored extra arguments;
 dynamic imports retain their own argument boundaries. Conditional assertions and
 defaulted generic function assertions preserve executable module calls.
+Infix `as`/`satisfies` assertions do not turn runtime comparisons into type arguments.
+ASI after a completed assertion restores `await`/`yield` regexp context without
+terminating unfinished multiline types.
 Member-decorator expressions and decorated computed-method bodies remain executable
 evidence, while decorated generator bodies retain generator context. Decorator names
 do not become async method modifiers.
@@ -199,16 +206,19 @@ matching Bun's handling of unknown keys. Package manifests accept comments, Unic
 trivia, single-quoted strings, trailing commas, a leading UTF-8 BOM, and native
 hexadecimal/vertical-tab string escapes. Native radix, fractional, and separated
 numeric literals, including trivia after unary minus, normalize to JSON without
-changing their values or script contents. The first top-level `scripts` property
-wins; duplicate script names retain their last nonempty string value, matching
-native Bun. Empty and non-string values do not erase earlier commands or suppress
-valid native-test commands in other entries.
+changing their values or script contents. Legacy-octal prefixes cannot continue into
+fractional or exponent forms. The first top-level `scripts` property wins; duplicate
+script names retain their last nonempty string value, matching native Bun. Empty
+script names provide no evidence. Empty and non-string values do not erase earlier
+commands or suppress valid native-test commands in other entries.
 Bun-compatible TOML table reopenings merge distinct fields in source order without
 reparsing or retaining growing document prefixes. A leading BOM and native CR/U+2028/
 U+2029 syntax line separators are accepted without rewriting quoted values. Native
-bare string values (including `inf`/`nan`), escaped slashes, braced Unicode escapes,
-and multiline continuation whitespace retain Bun's root semantics. Fractional values
-such as `.5` and `1.` normalize without changing their values.
+bare string values (including `inf`/`nan`), escaped slashes, zero-padded braced Unicode
+escapes, and multiline continuation whitespace retain Bun's root semantics.
+Multiline strings preserve their initial newline. Legacy-octal and uppercase-radix
+integers, and fractional values such as `.5` and `1.`, normalize without changing
+their values.
 Duplicate values and scalar/table conflicts remain configuration errors.
 Relative `test.root` values resolve from the physical project directory, including
 projects opened through symlinks;
@@ -221,8 +231,11 @@ File IDs escape `%`
 and `:` without changing displayed filenames, keeping raw paths distinct from
 generated suite/test IDs. Symlink entrypoints retain their runnable filenames for
 selected reruns, including explicitly configured files without test suffixes,
-independently of their canonical source locations. Cached aliases
-are revalidated before selection, so removed or retargeted links cannot redirect reruns.
+independently of their canonical source locations. Cached aliases are revalidated
+before selection, so removed or retargeted links cannot redirect reruns.
+Ordinary uppercase-extension sources use temporary lowercase-extension symlinks for
+selected reruns when needed by Bun's CLI; their physical source and declaration IDs
+remain unchanged, and the project is not modified.
 Only regular test files and symlinks to regular files are runnable. FIFOs, sockets,
 and other special files are ignored, including when configured as the file root.
 Project markers must also be regular files or symlinks to them. Special
@@ -246,6 +259,8 @@ validation but cannot overwrite the latest execution's public result, including
 when cancellation or transport failure cleans up an earlier active repeat.
 Repeated declarations refresh test and suite source metadata without changing
 their identities, including clearing navigation targets when source becomes unknown.
+Final-report retry corrections likewise restore declaration navigation, or clear
+it when unknown, rather than retaining an earlier failure's stack-frame location.
 Declaration counters and dependency waitlists publish new cases without rescanning
 the complete declaration history.
 
@@ -257,8 +272,10 @@ Bun's native JUnit report to repair missing terminal events on shutdown paths th
 bypass teardown, when live declarations establish their identities.
 An additional temporary native preload installs the observer after project preloads,
 without rewriting project files or configuration. Auto-continuing debugger probes
-carry ordered control messages independently of project console mocks, without
-printing or filtering user output. Observer code is excluded from project coverage.
+target a nonce-named function rather than a source line, surviving project JavaScript
+instrumentation that inserts or reformats code. They carry ordered control messages
+independently of project console mocks, without printing or filtering user output.
+Observer code is excluded from project coverage.
 Missing reports are accepted for zero-test runs only after both file-local and
 global teardown complete and an inspector flush resumes; premature exits during
 evaluation or hooks are errors.
@@ -325,8 +342,8 @@ unexecuted declarations become skipped.
 Missing Bun, incompatible inspector capabilities, and execution/reporting errors
 appear as a **Bun runtime** error node, independently of real runnable filenames.
 Bun's inspector parser can reject source accepted by plain `bun test`, including
-local `await` bindings inside a module. These remain visible native errors; `tt`
-does not rewrite project code to bypass them.
+local `await` bindings inside a module and newline-bearing source paths. These remain
+visible native errors; `tt` does not rewrite project code to bypass them.
 Concurrent errors without an inspector test ID are labeled as shared context rather
 than attributed to an arbitrary test. Source previews are shown in source order.
 Ambiguous frame locations stay in labeled context text, not editor jump targets.

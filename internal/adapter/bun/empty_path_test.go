@@ -488,6 +488,100 @@ func TestRealBunRuntimeOnlyAliasSelections(t *testing.T) {
 	}
 }
 
+func TestRealBunUppercaseSourceSelections(t *testing.T) {
+	requireBun(t)
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{
+		"package.json":  bunScriptPackage(t, "bun test"),
+		"helper.ts":     "export {test,expect} from 'bun:test';export const value=42;",
+		"A.TEST.TS":     "import {test,expect,value} from './helper';\ntest('uppercase first',()=>expect(value).toBe(42));\ntest('uppercase second',()=>expect(value+1).toBe(43));\n",
+		"other.test.ts": "import {test} from 'bun:test';test('unrelated sibling',()=>{});",
+	})
+	a := New()
+	ctx := runContext(t)
+	full := engine.New()
+	if err := a.Discover(ctx, root, full.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Run(ctx, root, adapter.Selection{}, full.Apply); err != nil {
+		t.Fatal(err)
+	}
+	first, second := named(t, full, "uppercase first"), named(t, full, "uppercase second")
+	source, err := canonicalPath(filepath.Join(root, "A.TEST.TS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary := full.Summary(); summary.Total != 3 || summary.Passed != 3 {
+		t.Fatalf("full native uppercase run: %+v", summary)
+	}
+	for _, selection := range []string{first.ID, first.ParentID, first.ID} {
+		selected := engine.New()
+		if err := a.Run(ctx, root, adapter.Selection{NodeIDs: []string{selection}}, selected.Apply); err != nil {
+			t.Fatal(err)
+		}
+		if summary := selected.Summary(); summary.Total != 2 || summary.Passed != 2 || selected.Get(runtimeID) != nil {
+			t.Fatalf("uppercase file selection %q ran unrelated tests: %+v", selection, summary)
+		}
+		for _, declaration := range []*engine.Node{first, second} {
+			got := named(t, selected, declaration.Name)
+			loc, ok := a.Locate(got.ID)
+			if got.ID != declaration.ID || got.ParentID != declaration.ParentID ||
+				got.Location == nil || declaration.Location == nil || *got.Location != *declaration.Location ||
+				!ok || loc.File != source || loc != *declaration.Location {
+				t.Fatalf("uppercase selection changed source identity: before=%+v after=%+v location=%+v", declaration, got, loc)
+			}
+		}
+	}
+}
+
+func TestRealBunNativeConfigurationForms(t *testing.T) {
+	requireBun(t)
+	for _, tc := range []struct{ name, config, directory string }{
+		{"legacy integer", "[test]\nroot='tests'\ntimeout=010\n", "tests"},
+		{"uppercase integer", "[test]\nroot='tests'\ntimeout=0X10\n", "tests"},
+		{"padded Unicode", "[test]\nroot=\"tests\\u{0000020}cases\"\n", "tests cases"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			files := map[string]string{
+				"bunfig.toml":                    tc.config,
+				"helper.ts":                      "export {test} from 'bun:test';",
+				tc.directory + "/native.test.ts": "import {test} from '../helper';test('native configuration',()=>{});",
+			}
+			if tc.directory != "tests" {
+				files["tests/unrelated.test.ts"] = "import {test} from '../helper';test('wrong root',()=>{});"
+			}
+			writeBunFiles(t, root, files)
+			a := New()
+			if detection, ok := a.Detect(root); !ok || detection.RootDir != root {
+				t.Fatalf("native config detection: %+v, %v", detection, ok)
+			}
+			s := engine.New()
+			ctx := runContext(t)
+			if err := a.Discover(ctx, root, s.Apply); err != nil {
+				t.Fatal(err)
+			}
+			file, err := canonicalPath(filepath.Join(root, tc.directory, "native.test.ts"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if nodes := s.Snapshot(); len(nodes) != 1 || nodes[0].Location == nil || nodes[0].Location.File != file {
+				t.Fatalf("native config discovered the wrong root: %+v", nodes)
+			}
+			if err := a.Run(ctx, root, adapter.Selection{}, s.Apply); err != nil {
+				t.Fatal(err)
+			}
+			n := named(t, s, "native configuration")
+			if n.Status != event.StatusPass || n.Location == nil || n.Location.File != file {
+				t.Fatalf("native config runtime source mismatch: %+v", n)
+			}
+			if summary := s.Summary(); summary.Total != 1 || summary.Passed != 1 || s.Get(runtimeID) != nil {
+				t.Fatalf("native config runtime root mismatch: %+v", summary)
+			}
+		})
+	}
+}
+
 func TestRealBunConfiguredExtensionlessAliasSelections(t *testing.T) {
 	requireBun(t)
 	root := t.TempDir()

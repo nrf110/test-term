@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -72,7 +71,6 @@ type inspectorRun struct {
 	line         string
 	endpoint     string
 	nextRequest  int
-	observerPath string
 }
 
 // Run streams native inspector results. Selected leaves and suites rerun their
@@ -112,6 +110,14 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 		p.diagnostic(err.Error())
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	reportDir, err := os.MkdirTemp("", "tt-bun-report-*")
+	if err != nil {
+		return report(fmt.Errorf("creating Bun report directory: %w", err))
+	}
+	defer os.RemoveAll(reportDir)
 	args := []string{"test", "--inspect-wait=127.0.0.1:0"}
 	if len(sel.NodeIDs) > 0 {
 		seen := map[string]bool{}
@@ -131,18 +137,13 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 		if !diagnosticOnly && len(args) == 2 {
 			return report(errors.New("Bun selection contains no known test files"))
 		}
-		if err := a.resolveEntrypoints(ctx, dir, args[2:]); err != nil {
+		if err := a.resolveEntrypoints(ctx, dir, args[2:], reportDir); err != nil {
 			return report(fmt.Errorf("resolving Bun selection entrypoints: %w", err))
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	reportDir, err := os.MkdirTemp("", "tt-bun-report-*")
-	if err != nil {
-		return report(fmt.Errorf("creating Bun report directory: %w", err))
-	}
-	defer os.RemoveAll(reportDir)
 	reportPath := filepath.Join(reportDir, "results.xml")
 	observerPath, err := writeEntrypointObserver(reportDir, p.ownerPrefix)
 	if err != nil {
@@ -151,7 +152,7 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 	args = append(args, "--reporter=junit", "--reporter-outfile="+reportPath, "--preload="+observerPath)
 	childCtx, cancel := context.WithCancel(ctx)
 	ioCtx, stopIO := context.WithCancel(context.Background())
-	r := &inspectorRun{parser: p, emit: emit, events: make(chan inspectorEvent, 256), ioCtx: ioCtx, stopIO: stopIO, cancel: cancel, observerPath: observerPath}
+	r := &inspectorRun{parser: p, emit: emit, events: make(chan inspectorEvent, 256), ioCtx: ioCtx, stopIO: stopIO, cancel: cancel}
 	cmd := exec.CommandContext(childCtx, "bun", args...)
 	cmd.Dir = dir
 	if err := r.start(cmd); err != nil {
@@ -385,9 +386,10 @@ func (r *inspectorRun) initialize(ctx context.Context) error {
 	}{
 		{"Inspector.enable", nil}, {"Runtime.enable", nil}, {"Debugger.enable", nil},
 		{"Debugger.setBreakpointsActive", map[string]bool{"active": true}},
-		{"Debugger.setBreakpointByUrl", map[string]any{
-			"urlRegex":   regexp.QuoteMeta(filepath.ToSlash(r.observerPath)) + "$",
-			"lineNumber": entrypointProbeLine,
+		{"Debugger.addSymbolicBreakpoint", map[string]any{
+			"symbol":        entrypointProbeSymbol(r.parser.ownerPrefix),
+			"caseSensitive": true,
+			"isRegex":       false,
 			"options": map[string]any{
 				"autoContinue": true,
 				"actions":      []map[string]any{{"type": "probe", "id": entrypointProbeID, "data": "message"}},

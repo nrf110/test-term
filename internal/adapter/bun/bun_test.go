@@ -105,6 +105,8 @@ func TestDetectBunScriptPropertyCase(t *testing.T) {
 		{"unrelated numeric script", `{"scripts":{"test":"bun test","build":42}}`, true},
 		{"unrelated object script", `{"scripts":{"test":"bun test","build":{"command":"vite"}}}`, true},
 		{"non-string scripts are not evidence", `{"scripts":{"test":42,"build":["bun test"]}}`, false},
+		{"empty script name is ignored", `{"scripts":{"":"bun test","test":"vitest --run"}}`, false},
+		{"empty name does not hide native script", `{"scripts":{"":"vitest --run","test":"bun test"}}`, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -252,6 +254,10 @@ func TestDetectBunPackageJSONExtensions(t *testing.T) {
 		{"invalid exponent separator", `{"unused":1e_2,"scripts":{"test":"bun test"}}`, false},
 		{"legacy octal cannot have exponent", `{"unused":001e2,"scripts":{"test":"bun test"}}`, false},
 		{"legacy octal cannot have fraction", `{"unused":00.5,"scripts":{"test":"bun test"}}`, false},
+		{"invalid legacy prefix with decimal digit fraction", `{"unused":078.1,"scripts":{"test":"bun test"}}`, false},
+		{"invalid legacy prefix with decimal digit exponent", `{"unused":078e2,"scripts":{"test":"bun test"}}`, false},
+		{"negative legacy prefix fraction", `{"unused":-079.5,"scripts":{"test":"bun test"}}`, false},
+		{"decimal leading zero fraction remains valid", `{"unused":08.5,"scripts":{"test":"bun test"}}`, true},
 		{"first scripts property is native", `{"scripts":{"test":"bun test"},"scripts":{"test":"echo NOT_NATIVE"}}`, true},
 		{"first scripts property is nonnative", `{"scripts":{"test":"echo NOT_NATIVE"},"scripts":{"test":"bun test"}}`, false},
 		{"first scripts property with extensions", `{'scripts':{'test':'bun test'},/* later */"scripts":{"test":"echo NOT_NATIVE"},}`, true},
@@ -569,9 +575,17 @@ func TestBunNativeConfigurationValues(t *testing.T) {
 		{"leading decimal point", "[test]\nroot=tests\ncoverageThreshold=.5\n", "tests"},
 		{"trailing decimal point", "[test]\nroot=tests\ncoverageThreshold=1.\n", "tests"},
 		{"numeric inline and reopened tables", "test={root=tests,coverageThreshold=.5}\n[test]\ntimeout=1.\n", "tests"},
+		{"native legacy octal timeout", "[test]\nroot=tests\ntimeout=010\n", "tests"},
+		{"native uppercase radix timeout", "[test]\nroot=tests\ntimeout=0X10\n", "tests"},
 		{"escaped slash", "[test]\nroot=\"tests\\/cases\"\n", "tests/cases"},
 		{"braced Unicode escape", "[test]\nroot=\"tests\\u{20}cases\"\n", "tests cases"},
 		{"multiline braced Unicode escape", "[test]\nroot=\"\"\"tests\\u{20}cases\"\"\"\n", "tests cases"},
+		{"zero padded braced Unicode escape", "[test]\nroot=\"tests\\u{0000020}cases\"\n", "tests cases"},
+		{"long zero padded braced Unicode escape", "[test]\nroot=\"tests\\u{000000000000000000000020}cases\"\n", "tests cases"},
+		{"initial multiline basic newline", "[test]\nroot=\"\"\"\ntests\"\"\"\n", "\ntests"},
+		{"initial multiline literal newline", "[test]\nroot='''\ntests'''\n", "\ntests"},
+		{"initial literal newline keeps escapes and quotes", "[test]\nroot='''\ntests\\u{20}\"cases'''\n", "\ntests\\u{20}\"cases"},
+		{"initial literal newline keeps trailing quote", "[test]\nroot='''\ntests''''\n", "\ntests'"},
 		{"hex escape", "[test]\nroot=\"tests\\x20cases\"\n", "tests cases"},
 		{"continuation keeps space", "[test]\nroot=\"\"\"tests\\\n cases\"\"\"\n", "tests cases"},
 		{"continuation keeps tabs", "[test]\nroot=\"\"\"tests\\\n\t cases\"\"\"\n", "tests\t cases"},
@@ -630,6 +644,21 @@ func TestBunNativeConfigurationScalars(t *testing.T) {
 	}
 	if !reflect.DeepEqual(document, want) {
 		t.Fatalf("native scalar values changed: %#v; want %#v", document, want)
+	}
+	for _, tc := range []struct {
+		token string
+		want  int64
+	}{
+		{"010", 8}, {"0X10", 16}, {"-0x10", -16}, {"+0B10", 2},
+		{"08", 8}, {"078", 78},
+	} {
+		document, err := decodeBunConfig("[test]\ntimeout=" + tc.token + "\n[test]\nroot=tests\n")
+		if err != nil {
+			t.Fatalf("native integer %s: %v", tc.token, err)
+		}
+		if got := document["test"].(map[string]any)["timeout"]; got != tc.want {
+			t.Fatalf("native integer %s = %#v; want %d", tc.token, got, tc.want)
+		}
 	}
 }
 
@@ -716,6 +745,13 @@ func TestBunReopenedConfigurationRetainsErrors(t *testing.T) {
 		"[test]\nroot=\"tests\\u{110000}cases\"\n",
 		"[test]\nroot=\"tests\\u{D800}cases\"\n",
 		"[test]\nroot=\"tests\\u{ZZ}cases\"\n",
+		"[test]\nroot=\"tests\\u{000000000000110000}cases\"\n",
+		"[test]\nroot=\"tests\\u{0000020Q}cases\"\n",
+		"[test]\nroot=tests\ntimeout=0X\n",
+		"[test]\nroot=tests\ntimeout=0X_FF\n",
+		"[test]\nroot=tests\ntimeout=01_0\n",
+		"[test]\nroot=tests\ntimeout=078.1\n",
+		"[test]\nroot=tests\ntimeout=078e2\n",
 		"test={root=tests coverage=false}\n",
 		"test={root=tests,root=other}\n",
 		"[test]\nroot=tests\nbad key=value\n",

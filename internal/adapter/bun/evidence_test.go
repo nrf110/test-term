@@ -1331,6 +1331,67 @@ func TestDetectBunEvidenceASIAndRuntimeTypes(t *testing.T) {
 	}
 }
 
+func TestDetectBunEvidenceErasedContexts(t *testing.T) {
+	type evidenceCase struct {
+		name   string
+		source string
+		want   bool
+	}
+	cases := []evidenceCase{
+		{"generic parameter annotation", `function f(callback:<T>()=>T){}require("bun:test");const closing="</T>";`, true},
+		{"generic arrow parameter annotation", `const f=(callback:<T>()=>T)=>{};require("bun:test");const closing="</T>";`, true},
+		{"generic parameter after default", `function f(first=0,callback:<T>()=>T){}require("bun:test");const closing="</T>";`, true},
+		{"generic destructured parameter annotation", `function f({callback}:{callback:<T>()=>T}){}require("bun:test");const closing="</T>";`, true},
+		{"generic interface member annotation", `interface X{callback:<T>()=>T}require("bun:test");const closing="</T>";`, true},
+		{"generic interface return annotation", `interface X{callback():<T>()=>T}require("bun:test");const closing="</T>";`, true},
+		{"generic function argument", `require< <T>() => '</T>'>("bun:test");`, true},
+		{"generic function argument with parameters", `require< <T>(value:T) => '</T>'>("bun:test");`, true},
+		{"generic function argument with nested types", `require< <T extends {callback:<U>(value:U)=>U}>(value:T) => '</T>'>("bun:test");`, true},
+		{"generic function argument returning generic function", `require< <T>() => <U>() => '</U>'>("bun:test");`, true},
+		{"generic function argument with callable parameter", `require< <T>(callback:(value:T)=>T) => '</T>'>("bun:test");`, true},
+		{"generic function argument with ordinary module", `require< <T>() => '</T>'>("ordinary");`, false},
+		{"generic function argument retains runtime suffix", `require< <T>() => '</T>'>("bun:test"+"other");`, false},
+		{"generic annotation does not hide default JSX text", `function f(callback:<T>()=>T = <a>require("bun:test")</a>){}const closing="</T>";`, false},
+		{"generic annotation keeps default JSX expression", `function f(callback:<T>()=>T = <a>{require("bun:test")}</a>){}const closing="</T>";`, true},
+		{"generic annotation keeps default arrow scope", `async function f(callback:<T>()=>T = ()=>{const await=8;return await/require("bun:test");}){}`, true},
+		{"interface type does not hide later JSX text", `interface X{callback:<T>()=>T}const view=<T>require("bun:test")</T>;`, false},
+		{"comparison retains JSX text", `const value=require < <a>require("bun:test")</a>;`, false},
+		{"comparison retains JSX expression", `const value=require < <a>{require("bun:test")}</a>;`, true},
+		{"infix as is not a generic argument", `(require < 0 as number,1 > ("bun:test"));`, false},
+		{"infix satisfies is not a generic argument", `(require < 0 satisfies number,1 > ("bun:test"));`, false},
+		{"nested infix assertion is not a generic argument", `(require < (0 as number),1 > ("bun:test"));`, false},
+		{"computed infix assertion is not a generic argument", `(require < {[0 as number]:0},1 > ("bun:test"));`, false},
+		{"infix assertion restores comparison regexp", `(require < 0 as number,1 > /require("bun:test")/.test(""));`, false},
+		{"nested infix assertion restores comparison regexp", `(require < (0 satisfies number),1 > /require("bun:test")/.test(""));`, false},
+		{"comparison preserves later native call", `(require < 0 as number,1 > ("ordinary"));require("bun:test");`, true},
+		{"contextual type names", `type as=unknown;type satisfies=unknown;require<as,satisfies>("bun:test");`, true},
+		{"contextual constrained type name", `type as=unknown;require< <T extends as>()=>T>("bun:test");`, true},
+		{"contextual member names", `require<{as:number;satisfies():void}>("bun:test");`, true},
+		{"newline contextual member keeps division", "require<{foo:number\nas:string;satisfies():void}> / require(\"bun:test\");", true},
+		{"interface contextual member names", `interface X{await:<T>()=>T;satisfies:<T>()=>T}require("bun:test");const closing="</T>";`, true},
+		{"mapped key remapping remains erased", `require<{[P in "as" as P]:unknown}>("bun:test");`, true},
+	}
+	for _, keyword := range []string{"as", "satisfies"} {
+		cases = append(cases,
+			evidenceCase{keyword + " ASI before await", "0 " + keyword + " number\nawait /require(\"bun:test\")/.test(\"\");", false},
+			evidenceCase{keyword + " ASI before yield", "function* f(){0 " + keyword + " number\nyield /require(\"bun:test\")/.test(\"\");}", false},
+			evidenceCase{keyword + " commented ASI", "async function f(){0 " + keyword + " number/*\n*/await /require(\"bun:test\")/.test(\"\");}", false},
+			evidenceCase{keyword + " multiline union then ASI", "0 " + keyword + " number |\nunknown\nawait /require(\"bun:test\")/.test(\"\");", false},
+			evidenceCase{keyword + " multiline generic then ASI", "0 " + keyword + " Promise<\nnumber>\nawait /require(\"bun:test\")/.test(\"\");", false},
+			evidenceCase{keyword + " multiline type query", "(require " + keyword + " typeof\nrequire)(\"bun:test\");", true},
+			evidenceCase{keyword + " keeps division continuation", "8 " + keyword + " number\n/require(\"bun:test\");", true},
+			evidenceCase{keyword + " ASI keeps actual await call", "0 " + keyword + " number\nawait require(\"bun:test\");", true},
+			evidenceCase{keyword + " ASI restores contextual await", "function f(){const await=8;0 " + keyword + " number\nawait/require(\"bun:test\");}", true})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := importsBunTests(tc.source, "case.test.tsx"); got != tc.want {
+				t.Fatalf("module evidence = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDetectBunEvidenceSourceBoundaries(t *testing.T) {
 	// Bun resolves complete member signatures as erased type syntax, including
 	// unannotated methods. Runtime arrows and private accesses remain expressions.
@@ -1617,6 +1678,13 @@ func TestBunNestedJSXEvidenceBoundaries(t *testing.T) {
 		{"descendant comma options", `import("bun:test",<outer><inner>{1,2}</inner><leaf value={3,4}/></outer>);`, true},
 		{"descendant comma extra argument", `import("bun:test",<outer><inner>{1,2}</inner></outer>,{});`, false},
 		{"separate expressions cannot join a callee", `const view=<outer><inner>{require}</inner><leaf>{("bun:test")}</leaf></outer>;`, false},
+		{"nested container options", `import("bun:test",<outer>{<inner>{1,2}</inner>}</outer>);`, true},
+		{"nested container extra argument", `import("bun:test",<outer>{<inner>{1,2}</inner>}</outer>,{});`, false},
+		{"nested container async scope", `const view=<outer>{<inner>{async()=>await /require("bun:test")/.test("")}</inner>}</outer>;`, false},
+		{"nested container ordinary function scope", `const view=<outer>{<inner>{()=>{const await=8;return await/require("bun:test");}}</inner>}</outer>;`, true},
+		{"nested template options", "import(\"bun:test\",`${`${1,2}`}`);", true},
+		{"nested template extra argument", "import(\"bun:test\",`${`${1,2}`}`,{});", false},
+		{"mixed container templates", "const view=<outer>{`${<inner>{require(\"bun:test\")}</inner>}`}</outer>;", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1642,18 +1710,24 @@ func TestBunJSXEvidenceRollback(t *testing.T) {
 }
 
 func BenchmarkBunNestedJSXEvidence(b *testing.B) {
-	for _, depth := range []int{8, 32, 64} {
-		b.Run(strconv.Itoa(depth), func(b *testing.B) {
-			source := `const view=` + strings.Repeat("<a>", depth) +
-				`{` + strings.Repeat("0,", depth) + `require("bun:test")}` + strings.Repeat("</a>", depth) + `;`
-			b.ReportAllocs()
-			b.SetBytes(int64(len(source)))
-			b.ResetTimer()
-			for range b.N {
-				if !importsBunTests(source, "case.test.tsx") {
-					b.Fatal("descendant native require was not detected")
+	for _, nesting := range []string{"children", "containers"} {
+		for _, depth := range []int{8, 32, 64} {
+			b.Run(nesting+"/"+strconv.Itoa(depth), func(b *testing.B) {
+				source := `const view=` + strings.Repeat("<a>", depth) +
+					`{` + strings.Repeat("0,", depth) + `require("bun:test")}` + strings.Repeat("</a>", depth) + `;`
+				if nesting == "containers" {
+					source = `const view=` + strings.Repeat("<a>{", depth) +
+						`require("bun:test")` + strings.Repeat("}</a>", depth) + `;`
 				}
-			}
-		})
+				b.ReportAllocs()
+				b.SetBytes(int64(len(source)))
+				b.ResetTimer()
+				for range b.N {
+					if !importsBunTests(source, "case.test.tsx") {
+						b.Fatal("descendant native require was not detected")
+					}
+				}
+			})
+		}
 	}
 }

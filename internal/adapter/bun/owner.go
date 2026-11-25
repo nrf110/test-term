@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // The additional native preload runs after project preloads and before test files.
@@ -12,16 +13,16 @@ import (
 // Debugger probes and declarations share the ordered inspector socket, without
 // calling project-controlled console methods or writing control data to stdout.
 // Native hooks bracket execution with acknowledged inspector flush barriers.
-// entrypointProbeLine is the zero-based executable line inside emit.
-const entrypointProbeLine = 2
+// Symbolic probes follow the nonce-named function when project plugins move
+// or reformat the preload, rather than depending on a fixed source line.
 const entrypointProbeID = 1
 
 const entrypointObserver = `(() => {
-  function emit(message) {
+  const emit = function %[2]s(message) {
     return message;
-  }
+  };
   const stringify = JSON.stringify;
-  const prefix = %q;
+  const prefix = %[1]q;
   const pending = new Map();
   const setPending = pending.set.bind(pending);
   const getPending = pending.get.bind(pending);
@@ -93,6 +94,11 @@ const entrypointObserver = `(() => {
   report();
 })()`
 
+func entrypointProbeSymbol(prefix string) string {
+	// Prefixes are internal ASCII identifiers with one trailing colon.
+	return strings.TrimSuffix(prefix, ":") + "_emit"
+}
+
 func writeEntrypointObserver(dir, prefix string) (string, error) {
 	// Bun excludes node_modules from native coverage even when test files are
 	// included, so adapter instrumentation cannot change coverage thresholds.
@@ -101,7 +107,7 @@ func writeEntrypointObserver(dir, prefix string) (string, error) {
 		return "", err
 	}
 	path := filepath.Join(observerDir, "observer.js")
-	if err := os.WriteFile(path, []byte(fmt.Sprintf(entrypointObserver, prefix)), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(fmt.Sprintf(entrypointObserver, prefix, entrypointProbeSymbol(prefix))), 0600); err != nil {
 		return "", err
 	}
 	return path, nil

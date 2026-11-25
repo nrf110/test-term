@@ -44,7 +44,6 @@ func ownershipObserver(t *testing.T, r *inspectorRun) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.observerPath = path
 	return path
 }
 
@@ -331,5 +330,47 @@ func TestRealBunOwnershipSurvivesPreloadConsoleMocks(t *testing.T) {
 				t.Fatalf("console mock broke selected rerun: %+v", sum)
 			}
 		})
+	}
+}
+
+func TestRealBunOwnershipSurvivesJavaScriptInstrumentation(t *testing.T) {
+	requireBun(t)
+	dir := ownershipProject(t)
+	writeBunFiles(t, dir, map[string]string{
+		"bunfig.toml": "[test]\npreload=['./setup.ts']\n",
+		"setup.ts": `import {plugin} from "bun";import {readFileSync} from "node:fs";
+plugin({name:"project-instrumentation",setup(build){
+  build.onLoad({filter:/\.js$/},args=>({loader:"js",contents:
+    "globalThis.instrumented ??= {};\n"+
+    "globalThis.instrumented.files ??= [];\n"+
+    "globalThis.instrumented.files.push(import.meta.path);\n"+
+    readFileSync(args.path,"utf8")}));
+}});`,
+		"helper.js": `import {test,expect} from "bun:test";
+export function define(name){test(name,()=>expect(globalThis.instrumented.files).toContain(import.meta.path));}`,
+		"a.test.js": `import {define} from "./helper";define("first");`,
+		"b.test.js": `import {define} from "./helper";define("second");`,
+	})
+	a := New()
+	s := engine.New()
+	if err := a.Run(runContext(t), dir, adapter.Selection{}, s.Apply); err != nil {
+		t.Fatalf("project instrumentation interrupted reporting: %v", err)
+	}
+	if sum := s.Summary(); sum.Total != 2 || sum.Passed != 2 || sum.Errored != 0 {
+		t.Fatalf("instrumented native results were lost: %+v", sum)
+	}
+	for name, file := range map[string]string{"first": "a.test.js", "second": "b.test.js"} {
+		n := named(t, s, name)
+		if n.ParentID != "bun:"+file || n.Location == nil || n.Location.File != filepath.Join(dir, "helper.js") {
+			t.Fatalf("instrumented helper lost its source or owning file: %+v", n)
+		}
+	}
+	selected := named(t, s, "second")
+	rerun := engine.New()
+	if err := a.Run(runContext(t), dir, adapter.Selection{NodeIDs: []string{selected.ID}}, rerun.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if sum := rerun.Summary(); sum.Total != 1 || sum.Passed != 1 || named(t, rerun, "second").ID != selected.ID {
+		t.Fatalf("instrumentation broke selected rerun identity: %+v", sum)
 	}
 }

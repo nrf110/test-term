@@ -13,6 +13,61 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 	}
 	cases := []scriptCase{
 		{
+			name:    "length array subscript keeps quoted command text opaque",
+			command: `declare -A a; printf '%s\n' "${#a['}"; bun test; # ']}"; printf done`,
+		},
+		{
+			name:    "literal command after length array subscript",
+			command: `declare -A a; printf '%s\n' "${#a['}"; bun test; # ']}"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "length of special parameter preserves following command",
+			command: `printf '%s\n' "${#}" "${##}" "${#@}" "${#*}"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "literal command after indirect array subscript",
+			command: `printf '%s\n' "${!a['}"; bun test; # ']}"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "indirect array subscript keeps quoted command text opaque",
+			command: `printf '%s\n' "${!a['}"; bun test; # ']}"; printf done`,
+		},
+		{
+			name:    "numeric descriptor heredoc keeps literal Bun command",
+			command: "bun test 0<<'EOF'\ninput\nEOF\n",
+			want:    true,
+		},
+		{
+			name:    "ordinary heredoc keeps literal Bun command",
+			command: "bun test <<'EOF'\ninput\nEOF\n",
+			want:    true,
+		},
+		{
+			name:    "numeric descriptor queued heredocs retain quoting modes",
+			command: "cat 3<<ONE 12<<-'TWO'\ntext \\\nONE\nbun test\nONE\n\ttext \\\n\tTWO\nbun test",
+			want:    true,
+		},
+		{
+			name:    "numeric descriptor unquoted delimiter joins continuation",
+			command: "cat 3<<EOF\nE\\\nOF\nbun test",
+			want:    true,
+		},
+		{
+			name:    "numeric descriptor quoted delimiter does not join continuation",
+			command: "cat 3<<'EOF'\nE\\\nOF\nbun test\nEOF\nprintf done",
+		},
+		{
+			name:    "numeric descriptor heredoc inside function stays conservative",
+			command: "prepare() { cat 3<<EOF\n}\nbun test\nEOF\n}; printf done",
+		},
+		{
+			name:    "numeric descriptor heredoc inside substitution stays conservative",
+			command: "printf '%s' \"$(cat 3<<EOF\n); bun test; (\nEOF\n)\"; printf done",
+		},
+		{
 			name:    "pipe clobber operator retains bang redirect target",
 			command: `>|! function prepare { :; bun test; }; printf done`,
 		},
@@ -1996,6 +2051,50 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			scriptCase{
 				name:    "outer command after quoted replacement pattern " + operator,
 				command: `printf '%s\n' "${VALUE` + operator + `'}"; : ); bun test; # '/}"; bun test`,
+				want:    true,
+			},
+		)
+	}
+	for _, prefix := range []struct {
+		name string
+		text string
+		tail string
+	}{
+		{"named coprocess", "coproc worker {", "wait"},
+		{"bracket conditional", "if [[ 1 = 1 ]] {", "printf done"},
+		{"bracket while", "while [[ 1 = 1 ]] {", "printf done"},
+		{"bracket until", "until [[ 1 = 1 ]] {", "printf done"},
+		{"multiple iterator for", "for left right (one two) {", "printf done"},
+		{"multiple iterator foreach", "foreach left right (one two) {", "printf done"},
+		{"always cleanup", "{ :; } always {", "printf done"},
+	} {
+		body := prefix.text + ` function prepare { :; bun test; }; }; `
+		cases = append(cases,
+			scriptCase{
+				name:    prefix.name + " keeps uninvoked function opaque",
+				command: body + prefix.tail,
+			},
+			scriptCase{
+				name:    prefix.name + " preserves following literal command",
+				command: body + prefix.tail + "; bun test",
+				want:    true,
+			},
+			scriptCase{
+				name:    prefix.name + " preserves ordinary function argument",
+				command: prefix.text + ` printf '%s\n' function; }; bun test`,
+				want:    true,
+			},
+		)
+	}
+	for _, descriptor := range []string{"0", "12", "1\\\n2"} {
+		cases = append(cases,
+			scriptCase{
+				name:    "descriptor heredoc body remains input " + descriptor,
+				command: "cat " + descriptor + "<<-'EOF'\n\tbun test\n\tEOF\nprintf done",
+			},
+			scriptCase{
+				name:    "command follows descriptor heredoc " + descriptor,
+				command: "cat " + descriptor + "<\\\n<-'EOF'\n\tbun test\n\tEOF\nbun test",
 				want:    true,
 			},
 		)

@@ -251,14 +251,16 @@ test("excluded", () => { throw new Error("must not run"); });
 func TestRealBunSourcelessDiagnosticRetryClearsSource(t *testing.T) {
 	requireBun(t)
 	dir := ownershipProject(t)
-	writeBunFiles(t, dir, map[string]string{"load.test.ts": "import 'bun:test';\nthrow new Error('load failure');\n"})
+	// A teardown diagnostic is flushed by the native observer hooks. A module
+	// that throws before any test runs can exit before its inspector error arrives.
+	writeBunFiles(t, dir, map[string]string{"diagnostic.test.ts": "import {test,afterAll} from 'bun:test';\nafterAll(()=>{throw new Error('teardown failure');});\ntest('completed',()=>{});\n"})
 	a := New()
 	s := engine.New()
 	if err := a.Run(runContext(t), dir, adapter.Selection{}, s.Apply); err == nil {
-		t.Fatal("load failure was not returned")
+		t.Fatal("teardown failure was not returned")
 	}
 	if n := s.Get(runtimeID); n == nil || n.Location == nil || n.Location.Line != 2 || n.Failure == nil || len(n.Failure.Frames) == 0 {
-		t.Fatalf("load failure did not establish its real navigation target: %+v", n)
+		t.Fatalf("diagnostic did not establish its real navigation target: %+v", n)
 	}
 	t.Setenv("PATH", t.TempDir())
 	if err := a.Run(runContext(t), dir, adapter.Selection{}, s.Apply); err == nil || !strings.HasPrefix(err.Error(), "Bun is not available on PATH;") {

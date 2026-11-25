@@ -185,21 +185,36 @@ func TestReconcileMissingDeclarationsAndFinalRetry(t *testing.T) {
 	if summary := s.Summary(); summary.Total != 0 {
 		t.Fatalf("XML created unproven declarations: %+v", summary)
 	}
-	var rec parserRecorder
-	p = newRunParser("/PROJECT", rec.emit)
-	enterFile(t, p, "/PROJECT/a.test.ts")
-	feed(t, p, time.Now(),
-		`{"method":"TestReporter.found","params":{"id":1,"name":"retry","url":"/PROJECT/a.test.ts","line":2}}`,
-		`{"method":"TestReporter.start","params":{"id":1}}`,
-		`{"method":"LifecycleReporter.error","params":{"message":"earlier attempt"}}`,
-		`{"method":"TestReporter.end","params":{"id":1,"status":"fail"}}`)
-	final := `<testsuites><testsuite name="a.test.ts" file="a.test.ts"><testcase name="retry" file="a.test.ts" line="2" time="0.125"/></testsuite></testsuites>`
-	if err := p.reconcile([]byte(final)); err != nil {
-		t.Fatal(err)
-	}
-	e := rec.last(t, event.TypeNodeFinished, "bun:a.test.ts::test:retry@2#1")
-	if e.Status != event.StatusPass || e.Failure != nil || e.DurationMs != 125 {
-		t.Fatalf("final retry result=%+v", e)
+	for _, sourceKnown := range []bool{false, true} {
+		t.Run(fmt.Sprintf("source-known-%v", sourceKnown), func(t *testing.T) {
+			s := engine.New()
+			p := newRunParser("/PROJECT", s.Apply)
+			enterFile(t, p, "/PROJECT/a.test.ts")
+			url, line := "", 0
+			if sourceKnown {
+				url, line = "/PROJECT/a.test.ts", 2
+			}
+			feed(t, p, time.Now(),
+				fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":1,"name":"retry","url":%q,"line":%d}}`, url, line),
+				`{"method":"TestReporter.start","params":{"id":1}}`,
+				`{"method":"LifecycleReporter.error","params":{"message":"earlier attempt","urls":["/PROJECT/helper.ts"],"lineColumns":[10,1]}}`,
+				`{"method":"TestReporter.end","params":{"id":1,"status":"fail"}}`)
+			id := p.records[1].stableID
+			if loc := p.locs[id]; loc.File != "/PROJECT/helper.ts" || loc.Line != 10 {
+				t.Fatalf("failure did not establish its navigation target: %+v", loc)
+			}
+			final := fmt.Sprintf(`<testsuites><testsuite name="a.test.ts" file="a.test.ts"><testcase name="retry" file="a.test.ts" line="%d" time="0.125"/></testsuite></testsuites>`, line)
+			if err := p.reconcile([]byte(final)); err != nil {
+				t.Fatal(err)
+			}
+			if n := s.Get(id); n.Status != event.StatusPass || n.Failure != nil || n.DurationMs != 125 {
+				t.Fatalf("final retry result=%+v", n)
+			}
+			loc, known := p.locs[id]
+			if known != sourceKnown || sourceKnown && loc != (event.Location{File: url, Line: line}) {
+				t.Fatalf("successful retry retained obsolete failure navigation: %+v known=%v", loc, known)
+			}
+		})
 	}
 }
 

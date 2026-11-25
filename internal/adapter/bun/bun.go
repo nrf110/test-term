@@ -206,8 +206,8 @@ func (scripts *bunPackageScripts) UnmarshalJSON(contents []byte) error {
 			return err
 		}
 		var command string
-		if json.Unmarshal(value, &command) == nil && command != "" {
-			commands[key.(string)] = command
+		if name := key.(string); name != "" && json.Unmarshal(value, &command) == nil && command != "" {
+			commands[name] = command
 		}
 	}
 	if _, err := decoder.Token(); err != nil {
@@ -424,6 +424,11 @@ func normalizeBunPackageNumber(source []byte) ([]byte, int) {
 		return nil, 0
 	}
 	leadingZero := integerEnd-start > 1 && source[start] == '0'
+	if leadingZero && source[start+1] <= '7' && (fractionStart >= 0 || exponent >= 0) {
+		// Native lexing commits to an integer after the initial octal prefix,
+		// even when later digits (078) make its value decimal.
+		return nil, 0
+	}
 	if leadingZero {
 		octal := true
 		for _, c := range source[start:integerEnd] {
@@ -715,10 +720,14 @@ func normalizeBunConfigValues(source string) string {
 	var quote byte
 	var containers []byte
 	triple, comment, value := false, false, false
+	literalBasic := false
 	stringStart := 0
 	for i := 0; i < len(source); {
 		c := source[i]
 		if quote != 0 {
+			if literalBasic && (c == '\\' || c == '"') {
+				replace(i, i+1, "\\"+string(c))
+			}
 			if quote == '"' && c == '\\' {
 				end := i + 1
 				if triple && end < len(source) {
@@ -767,9 +776,12 @@ func normalizeBunConfigValues(source string) string {
 				if end+1 < len(source) && source[end] == 'u' && source[end+1] == '{' {
 					digits := end + 2
 					next, codepoint := digits, rune(0)
-					for next < len(source) && next-digits < 6 {
+					for next < len(source) {
 						digit, ok := shellHexDigit(source[next])
 						if !ok {
+							break
+						}
+						if codepoint > (utf8.MaxRune-rune(digit))/16 {
 							break
 						}
 						codepoint = codepoint*16 + rune(digit)
@@ -788,8 +800,19 @@ func normalizeBunConfigValues(source string) string {
 				if !triple {
 					quote = 0
 				} else if i+2 < len(source) && source[i+1] == quote && source[i+2] == quote {
+					start := i
 					for i+1 < len(source) && source[i+1] == quote {
 						i++
+					}
+					if literalBasic {
+						count := i - start + 1
+						closing := strings.Repeat("'", count-3) + `"""`
+						if count > 5 {
+							// Preserve strict rejection of overlong delimiters.
+							closing = strings.Repeat(`"`, count)
+						}
+						replace(start, i+1, closing)
+						literalBasic = false
 					}
 					quote = 0
 				}
@@ -817,6 +840,21 @@ func normalizeBunConfigValues(source string) string {
 				i += 2
 			}
 			stringStart = i + 1
+			if triple && stringStart < len(source) && (source[stringStart] == '\n' || source[stringStart] == '\r') {
+				// Bun retains the first newline; strict TOML trims it. Literal
+				// strings need basic delimiters to spell that newline explicitly,
+				// while their original backslashes and quotes stay literal.
+				if quote == '\'' {
+					replace(i-2, i+1, `"""`)
+					literalBasic = true
+				}
+				newline := `\n`
+				if source[stringStart] == '\r' {
+					newline = `\r`
+				}
+				replace(stringStart, stringStart+1, newline)
+				i++
+			}
 		case '=':
 			value = true
 		case '[', '{':
@@ -841,10 +879,13 @@ func normalizeBunConfigValues(source string) string {
 				token := source[i:end]
 				unsigned := strings.TrimPrefix(strings.TrimPrefix(token, "+"), "-")
 				dot := strings.IndexByte(unsigned, '.')
-				if dot == 0 || dot > 0 && (dot+1 == len(unsigned) || unsigned[dot+1] == 'e' || unsigned[dot+1] == 'E') {
-					// The native JSON number helper validates decimal digits,
-					// separators and exponents before filling a missing side of
-					// the decimal point. Other TOML scalars stay untouched.
+				integerExtension := len(unsigned) > 1 && unsigned[0] == '0' &&
+					(unsigned[1] >= '0' && unsigned[1] <= '9' ||
+						strings.ContainsRune("XOB", rune(unsigned[1])) ||
+						token[0] == '+' || token[0] == '-')
+				if integerExtension || dot == 0 || dot > 0 && (dot+1 == len(unsigned) || unsigned[dot+1] == 'e' || unsigned[dot+1] == 'E') {
+					// Validate native integer spellings and incomplete decimal
+					// points before passing ordinary scalars to strict TOML.
 					number := []byte(strings.TrimPrefix(token, "+"))
 					if normalized, width := normalizeBunPackageNumber(number); width == len(number) && width > 0 {
 						replace(i, end, string(normalized))
@@ -1186,8 +1227,7 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 
 // Bun reports canonical entrypoints, even for file symlinks. Validate cached
 // runnable aliases before use, and recover missing test-suffixed aliases lazily.
-// Ordinary selections never require another filesystem walk.
-func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []string) error {
+func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []string, aliasDir string) error {
 	var missing map[string]bool
 	for i, file := range files {
 		a.mu.RLock()
@@ -1284,6 +1324,48 @@ func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []s
 				files[i] = alias
 			}
 		}
+	}
+	for i, file := range files {
+		if !missing[file] {
+			continue
+		}
+		extension := filepath.Ext(file)
+		lowerExtension := strings.ToLower(extension)
+		if extension == lowerExtension ||
+			!runtimeTestFileRe.MatchString(strings.TrimSuffix(filepath.Base(file), extension)+lowerExtension) {
+			continue
+		}
+		// Only recover an ordinary source already observed by this adapter.
+		// A stale alias target must not manufacture a new runnable entrypoint.
+		a.mu.RLock()
+		known := false
+		for _, source := range a.files {
+			if source == file {
+				known = true
+				break
+			}
+		}
+		a.mu.RUnlock()
+		if !known {
+			continue
+		}
+		info, err := os.Lstat(file)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if target, err := canonicalPath(file); err != nil || target != file {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		alias := filepath.Join(aliasDir, fmt.Sprintf("selected-%d.test%s", i, lowerExtension))
+		if err := os.Symlink(file, alias); err != nil {
+			return fmt.Errorf("create Bun selected-file alias: %w", err)
+		}
+		// Bun resolves symlink imports against the source. Do not retain this
+		// per-run path in entrypoints: its owner removes aliasDir after Run.
+		files[i] = alias
 	}
 	return nil
 }

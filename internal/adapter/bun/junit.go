@@ -362,6 +362,13 @@ func (p *runParser) reconcile(data []byte) error {
 		if c.preserve || (active == nil && finished && previous.Status == c.status) {
 			continue
 		}
+		if !c.record.superseded {
+			if c.record.location != nil {
+				p.locs[id] = *c.record.location
+			} else {
+				delete(p.locs, id)
+			}
+		}
 		var failure *event.Failure
 		if c.status.Failing() {
 			p.failed = true
