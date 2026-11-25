@@ -106,10 +106,12 @@ operators inside opaque command scopes conservatively provide no script evidence
 Arithmetic expansions, including zsh `$[...]`, keep subscripts opaque and distinguish
 shifts from heredocs. Function bodies stay opaque, including keyword-only definitions
 after pipelines/background commands, multi-character leading redirections, zsh short
-conditionals (including bracket conditions and later `else` branches), multi-iterator
-short `for`/`foreach` headers, named `coproc`/`repeat` prefixes, `always` cleanup blocks,
-parenthesized `case` arms, multiple zsh names, and negation, `time`, grouping, or zsh
-modifiers. `command -v`/`-V` operands remain ordinary query arguments.
+conditionals (including negated bracket conditions and later `else` branches),
+multi-iterator short `for`/`foreach` headers, arithmetic short loops, named `coproc`
+commands, `repeat` prefixes, `always` cleanup blocks, parenthesized `case` arms,
+multiple zsh names, and negation, `time`, grouping, or zsh modifiers.
+`command -v`/`-V` operands remain ordinary query arguments. Conditional `[[ ... ]]`
+operands remain opaque across their internal `&&` and `||` operators.
 Empty array assignments, completed function pipelines, and zsh `&|` disown operators
 preserve following command prefixes. Nested parameter-default braces and quoted
 substring-arithmetic and parameter-length subscripts remain opaque; unsupported compound function bodies
@@ -125,7 +127,9 @@ Quoted SOH/DEL delimiters remain unsupported regardless of quote style.
 Tab-stripped heredocs retain unambiguous continuation boundaries; shell-dependent
 continued terminators provide no script evidence.
 Double-quoted parameter defaults retain their enclosing quote context, including
-zsh's literal apostrophes; Bash parameter-removal and replacement patterns honor their own quoting.
+zsh's literal apostrophes; Bash removal, replacement, and case-conversion patterns
+honor their own quoting. ANSI-C quoted operands inside double-quoted parameter
+expansions are shell-dependent and conservatively provide no script evidence.
 Nested command substitutions have independent quoting.
 ANSI-shaped text inside backtick substitutions cannot hide their closing backtick.
 Executable JSX expressions, constrained and `const` TSX generic arrows (including
@@ -148,8 +152,10 @@ with private or keyword-named members, and ordinary namespace-qualified keyword
 types, preserve callee and module-argument assertions.
 JSX qualified names, self-closing tags,
 and closing tags accept native trivia without exposing literal child text as code.
-Erased generic function types in parameter annotations, interfaces, and generic-call
-arguments are not JSX. Nested JSX children and executable expression containers
+Erased generic function types in parameter annotations, ordinary arrow return
+annotations, interfaces, and generic-call arguments are not JSX. Generic-arrow
+heads use JavaScript identifiers, so hyphenated JSX tag names remain JSX.
+Nested JSX children and executable expression containers
 share one token accumulator rather than copying descendant tokens at every enclosing
 tag or container; failed recognition shares suffix results per lexical goal.
 JSX and template expression containers preserve argument boundaries. Type-argument
@@ -166,6 +172,8 @@ defaulted generic function assertions preserve executable module calls.
 Infix `as`/`satisfies` assertions do not turn runtime comparisons into type arguments.
 ASI after a completed assertion restores `await`/`yield` regexp context without
 terminating unfinished multiline types.
+Defaulted generic async arrows retain their async scope; switch-case colons restore
+the enclosing scope after concise-arrow case expressions.
 Member-decorator expressions and decorated computed-method bodies remain executable
 evidence, while decorated generator bodies retain generator context. Decorator names
 do not become async method modifiers.
@@ -206,19 +214,21 @@ matching Bun's handling of unknown keys. Package manifests accept comments, Unic
 trivia, single-quoted strings, trailing commas, a leading UTF-8 BOM, and native
 hexadecimal/vertical-tab string escapes. Native radix, fractional, and separated
 numeric literals, including trivia after unary minus, normalize to JSON without
-changing their values or script contents. Legacy-octal prefixes cannot continue into
-fractional or exponent forms. The first top-level `scripts` property wins; duplicate
+changing their values or script contents. As in native Bun, the leading manifest
+value is used without requiring JSON EOF. Legacy-octal prefixes cannot continue
+into fractional or exponent forms. The first top-level `scripts` property wins; duplicate
 script names retain their last nonempty string value, matching native Bun. Empty
 script names provide no evidence. Empty and non-string values do not erase earlier
 commands or suppress valid native-test commands in other entries.
 Bun-compatible TOML table reopenings merge distinct fields in source order without
 reparsing or retaining growing document prefixes. A leading BOM and native CR/U+2028/
-U+2029 syntax line separators are accepted without rewriting quoted values. Native
-bare string values (including `inf`/`nan`), escaped slashes, zero-padded braced Unicode
-escapes, and multiline continuation whitespace retain Bun's root semantics.
+U+2029 syntax line separators and semicolon-prefixed comment lines are accepted
+without rewriting quoted values. Native bare string values (including `inf`/`nan`),
+identity escapes, zero-padded braced Unicode escapes, and multiline continuations
+retain Bun's root semantics, including Bun 1.3.5's swapped tab/form-feed escapes.
 Multiline strings preserve their initial newline. Legacy-octal and uppercase-radix
 integers, and fractional values such as `.5` and `1.`, normalize without changing
-their values.
+their native values; wide integers follow native floating-point rounding.
 Duplicate values and scalar/table conflicts remain configuration errors.
 Relative `test.root` values resolve from the physical project directory, including
 projects opened through symlinks;
@@ -233,9 +243,10 @@ generated suite/test IDs. Symlink entrypoints retain their runnable filenames fo
 selected reruns, including explicitly configured files without test suffixes,
 independently of their canonical source locations. Cached aliases are revalidated
 before selection, so removed or retargeted links cannot redirect reruns.
-Ordinary uppercase-extension sources use temporary lowercase-extension symlinks for
-selected reruns when needed by Bun's CLI; their physical source and declaration IDs
-remain unchanged, and the project is not modified.
+Uppercase-extension sources and aliases use temporary lowercase-extension symlinks
+for selected reruns when needed by Bun's CLI, including aliases to extensionless
+sources. Their physical source and declaration IDs remain unchanged, and the project
+is not modified.
 Only regular test files and symlinks to regular files are runnable. FIFOs, sockets,
 and other special files are ignored, including when configured as the file root.
 Project markers must also be regular files or symlinks to them. Special
@@ -272,10 +283,12 @@ Bun's native JUnit report to repair missing terminal events on shutdown paths th
 bypass teardown, when live declarations establish their identities.
 An additional temporary native preload installs the observer after project preloads,
 without rewriting project files or configuration. Auto-continuing debugger probes
-target a nonce-named function rather than a source line, surviving project JavaScript
-instrumentation that inserts or reformats code. They carry ordered control messages
-independently of project console mocks, without printing or filtering user output.
-Observer code is excluded from project coverage.
+target a nonce-named function rather than a source line. The preload compiles the
+observer from a quoted body after project JavaScript transforms, preserving its
+control identifiers through minification as well as inserted or reformatted code.
+Probes carry ordered control messages independently of project console mocks,
+without printing or filtering user output. Observer code remains excluded from
+project coverage.
 Missing reports are accepted for zero-test runs only after both file-local and
 global teardown complete and an inspector flush resumes; premature exits during
 evaluation or hooks are errors.

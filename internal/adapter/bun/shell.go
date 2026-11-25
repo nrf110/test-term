@@ -94,7 +94,7 @@ func runsBunTests(source string) bool {
 			}
 		}
 		if c == '(' {
-			end, ok := shellOpaque(source, i+1, ')')
+			end, ok := shellExpansion(source, i, false)
 			if !ok {
 				return false
 			}
@@ -118,6 +118,17 @@ func runsBunTests(source string) bool {
 		word, end, ok := shellWord(source, i)
 		if !ok {
 			return false
+		}
+		if word == "[[" && shellFunctionKeywordPrefix(words) {
+			// Conditional logical operators combine expressions, not shell
+			// commands. Keep the whole condition in its reserved-word position.
+			end, ok = shellOpaqueScope(source, end, ']', shellConditional, false)
+			if !ok {
+				return false
+			}
+			words = append(words, source[i:end])
+			i = end
+			continue
 		}
 		// Empty-parameter function headers are structural, even after syntax
 		// outside our command-prefix subset (case arms, background jobs, or
@@ -283,6 +294,14 @@ func shellFunctionKeywordPrefix(words []string) bool {
 			}
 			i++ // zsh's repeat count precedes the command.
 		case "for", "foreach":
+			if word == "for" && i+1 < len(words) && strings.HasPrefix(words[i+1], "(") {
+				header := words[i+1]
+				second := shellContinuationEnd(header, 1)
+				if second < len(header) && header[second] == '(' && strings.HasSuffix(header, "))") {
+					i++ // The arithmetic short form has no iterator names.
+					continue
+				}
+			}
 			// zsh's short loops allow multiple iterator names before the
 			// parenthesized word list, without a following do keyword.
 			start := i + 1
@@ -294,18 +313,18 @@ func shellFunctionKeywordPrefix(words []string) bool {
 			}
 			i++
 		case "if", "elif", "while", "until":
-			// zsh's short form accepts either a parenthesized condition or
-			// a [[ ... ]] condition directly before a brace group.
-			if i+1 < len(words) && words[i+1] == "[[" {
-				i += 2
-				for i < len(words) && words[i] != "]]" {
-					i++
+			// zsh's short form accepts a possibly negated parenthesized
+			// or [[ ... ]] condition directly before a brace group.
+			condition := i + 1
+			for condition < len(words) && words[condition] == "!" {
+				condition++
+			}
+			if condition < len(words) {
+				header := words[condition]
+				if strings.HasPrefix(header, "[[") && strings.HasSuffix(header, "]]") ||
+					strings.HasPrefix(header, "(") && strings.HasSuffix(header, ")") {
+					i = condition
 				}
-				if i == len(words) {
-					return false
-				}
-			} else if i+1 < len(words) && strings.HasPrefix(words[i+1], "(") && strings.HasSuffix(words[i+1], ")") {
-				i++
 			}
 		case "}":
 			// Short conditional branches and zsh's always cleanup can
@@ -393,6 +412,7 @@ const (
 	shellParameter
 	shellArithmetic
 	shellFunction
+	shellConditional
 )
 
 func shellTokenEnd(source string, i int) bool {
@@ -483,7 +503,7 @@ func shellParameterPrefix(source string, i int) (int, bool, bool) {
 		}
 		i = shellContinuationEnd(source, end)
 	}
-	return i, i < len(source) && strings.ContainsRune("#%/", rune(source[i])), true
+	return i, i < len(source) && strings.ContainsRune("#%/^,", rune(source[i])), true
 }
 
 // A leading redirection does not consume a compound command's keyword
@@ -580,8 +600,14 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 			i++
 			continue
 		}
-		if quote == 0 && (!doubleQuoted || patternQuotes) && c == '$' {
+		if quote == 0 && c == '$' {
 			if next < len(source) && source[next] == '\'' {
+				if doubleQuoted && !patternQuotes {
+					// Bash's extended_quote, older Bash, and zsh disagree
+					// about ANSI quotes in double-quoted default operands.
+					// Reject that ambiguity rather than exposing its text.
+					return i, false
+				}
 				end, ok := shellANSIQuote(source, next+1, nil)
 				if !ok {
 					return end, false
@@ -604,7 +630,11 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 				continue
 			}
 		}
-		if quote == 0 && c == close {
+		if scope == shellConditional && close == ']' && quote == 0 && c == ']' {
+			if wordBoundary && next < len(source) && source[next] == ']' && shellTokenEnd(source, next+1) {
+				return next + 1, true
+			}
+		} else if quote == 0 && c == close {
 			if scope != shellFunction || wordBoundary && shellTokenEnd(source, i+1) {
 				return i + 1, scope != shellFunction || commandStart
 			}
@@ -639,6 +669,8 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 				nestedScope := shellCommand
 				if scope == shellArithmetic {
 					nestedScope = shellArithmetic
+				} else if scope == shellConditional {
+					nestedScope = shellConditional
 				}
 				nestedClose := byte(')')
 				if c == '[' {

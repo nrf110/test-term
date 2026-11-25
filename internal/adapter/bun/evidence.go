@@ -999,6 +999,9 @@ func identifierPart(c byte) bool {
 // Keep ordinary identifiers as source slices. Only escaped identifiers need
 // decoding, and only Unicode escapes are legal in JavaScript identifiers.
 func evidenceIdentifier(source string, start int) (string, int, bool) {
+	if start >= len(source) || !identifierStart(source[start]) && source[start] != '\\' {
+		return "", start, false
+	}
 	i := start
 	var decoded strings.Builder
 	partStart := start
@@ -1878,7 +1881,11 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 						negativeType = next < len(source) && source[next] >= '0' && source[next] <= '9'
 					}
 					top := instantiations[n-1]
-					if top.braceDepth == len(braces) && top.parenDepth == len(parens) && top.bracketDepth == bracketDepth && !negativeType {
+					// A direct '=' in an async generic head supplies a type
+					// default. It cannot assign to the preceding comparison;
+					// other runtime operators still invalidate the candidate.
+					genericDefault := token.text == "=" && top.async
+					if top.braceDepth == len(braces) && top.parenDepth == len(parens) && top.bracketDepth == bracketDepth && !negativeType && !genericDefault {
 						instantiationInvalid++
 					}
 				}
@@ -1965,7 +1972,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 					canStartRegexp = paren.control
 					statementExpected = paren.control
 					next := skipJSXTrivia(source, i)
-					arrowHead := paren.async && next < len(source) &&
+					arrowHead := !paren.typeSyntax && !paren.control && next < len(source) &&
 						(strings.HasPrefix(source[next:], "=>") || mode.typescript && source[next] == ':' &&
 							!(len(conditionals) > 0 && conditionals[len(conditionals)-1].evidenceConditional == (evidenceConditional{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth})))
 					if paren.functionBody || arrowHead {
@@ -2105,6 +2112,18 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 				if conditional {
 					arrows = arrows[:min(len(arrows), conditionals[len(conditionals)-1].arrowDepth)]
 					conditionals = conditionals[:len(conditionals)-1]
+				} else if !bodyPending && (len(braces) == 0 || braces[len(braces)-1].statement) {
+					// A case-label colon ends its expression, including any
+					// concise arrows. Ternaries retain their owning arrow;
+					// return annotations and nested object/type members do not
+					// end the surrounding runtime expression.
+					for len(arrows) > 0 {
+						top := arrows[len(arrows)-1]
+						if top.braceDepth != len(braces) || top.parenDepth != len(parens) || top.bracketDepth != bracketDepth {
+							break
+						}
+						arrows = arrows[:len(arrows)-1]
+					}
 				}
 				statementExpected = !conditional && (len(braces) == 0 || braces[len(braces)-1].statement)
 			case "]":
@@ -2220,13 +2239,13 @@ func scanEvidenceNumber(source string, i int) int {
 // disambiguates a generic arrow from JSX. Make that decision at the opening
 // syntax, not by searching ahead for a closing tag that may occur in a string.
 func evidenceGenericArrow(source string) bool {
-	name, i := scanJSXName(source, skipJSXTrivia(source, 1))
-	if name == "" {
+	name, i, valid := evidenceIdentifier(source, skipJSXTrivia(source, 1))
+	if !valid || name == "" {
 		return false
 	}
 	if name == "const" {
-		name, i = scanJSXName(source, skipJSXTrivia(source, i))
-		if name == "" {
+		name, i, valid = evidenceIdentifier(source, skipJSXTrivia(source, i))
+		if !valid || name == "" {
 			return false
 		}
 	}
@@ -2234,8 +2253,8 @@ func evidenceGenericArrow(source string) bool {
 	if i < len(source) && source[i] == ',' {
 		return true
 	}
-	constraint, end := scanJSXName(source, i)
-	if constraint != "extends" {
+	constraint, end, valid := evidenceIdentifier(source, i)
+	if !valid || constraint != "extends" {
 		return false
 	}
 	end = skipJSXTrivia(source, end)

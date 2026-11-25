@@ -534,11 +534,65 @@ func TestRealBunUppercaseSourceSelections(t *testing.T) {
 	}
 }
 
+func TestRealBunUppercaseExtensionlessAliasSelections(t *testing.T) {
+	requireBun(t)
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{
+		"package.json":     bunScriptPackage(t, "bun test"),
+		"source/helper.ts": "export {test,expect} from 'bun:test';export const value=42;",
+		"source/entry":     "import {test,expect,value} from './helper';\ntest('uppercase alias first',()=>expect(value).toBe(42));\ntest('uppercase alias second',()=>expect(value+1).toBe(43));\n",
+		"other.test.ts":    "import {test} from 'bun:test';test('unrelated sibling',()=>{});",
+	})
+	if err := os.Symlink(filepath.Join(root, "source", "entry"), filepath.Join(root, "A.TEST.TS")); err != nil {
+		t.Fatal(err)
+	}
+	a := New()
+	ctx := runContext(t)
+	full := engine.New()
+	if err := a.Discover(ctx, root, full.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if roots := full.Snapshot(); len(roots) != 1 || roots[0].Name != "other.test.ts" {
+		t.Fatalf("uppercase alias must remain runtime-only: %+v", roots)
+	}
+	if err := a.Run(ctx, root, adapter.Selection{}, full.Apply); err != nil {
+		t.Fatal(err)
+	}
+	first, second := named(t, full, "uppercase alias first"), named(t, full, "uppercase alias second")
+	source, err := canonicalPath(filepath.Join(root, "source", "entry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary := full.Summary(); summary.Total != 3 || summary.Passed != 3 {
+		t.Fatalf("full native uppercase alias run: %+v", summary)
+	}
+	for _, selection := range []string{first.ID, first.ParentID, first.ID} {
+		selected := engine.New()
+		if err := a.Run(ctx, root, adapter.Selection{NodeIDs: []string{selection}}, selected.Apply); err != nil {
+			t.Fatal(err)
+		}
+		if summary := selected.Summary(); summary.Total != 2 || summary.Passed != 2 || selected.Get(runtimeID) != nil {
+			t.Fatalf("uppercase alias selection %q ran unrelated tests: %+v", selection, summary)
+		}
+		for _, declaration := range []*engine.Node{first, second} {
+			got := named(t, selected, declaration.Name)
+			loc, ok := a.Locate(got.ID)
+			if got.ID != declaration.ID || got.ParentID != declaration.ParentID ||
+				got.Location == nil || declaration.Location == nil || *got.Location != *declaration.Location ||
+				!ok || loc.File != source || loc != *declaration.Location {
+				t.Fatalf("uppercase alias changed source identity: before=%+v after=%+v location=%+v", declaration, got, loc)
+			}
+		}
+	}
+}
+
 func TestRealBunNativeConfigurationForms(t *testing.T) {
 	requireBun(t)
 	for _, tc := range []struct{ name, config, directory string }{
 		{"legacy integer", "[test]\nroot='tests'\ntimeout=010\n", "tests"},
 		{"uppercase integer", "[test]\nroot='tests'\ntimeout=0X10\n", "tests"},
+		{"wide ignored integer", "unused=9223372036854775808\n[test]\nroot='tests'\n", "tests"},
+		{"semicolon comment", "; project config\n[test]\nroot='tests'\n", "tests"},
 		{"padded Unicode", "[test]\nroot=\"tests\\u{0000020}cases\"\n", "tests cases"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

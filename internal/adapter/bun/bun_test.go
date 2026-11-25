@@ -197,6 +197,20 @@ func TestDetectBunPackageJSONExtensions(t *testing.T) {
 		want           bool
 	}{
 		{"trailing commas", `{"scripts":{"test":"bun test",},}`, true},
+		{"leading manifest before another object", `{"scripts":{"test":"bun test"}} {}`, true},
+		{"leading manifest with native extensions before another value", `{'scripts':{'test':'bun test',},} []`, true},
+		{"lookahead object ignores unterminated nested string", `{"scripts":{"test":"bun test"}} {"unused":"`, true},
+		{"lookahead object ignores unterminated nested comment", `{"scripts":{"test":"bun test"}} { /*`, true},
+		{"lookahead array ignores unterminated nested string", `{"scripts":{"test":"bun test"}} ["`, true},
+		{"lookahead unterminated string is invalid", `{"scripts":{"test":"bun test"}} "`, false},
+		{"lookahead unterminated comment is invalid", `{"scripts":{"test":"bun test"}} /*`, false},
+		{"lookahead malformed escape is invalid", `{"scripts":{"test":"bun test"}} "\q"`, false},
+		{"lookahead string ignores following malformed input", `{"scripts":{"test":"bun test"}} "complete" /*`, true},
+		{"lookahead object after comments ignores malformed contents", `{"scripts":{"test":"bun test"}} /* complete */ { "`, true},
+		{"leading nested objects retain separators", `{"unused":[{},{}],"scripts":{"test":"bun test"}} { /*`, true},
+		{"trailing manifest cannot supply scripts", `{} {"scripts":{"test":"bun test"}}`, false},
+		{"trailing manifest cannot override first scripts", `{"scripts":{"test":"vitest"}} {"scripts":{"test":"bun test"}}`, false},
+		{"malformed leading manifest is not completed", `{"scripts":{"test":"bun test"},oops} {}`, false},
 		{"line comments", "{// native tests\n\"scripts\":{\"test\":\"bun test\"}}", true},
 		{"block comments", `{/* native tests */"scripts":{"test":"bun test"}}`, true},
 		{"leading BOM", "\xef\xbb\xbf{\"scripts\":{\"test\":\"bun test\"}}", true},
@@ -577,6 +591,27 @@ func TestBunNativeConfigurationValues(t *testing.T) {
 		{"numeric inline and reopened tables", "test={root=tests,coverageThreshold=.5}\n[test]\ntimeout=1.\n", "tests"},
 		{"native legacy octal timeout", "[test]\nroot=tests\ntimeout=010\n", "tests"},
 		{"native uppercase radix timeout", "[test]\nroot=tests\ntimeout=0X10\n", "tests"},
+		{"wide decimal metadata", "unused=9223372036854775808\n[test]\nroot='tests'\n", "tests"},
+		{"wide negative decimal metadata", "unused=-9223372036854775809\n[test]\nroot='tests'\n", "tests"},
+		{"semicolon project comment", "; project config\n[test]\nroot='tests'\n", "tests"},
+		{"indented semicolon comment", " \t; project [not a table]\n[test]\nroot='tests'\n ; root='wrong'\n", "tests"},
+		{"semicolon after Unicode newline", "; project\u2028[test]\u2029; root='wrong'\u2028root='tests'\n", "tests"},
+		{"semicolon stays inside strings", "[test]\nroot='tests;cases'\n", "tests;cases"},
+		{"identity escape", "[test]\nroot=\"tests\\q\"\n", "testsq"},
+		{"multiline identity escape", "[test]\nroot=\"\"\"tests\\q\"\"\"\n", "testsq"},
+		{"native tab escape is form feed", "[test]\nroot=\"tests\\tmore\"\n", "tests\fmore"},
+		{"native form feed escape is tab", "[test]\nroot=\"tests\\fmore\"\n", "tests\tmore"},
+		{"native vertical tab escape", "[test]\nroot=\"tests\\vmore\"\n", "tests\vmore"},
+		{"identity Unicode escape", "[test]\nroot=\"tests\\λ\"\n", "testsλ"},
+		{"uppercase U is an identity escape", "[test]\nroot=\"tests\\U00000041\"\n", "testsU00000041"},
+		{"fixed Unicode escape", "[test]\nroot=\"tests\\u0041\"\n", "testsA"},
+		{"octal escape", "[test]\nroot=\"tests\\040more\"\n", "tests more"},
+		{"octal escape leaves fourth digit", "[test]\nroot=\"tests\\0407more\"\n", "tests 7more"},
+		{"octal escape stops below 256", "[test]\nroot=\"tests\\400more\"\n", "tests 0more"},
+		{"eight and nine identity escapes", "[test]\nroot=\"tests\\8\\9\"\n", "tests89"},
+		{"literal escape stays literal", "[test]\nroot='tests\\tmore'\n", "tests\\tmore"},
+		{"escaped identity slash stays literal", "[test]\nroot=\"tests\\\\q\"\n", "tests\\q"},
+		{"Unicode tab is not the native tab escape", "[test]\nroot=\"tests\\u0009more\"\n", "tests\tmore"},
 		{"escaped slash", "[test]\nroot=\"tests\\/cases\"\n", "tests/cases"},
 		{"braced Unicode escape", "[test]\nroot=\"tests\\u{20}cases\"\n", "tests cases"},
 		{"multiline braced Unicode escape", "[test]\nroot=\"\"\"tests\\u{20}cases\"\"\"\n", "tests cases"},
@@ -625,6 +660,23 @@ func TestBunNativeConfigurationValues(t *testing.T) {
 				t.Fatalf("native config discovered %+v; want only %q", got, wantFile)
 			}
 		})
+	}
+}
+
+func TestBunWideConfigurationIntegerValues(t *testing.T) {
+	document, err := decodeBunConfig("positive=9223372036854775808\nrounded=9223372036854775809\nnegative=-9223372036854775809\nseparated=9_223_372_036_854_775_808\n[test]\nroot='tests'\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]float64{
+		"positive":  9223372036854775808,
+		"rounded":   9223372036854775808,
+		"negative":  -9223372036854775808,
+		"separated": 9223372036854775808,
+	} {
+		if got, ok := document[key].(float64); !ok || got != want {
+			t.Fatalf("%s = %#v; want native f64 %g", key, document[key], want)
+		}
 	}
 }
 
@@ -735,8 +787,6 @@ func TestBunReopenedConfigurationRetainsErrors(t *testing.T) {
 		"[test]\nroot=0xZZ\n",
 		"[test]\nroot=true\n",
 		"[test]\nroot=42\n",
-		"[test]\nroot=\"bad\\q\"\n",
-		"[test]\nroot=\"\"\"bad\\q\"\"\"\n",
 		"[test]\nroot=tests\ncoverageThreshold=.\n",
 		"[test]\nroot=tests\ncoverageThreshold=1.e\n",
 		"[test]\nroot=tests\ncoverageThreshold=1._0\n",
@@ -752,6 +802,17 @@ func TestBunReopenedConfigurationRetainsErrors(t *testing.T) {
 		"[test]\nroot=tests\ntimeout=01_0\n",
 		"[test]\nroot=tests\ntimeout=078.1\n",
 		"[test]\nroot=tests\ntimeout=078e2\n",
+		"[test]\nroot='tests'; inline comments are not native\n",
+		"[test]; header comment is not native\nroot='tests'\n",
+		"[test]\nroot=tests\nunused=9223372036854775808_\n",
+		"[test]\nroot=tests\nunused=9223372036854775808oops\n",
+		"[test]\nroot=tests\nunused=9223372036854775808__0\n",
+		"[test]\nroot=\"tests\\x2Qmore\"\n",
+		"[test]\nroot=\"\"\"tests\\x20more\"\"\"\n",
+		"[test]\nroot=\"tests\\18more\"\n",
+		"[test]\nroot=\"tests\\128more\"\n",
+		"[test]\nroot=\"tests\\1\"\n",
+		"[test]\nroot=\"tests\\12\"\n",
 		"test={root=tests coverage=false}\n",
 		"test={root=tests,root=other}\n",
 		"[test]\nroot=tests\nbad key=value\n",

@@ -48,7 +48,7 @@ const testFilePattern = `(?:\.test|_test|\.spec|_spec)\.(?:js|jsx|ts|tsx|mjs|cjs
 
 var (
 	testFileRe        = regexp.MustCompile(testFilePattern)
-	runtimeTestFileRe = regexp.MustCompile(`(?i:\.test|_test|\.spec|_spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)$`)
+	runtimeTestFileRe = regexp.MustCompile(`(?i:(?:\.test|_test|\.spec|_spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts))$`)
 	skipDirs          = map[string]bool{
 		"node_modules": true, "vendor": true, "testdata": true,
 		"dist": true, "build": true, "coverage": true,
@@ -217,8 +217,10 @@ func (scripts *bunPackageScripts) UnmarshalJSON(contents []byte) error {
 	return nil
 }
 
-// Normalize Bun's manifest extensions only after strict decoding fails. Compact
-// into the owned buffer until an expanded escape or number needs separate output.
+// Normalize Bun's manifest extensions only after strict decoding fails. Native
+// parsing consumes the leading value and one lookahead token, not the rest of
+// the input. Validate lookahead strings/comments without parsing the contents
+// of a following object or array. Compact into the owned buffer until needed.
 func normalizeBunPackageJSON(contents []byte) []byte {
 	contents = bytes.TrimPrefix(contents, []byte("\xef\xbb\xbf"))
 	out := contents[:0]
@@ -232,11 +234,39 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 		}
 	}
 	comma := -1
+	depth, completed := 0, 0
 	for i := 0; i < len(contents); {
+		if completed > 0 {
+			i = bunPackageTriviaEnd(contents, i)
+			if i < 0 {
+				return nil
+			}
+			if i == len(contents) {
+				return out[:completed]
+			}
+			c := contents[i]
+			number := c >= '0' && c <= '9' ||
+				c == '.' && i+1 < len(contents) && contents[i+1] >= '0' && contents[i+1] <= '9'
+			if c != '"' && c != '\'' && !number {
+				// Punctuation (including an opening container or unary minus)
+				// and identifiers are single lexer tokens. Their subsequent
+				// contents are never parsed after the leading value completes.
+				if c == '\\' || c < ' ' {
+					return nil
+				}
+				return out[:completed]
+			}
+		}
 		if c := contents[i]; c == '-' || c == '.' || c >= '0' && c <= '9' {
 			number, width := normalizeBunPackageNumber(contents[i:])
 			if width == 0 {
 				return nil
+			}
+			if completed > 0 {
+				if !json.Valid(number) {
+					return nil
+				}
+				return out[:completed]
 			}
 			if len(number) > width {
 				grow()
@@ -249,6 +279,7 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 		switch contents[i] {
 		case '"', '\'':
 			quote := contents[i]
+			tokenStart := len(out)
 			out = append(out, '"')
 			i++
 			start := i
@@ -299,6 +330,12 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 			out = append(out, contents[start:i]...)
 			out = append(out, '"')
 			i++
+			if completed > 0 {
+				if !json.Valid(out[tokenStart:]) {
+					return nil
+				}
+				return out[:completed]
+			}
 			comma = -1
 			continue
 		case '/':
@@ -328,6 +365,9 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 			}
 			out = append(out, ' ')
 			continue
+		case '{', '[':
+			depth++
+			comma = -1
 		case ',':
 			comma = len(out)
 		case '}', ']':
@@ -335,6 +375,10 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 				out[comma] = ' '
 			}
 			comma = -1
+			depth--
+			if depth == 0 {
+				completed = len(out) + 1
+			}
 		case ' ', '\t', '\r', '\n', '\v', '\f':
 			out = append(out, ' ')
 			i++
@@ -646,7 +690,11 @@ func decodeBunConfig(source string) (map[string]any, error) {
 			source = normalized.String()
 		}
 	}
-	source = normalizeBunConfigValues(source)
+	var err error
+	source, err = normalizeBunConfigValues(source)
+	if err != nil {
+		return nil, err
+	}
 	var document map[string]any
 	_, originalErr := toml.Decode(source, &document)
 	if originalErr == nil {
@@ -706,7 +754,7 @@ func decodeBunConfig(source string) (map[string]any, error) {
 // Bare identifiers are strings in Bun's TOML dialect. Multiline basic-string
 // continuations remove the escaped newline, not the indentation that follows it.
 // Preserve everything else for the strict decoder, including malformed scalars.
-func normalizeBunConfigValues(source string) string {
+func normalizeBunConfigValues(source string) (string, error) {
 	var out strings.Builder
 	copied := 0
 	replace := func(start, end int, text string) {
@@ -722,6 +770,7 @@ func normalizeBunConfigValues(source string) string {
 	triple, comment, value := false, false, false
 	literalBasic := false
 	stringStart := 0
+	fresh := true
 	for i := 0; i < len(source); {
 		c := source[i]
 		if quote != 0 {
@@ -768,9 +817,12 @@ func normalizeBunConfigValues(source string) string {
 						continue
 					}
 				}
-				if end < len(source) && source[end] == '/' {
-					replace(i, end+1, "/")
-					i = end + 1
+				if triple && end < len(source) && source[end] == 'x' {
+					return "", fmt.Errorf("Bun configuration: hex escape is not allowed in a multiline basic string at byte %d", i)
+				}
+				if text, next := normalizeBunConfigEscape(source, i, triple); next > i {
+					replace(i, next, text)
+					i = next
 					continue
 				}
 				if end+1 < len(source) && source[end] == 'u' && source[end+1] == '{' {
@@ -822,6 +874,7 @@ func normalizeBunConfigValues(source string) string {
 		}
 		if c == '\n' {
 			comment = false
+			fresh = true
 			if len(containers) == 0 {
 				value = false
 			}
@@ -830,9 +883,18 @@ func normalizeBunConfigValues(source string) string {
 			i++
 			continue
 		}
+		lineStart := fresh
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			fresh = false
+		}
 		switch c {
 		case '#':
 			comment = true
+		case ';':
+			if lineStart {
+				replace(i, i+1, "#")
+				comment = true
+			}
 		case '"', '\'':
 			quote, triple, value = c, false, false
 			if i+2 < len(source) && source[i+1] == c && source[i+2] == c {
@@ -873,10 +935,11 @@ func normalizeBunConfigValues(source string) string {
 		default:
 			if value && (c == '.' || c == '+' || c == '-' || c >= '0' && c <= '9') {
 				end := i + 1
-				for end < len(source) && !strings.ContainsRune(" \t\r\n#,]}", rune(source[end])) {
+				for end < len(source) && !strings.ContainsRune(" \t\r\n#;,]}", rune(source[end])) {
 					end++
 				}
 				token := source[i:end]
+				normalized := token
 				unsigned := strings.TrimPrefix(strings.TrimPrefix(token, "+"), "-")
 				dot := strings.IndexByte(unsigned, '.')
 				integerExtension := len(unsigned) > 1 && unsigned[0] == '0' &&
@@ -887,9 +950,30 @@ func normalizeBunConfigValues(source string) string {
 					// Validate native integer spellings and incomplete decimal
 					// points before passing ordinary scalars to strict TOML.
 					number := []byte(strings.TrimPrefix(token, "+"))
-					if normalized, width := normalizeBunPackageNumber(number); width == len(number) && width > 0 {
-						replace(i, end, string(normalized))
+					if numberValue, width := normalizeBunPackageNumber(number); width == len(number) && width > 0 {
+						normalized = string(numberValue)
 					}
+				}
+				// Native numeric values are f64, not bounded TOML int64.
+				// Validate wide integers before spelling them as floats.
+				if len(normalized) >= 19 && !strings.ContainsAny(normalized, ".eE") {
+					number := []byte(strings.TrimPrefix(normalized, "+"))
+					if integer, width := normalizeBunPackageNumber(number); width == len(number) && width > 0 {
+						if _, err := strconv.ParseInt(string(integer), 10, 64); errors.Is(err, strconv.ErrRange) {
+							value, err := strconv.ParseFloat(string(integer), 64)
+							if err == nil || errors.Is(err, strconv.ErrRange) {
+								normalized = strconv.FormatFloat(value, 'e', -1, 64)
+								if normalized == "+Inf" {
+									normalized = "+inf"
+								} else if normalized == "-Inf" {
+									normalized = "-inf"
+								}
+							}
+						}
+					}
+				}
+				if normalized != token {
+					replace(i, end, normalized)
 				}
 				i = end
 				value = false
@@ -921,10 +1005,75 @@ func normalizeBunConfigValues(source string) string {
 		i++
 	}
 	if out.Cap() == 0 {
-		return source
+		return source, nil
 	}
 	out.WriteString(source[copied:])
-	return out.String()
+	return out.String(), nil
+}
+
+// Bun's basic strings use its native lexer escapes, including the swapped
+// tab/form-feed mapping and JavaScript identity, hex and legacy octal escapes.
+// Leave malformed sequences untouched so the strict decoder rejects them.
+func normalizeBunConfigEscape(source string, start int, multiline bool) (string, int) {
+	i := start + 1
+	if i >= len(source) {
+		return "", 0
+	}
+	c := source[i]
+	switch c {
+	case 'f':
+		return `\t`, i + 1
+	case 't':
+		return `\f`, i + 1
+	case 'v':
+		return `\u000B`, i + 1
+	case 'x':
+		if multiline || i+2 >= len(source) {
+			return "", 0
+		}
+		if _, ok := shellHexDigit(source[i+1]); !ok {
+			return "", 0
+		}
+		if _, ok := shellHexDigit(source[i+2]); !ok {
+			return "", 0
+		}
+		return `\u00` + source[i+1:i+3], i + 3
+	case '0', '1', '2', '3', '4', '5', '6', '7':
+		value := int(c - '0')
+		end := i + 1
+		if end >= len(source) || source[end] == '"' {
+			if value == 0 {
+				return `\u0000`, end
+			}
+			return "", 0
+		}
+		if source[end] >= '0' && source[end] <= '7' {
+			value = value*8 + int(source[end]-'0')
+			end++
+			if end >= len(source) || source[end] == '"' {
+				return "", 0
+			}
+			if source[end] >= '0' && source[end] <= '7' {
+				if next := value*8 + int(source[end]-'0'); next < 256 {
+					value = next
+					end++
+				}
+			} else if source[end] == '8' || source[end] == '9' {
+				return "", 0
+			}
+		} else if source[end] == '8' || source[end] == '9' {
+			return "", 0
+		}
+		return fmt.Sprintf(`\u%04X`, value), end
+	case 'b', 'n', 'r', '"', '\\', 'u', '\r', '\n':
+		return "", 0
+	default:
+		r, width := utf8.DecodeRuneInString(source[i:])
+		if r == '\u2028' || r == '\u2029' {
+			return "", 0
+		}
+		return source[i : i+width], i + width
+	}
 }
 
 // Track strings, comments and bracket nesting without interpreting TOML values.
@@ -983,7 +1132,7 @@ func scanBunConfig(source string, separator func(int, int), header func(int)) {
 			i++
 			continue
 		}
-		if c == '#' {
+		if c == '#' || c == ';' && fresh {
 			comment = true
 		} else if c == '"' || c == '\'' {
 			quote, triple, fresh = c, false, false
@@ -1254,7 +1403,7 @@ func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []s
 		}
 	}
 	if len(missing) == 0 {
-		return nil
+		return a.normalizeEntrypointExtensions(ctx, files, aliasDir)
 	}
 	root, err := absolutePath(root)
 	if err != nil {
@@ -1325,22 +1474,28 @@ func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []s
 			}
 		}
 	}
+	return a.normalizeEntrypointExtensions(ctx, files, aliasDir)
+}
+
+// Preserve the loader extension of a runnable alias even when its canonical
+// source is extensionless. Positional Bun arguments require lowercase loaders.
+func (a *Adapter) normalizeEntrypointExtensions(ctx context.Context, files []string, aliasDir string) error {
 	for i, file := range files {
-		if !missing[file] {
-			continue
-		}
 		extension := filepath.Ext(file)
 		lowerExtension := strings.ToLower(extension)
-		if extension == lowerExtension ||
-			!runtimeTestFileRe.MatchString(strings.TrimSuffix(filepath.Base(file), extension)+lowerExtension) {
+		if extension == lowerExtension || !runtimeTestFileRe.MatchString(filepath.Base(file)) {
 			continue
 		}
-		// Only recover an ordinary source already observed by this adapter.
-		// A stale alias target must not manufacture a new runnable entrypoint.
+		source, err := canonicalPath(file)
+		if err != nil {
+			continue
+		}
+		// Only recover a source already observed by this adapter. In
+		// particular, a stale alias cannot select its replacement target.
 		a.mu.RLock()
 		known := false
-		for _, source := range a.files {
-			if source == file {
+		for _, observed := range a.files {
+			if observed == source {
 				known = true
 				break
 			}
@@ -1349,18 +1504,15 @@ func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []s
 		if !known {
 			continue
 		}
-		info, err := os.Lstat(file)
+		info, err := os.Lstat(source)
 		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if target, err := canonicalPath(file); err != nil || target != file {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		alias := filepath.Join(aliasDir, fmt.Sprintf("selected-%d.test%s", i, lowerExtension))
-		if err := os.Symlink(file, alias); err != nil {
+		if err := os.Symlink(source, alias); err != nil {
 			return fmt.Errorf("create Bun selected-file alias: %w", err)
 		}
 		// Bun resolves symlink imports against the source. Do not retain this

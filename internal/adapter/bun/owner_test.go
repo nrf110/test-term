@@ -374,3 +374,40 @@ export function define(name){test(name,()=>expect(globalThis.instrumented.files)
 		t.Fatalf("instrumentation broke selected rerun identity: %+v", sum)
 	}
 }
+
+func TestRealBunOwnershipSurvivesProjectMinification(t *testing.T) {
+	requireBun(t)
+	dir := ownershipProject(t)
+	writeBunFiles(t, dir, map[string]string{
+		"bunfig.toml": "[test]\npreload=['./setup.ts']\n",
+		"setup.ts": `import {plugin} from "bun";
+plugin({name:"project-minification",setup(build){
+  build.onLoad({filter:/\.js$/},async args=>{
+    const result=await Bun.build({entrypoints:[args.path],target:"bun",minify:true,write:false});
+    if(!result.success)throw new AggregateError(result.logs,"project minification failed");
+    return {loader:"js",contents:await result.outputs[0].text()};
+  });
+}});`,
+		"minified.test.js": `import {test,expect} from "bun:test";
+test("minified native test",()=>expect(2+2).toBe(4));`,
+	})
+	a := New()
+	s := engine.New()
+	if err := a.Run(runContext(t), dir, adapter.Selection{}, s.Apply); err != nil {
+		t.Fatalf("project minification interrupted reporting: %v", err)
+	}
+	if sum := s.Summary(); sum.Total != 1 || sum.Passed != 1 || sum.Errored != 0 {
+		t.Fatalf("minified native result was lost: %+v", sum)
+	}
+	n := named(t, s, "minified native test")
+	if n.ParentID != "bun:minified.test.js" || n.Location == nil || n.Location.File != filepath.Join(dir, "minified.test.js") {
+		t.Fatalf("minified native test lost its ownership or source: %+v", n)
+	}
+	rerun := engine.New()
+	if err := a.Run(runContext(t), dir, adapter.Selection{NodeIDs: []string{n.ID}}, rerun.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if sum := rerun.Summary(); sum.Total != 1 || sum.Passed != 1 || named(t, rerun, n.Name).ID != n.ID {
+		t.Fatalf("minification changed selected rerun identity: %+v", sum)
+	}
+}

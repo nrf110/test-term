@@ -13,6 +13,98 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 	}
 	cases := []scriptCase{
 		{
+			name:    "conditional logical operator preserves following command",
+			command: `[[ ready && function ]]; bun test`,
+			want:    true,
+		},
+		{
+			name:    "conditional logical operator cannot expose command operand",
+			command: `[[ ready && bun test ]]; printf done`,
+		},
+		{
+			name:    "nested conditional grouping preserves following command",
+			command: `[[ ( ready || function ) && ! missing ]]; bun test`,
+			want:    true,
+		},
+		{
+			name:    "quoted conditional terminator remains an operand",
+			command: `[[ ready && ']]; bun test; #' ]]; printf done`,
+		},
+		{
+			name:    "quoted conditional operand preserves following command",
+			command: `[[ ready && ']]; bun test; #' ]]; bun test`,
+			want:    true,
+		},
+		{
+			name:    "conditional parameter operand retains its own terminator",
+			command: `[[ ready && ${VALUE:-']] ; bun test; #'} ]]; printf done`,
+		},
+		{
+			name:    "conditional parameter operand preserves following command",
+			command: `[[ ready && ${VALUE:-']] ; bun test; #'} ]]; bun test`,
+			want:    true,
+		},
+		{
+			name:    "conditional arithmetic operand retains its own terminator",
+			command: `[[ ready && $((VALUES[']] ; bun test; #'])) ]]; printf done`,
+		},
+		{
+			name:    "conditional arithmetic operand preserves following command",
+			command: `[[ ready && $((VALUES[']] ; bun test; #'])) ]]; bun test`,
+			want:    true,
+		},
+		{
+			name:    "unclosed conditional rejects apparent command",
+			command: `[[ ready && function; bun test`,
+		},
+		{
+			name:    "unclosed conditional quote rejects apparent command",
+			command: `[[ ready && ']]; bun test`,
+		},
+		{
+			name:    "unterminated conditional rejects earlier command",
+			command: `bun test; [[ ready || missing`,
+		},
+		{
+			name:    "double quoted parameter ANSI ambiguity remains opaque",
+			command: `printf '%s\n' "${VALUE:-$'example\'}"; bun test; # text'}"; printf done`,
+		},
+		{
+			name:    "double quoted parameter ANSI ambiguity rejects later command",
+			command: `printf '%s\n' "${VALUE:-$'example\'}"; bun test; # text'}"; bun test`,
+		},
+		{
+			name:    "literal dollar before parameter apostrophe stays compatible",
+			command: `printf '%s\n' "${VALUE:-price $5 isn't fixed}"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "ordinary double quoted ANSI spelling remains literal",
+			command: `printf '%s\n' "$'example"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "unquoted parameter ANSI operand keeps command text opaque",
+			command: `printf '%s\n' ${VALUE:-$'example\'}; bun test; # text'}; printf done`,
+		},
+		{
+			name:    "unquoted parameter ANSI operand preserves following command",
+			command: `printf '%s\n' ${VALUE:-$'example\'}; bun test; # text'}; bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested quoted parameter ANSI ambiguity remains opaque",
+			command: `printf '%s\n' "${VALUE:-${OTHER:-$'example\'}"; bun test; # text'}}"; bun test`,
+		},
+		{
+			name:    "continued dollar parameter ANSI ambiguity remains opaque",
+			command: "printf '%s\\n' \"${VALUE:-$\\\n'example\\'}\"; bun test; # text'}\"; printf done",
+		},
+		{
+			name:    "unterminated quoted parameter ANSI operand remains opaque",
+			command: `printf '%s\n' "${VALUE:-$'example}"; bun test`,
+		},
+		{
 			name:    "length array subscript keeps quoted command text opaque",
 			command: `declare -A a; printf '%s\n' "${#a['}"; bun test; # ']}"; printf done`,
 		},
@@ -2029,6 +2121,23 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			},
 		)
 	}
+	for _, operator := range []string{"^", "^^", ",", ",,"} {
+		cases = append(cases,
+			scriptCase{
+				name:    "quoted case conversion pattern " + operator,
+				command: `x=value; printf '%s\n' "${x` + operator + `'}"; : ); bun test; # '}"; printf done`,
+			},
+			scriptCase{
+				name:    "outer command after quoted case conversion pattern " + operator,
+				command: `x=value; printf '%s\n' "${x` + operator + `'}"; : ); bun test; # '}"; bun test`,
+				want:    true,
+			},
+			scriptCase{
+				name:    "unclosed case conversion pattern " + operator,
+				command: `printf '%s\n' "${VALUE` + operator + `'pattern}"; bun test`,
+			},
+		)
+	}
 	for _, option := range []string{"-v", "-V", "-pv", "-pV"} {
 		cases = append(cases,
 			scriptCase{
@@ -2064,6 +2173,15 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 		{"bracket conditional", "if [[ 1 = 1 ]] {", "printf done"},
 		{"bracket while", "while [[ 1 = 1 ]] {", "printf done"},
 		{"bracket until", "until [[ 1 = 1 ]] {", "printf done"},
+		{"logical bracket conditional", "if [[ ready && ready ]] {", "printf done"},
+		{"logical bracket disjunction", "if [[ ready || ready ]] {", "printf done"},
+		{"negated bracket conditional", "if ! [[ -e missing ]] {", "printf done"},
+		{"negated bracket while", "while ! [[ -e missing ]] {", "printf done"},
+		{"negated bracket until", "until ! [[ -e missing ]] {", "printf done"},
+		{"negated parenthesized conditional", "if ! (false) {", "printf done"},
+		{"arithmetic short for", "for ((i=0; i<1; i++)) {", "printf done"},
+		{"arithmetic short for nested expressions", "for ((i=0; i<(1+1); i++)) {", "printf done"},
+		{"continued arithmetic short for", "for (\\\n(i=0; i<1; i++)) {", "printf done"},
 		{"multiple iterator for", "for left right (one two) {", "printf done"},
 		{"multiple iterator foreach", "foreach left right (one two) {", "printf done"},
 		{"always cleanup", "{ :; } always {", "printf done"},

@@ -1612,6 +1612,56 @@ func TestDetectBunEvidenceReadonlyAndReexports(t *testing.T) {
 	}
 }
 
+func TestDetectBunEvidenceArrowScopeBoundaries(t *testing.T) {
+	cases := []struct {
+		name   string
+		source string
+		ext    string
+		want   bool
+	}{
+		{"nonasync generic return annotation", `const f=():<T>()=>T=>null!;const {test}=require("bun:test");test("typed arrow",()=>{});const close="</T>";`, ".tsx", true},
+		{"nonasync generic return annotation keeps regexp opaque", `const f=():<T>()=>T=>null!; /require("bun:test")/.test("");const close="</T>";`, ".tsx", false},
+		{"nonasync generic return annotation keeps JSX opaque", `const f=():<T>()=>T=>null!;const view=<T>require("bun:test")</T>;`, ".tsx", false},
+		{"nonasync generic return annotation keeps JSX expression", `const f=():<T>()=>T=>null!;const view=<T>{require("bun:test")}</T>;`, ".tsx", true},
+		{"nonasync annotated arrow retains ordinary scope", `const f=():<T>()=>T=>()=>{const await=8;return await/require("bun:test");};const close="</T>";`, ".tsx", true},
+		{"defaulted async generic concise arrow", `const f=async <T=unknown>()=>await /require("bun:test")/.test("");`, ".ts", false},
+		{"defaulted async generic block arrow", `const f=async <T=unknown>()=>{await /require("bun:test")/.test("");};`, ".ts", false},
+		{"defaulted async generic annotated arrow", `const f=async <T=unknown>():Promise<boolean>=>await /require("bun:test")/.test("");`, ".ts", false},
+		{"defaulted async generic actual load", `const f=async <T=unknown>()=>await require("bun:test");`, ".ts", true},
+		{"defaulted async generic nested ordinary scope", `const f=async <T=unknown>()=>()=>{const await=8;return await/require("bun:test");};`, ".ts", true},
+		{"defaulted TSX constrained async generic", `const f=async <T extends unknown=unknown>()=>await /require("bun:test")/.test("");const close="</T>";`, ".tsx", false},
+		{"async comparison retains runtime operator", `const async=8;const value=async < 1+1 > /require("bun:test")/.test("");`, ".ts", false},
+		{"case colon restores enclosing async scope", `async function f(){switch(0){case ()=>0: await /require("bun:test")/.test("");}}`, ".cjs", false},
+		{"case colon restores enclosing generator scope", `function* f(){switch(0){case ()=>0: yield /require("bun:test")/.test("");}}`, ".cjs", false},
+		{"case colon restores enclosing ordinary scope", `function f(){const await=8;switch(0){case async()=>0: await/require("bun:test");}}`, ".cjs", true},
+		{"case colon retains actual await load", `async function f(){switch(0){case ()=>0: await require("bun:test");}}`, ".cjs", true},
+		{"case colon closes nested concise arrows", `async function f(){switch(0){case ()=>()=>0: await /require("bun:test")/.test("");}}`, ".cjs", false},
+		{"case conditional colon retains runtime arrow scope", `async function f(flag){switch(0){case ()=>flag?0:await/require("bun:test")/2: break;}}`, ".cjs", true},
+		{"case object colon retains runtime arrow scope", `async function f(){switch(0){case ()=>({value:await/require("bun:test")}): break;}}`, ".cjs", true},
+		{"case typed arrow colon retains runtime scope", `async function f(){switch(0){case ():number=>await/require("bun:test"): break;}}`, ".ts", true},
+		{"case typed arrow ends before enclosing await", `async function f(){switch(0){case ():number=>0: await /require("bun:test")/.test("");}}`, ".ts", false},
+		{"hyphenated JSX extends text", `const view=<foo-bar extends hidden>require("bun:test")</foo-bar>;`, ".tsx", false},
+		{"hyphenated JSX extends expression", `const view=<foo-bar extends hidden>{require("bun:test")}</foo-bar>;`, ".tsx", true},
+		{"namespaced JSX extends text", `const view=<foo:bar extends hidden>require("bun:test")</foo:bar>;`, ".tsx", false},
+		{"member JSX extends text", `const view=<Foo.Bar extends hidden>require("bun:test")</Foo.Bar>;`, ".tsx", false},
+		{"escaped generic parameter keeps native TSX disambiguation", `const f=<\u0054 extends unknown>()=>require("bun:test");const close="</T>";`, ".tsx", true},
+		{"const generic parameter keeps native TSX disambiguation", `const f=<const T extends unknown>()=>require("bun:test");const close="</T>";`, ".tsx", true},
+		{"commented generic parameter keeps regexp opaque", `const f=<T /*constraint*/ extends unknown>()=>/require("bun:test")/.test("");const close="</T>";`, ".tsx", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":       `{}`,
+				"case.test" + tc.ext: tc.source,
+			})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDetectBunLongTSXFunctionTypes(t *testing.T) {
 	head := strings.Repeat("<T>()=>", 10000)
 	cases := []struct {

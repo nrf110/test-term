@@ -2,6 +2,7 @@ package bun
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,11 +14,12 @@ import (
 // Debugger probes and declarations share the ordered inspector socket, without
 // calling project-controlled console methods or writing control data to stdout.
 // Native hooks bracket execution with acknowledged inspector flush barriers.
-// Symbolic probes follow the nonce-named function when project plugins move
-// or reformat the preload, rather than depending on a fixed source line.
+// Compile the observer from a string after project plugins transform its preload:
+// minifiers must not rename the symbolic probe function or its parameter.
 const entrypointProbeID = 1
 
-const entrypointObserver = `(() => {
+const entrypointObserver = `
+  "use strict";
   const emit = function %[2]s(message) {
     return message;
   };
@@ -92,7 +94,7 @@ const entrypointObserver = `(() => {
     return evaluation;
   };
   report();
-})()`
+`
 
 func entrypointProbeSymbol(prefix string) string {
 	// Prefixes are internal ASCII identifiers with one trailing colon.
@@ -107,7 +109,10 @@ func writeEntrypointObserver(dir, prefix string) (string, error) {
 		return "", err
 	}
 	path := filepath.Join(observerDir, "observer.js")
-	if err := os.WriteFile(path, []byte(fmt.Sprintf(entrypointObserver, prefix, entrypointProbeSymbol(prefix))), 0600); err != nil {
+	sourceURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+	source := fmt.Sprintf(entrypointObserver, prefix, entrypointProbeSymbol(prefix)) + "\n//# sourceURL=" + sourceURL
+	contents := fmt.Sprintf("new Function(%q)();\n", source)
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
 		return "", err
 	}
 	return path, nil
