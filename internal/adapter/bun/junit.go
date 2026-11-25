@@ -775,18 +775,19 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 }
 
 type junitCoupling struct {
-	parser      *runParser
-	groups      []junitCouplingGroup
-	ancestry    map[*testRecord]junitLineage
-	constraints map[*testRecord]int8
-	targets     map[junitLineageKey]int
-	paths       *junitPathConstraints
-	active      map[string]*execution
-	preserve    map[*testRecord]bool
-	nodes       []junitCouplingNode
-	states      map[junitCouplingState]int
-	failed      map[int]bool
-	proved      map[junitRecordChoice]bool
+	parser       *runParser
+	groups       []junitCouplingGroup
+	ancestry     map[*testRecord]junitLineage
+	constraints  map[*testRecord]int8
+	targets      map[junitLineageKey]int
+	paths        *junitPathConstraints
+	active       map[string]*execution
+	preserve     map[*testRecord]bool
+	nodes        []junitCouplingNode
+	states       map[junitCouplingState]int
+	failed       map[int]bool
+	targetProofs map[junitLineageTarget]bool
+	proved       map[junitRecordChoice]bool
 }
 
 // Memoize equivalent declaration subtrees, not protocol IDs or expanded edges.
@@ -807,6 +808,11 @@ type junitCouplingState struct {
 	row      junitOutcomeKey
 	targeted bool
 	target   int
+}
+
+type junitLineageTarget struct {
+	lineage junitLineageKey
+	target  int
 }
 
 func (s *junitCoupling) buildMemoTree() {
@@ -873,6 +879,40 @@ func (s *junitCoupling) allows(choice junitRecordChoice) bool {
 	if s.proved[choice] {
 		return true
 	}
+	if !choice.row.omitted {
+		// Prove the concrete lineage without selecting an individual child.
+		// These root queries share fixed completed/executed constraints and no
+		// other target bindings. Endpoint records retain concrete identity,
+		// including overlapping 64-scope windows; names alone are not a key.
+		// A failed outcome query is narrower and cannot disprove this target:
+		// another child may have a different status, detail, or omission.
+		target := junitLineageTarget{s.ancestry[choice.record].key(), choice.row.path}
+		possible, known := s.targetProofs[target]
+		if !known {
+			s.targets[target.lineage] = target.target
+			witness, err := s.find(nil)
+			delete(s.targets, target.lineage)
+			possible = err == nil
+			if s.targetProofs == nil {
+				s.targetProofs = make(map[junitLineageTarget]bool)
+			}
+			s.targetProofs[target] = possible
+			if possible {
+				s.remember(witness)
+			}
+		}
+		if !possible {
+			return false
+		}
+		if s.proved[choice] {
+			return true
+		}
+	}
+	// Selected-child keys contain that child's identity all the way to the
+	// root. Keep them only for this search, not once per sibling for the run.
+	states, failed := s.states, s.failed
+	s.states, s.failed = make(map[junitCouplingState]int), make(map[int]bool)
+	defer func() { s.states, s.failed = states, failed }()
 	witness, err := s.find(&choice)
 	if err != nil {
 		return false

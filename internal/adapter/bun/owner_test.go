@@ -1,6 +1,7 @@
 package bun
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,16 +19,45 @@ func enterFile(t *testing.T, p *runParser, file string) {
 	}
 }
 
+func ownershipControl(t *testing.T, p *runParser, value string) string {
+	t.Helper()
+	control, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := json.Marshal(map[string]any{
+		"method": "Debugger.didSampleProbe",
+		"params": map[string]any{"sample": map[string]any{
+			"probeId": entrypointProbeID,
+			"payload": map[string]any{"type": "string", "value": p.ownerPrefix + string(control)},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(message)
+}
+
+func ownershipObserver(t *testing.T, r *inspectorRun) string {
+	t.Helper()
+	path, err := writeEntrypointObserver(t.TempDir(), r.parser.ownerPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.observerPath = path
+	return path
+}
+
 func TestParserNativeOwnershipSurvivesDelayedSources(t *testing.T) {
 	s := engine.New()
 	p := newRunParser("/PROJECT", s.Apply)
 	p.ownerPrefix = "OWNER:"
 	feed(t, p, time.Unix(100, 0),
-		`{"method":"Console.messageAdded","params":{"message":{"text":"OWNER:\"/PROJECT/a.test.ts\""}}}`,
+		ownershipControl(t, p, "/PROJECT/a.test.ts"),
 		`{"method":"TestReporter.found","params":{"id":1,"name":"helper","line":2,"scriptId":"late"}}`,
 		`{"method":"TestReporter.start","params":{"id":1}}`,
 		`{"method":"TestReporter.end","params":{"id":1,"status":"pass"}}`,
-		`{"method":"Console.messageAdded","params":{"message":{"text":"OWNER:\"/PROJECT/b.test.ts\""}}}`,
+		ownershipControl(t, p, "/PROJECT/b.test.ts"),
 		`{"method":"TestReporter.found","params":{"id":2,"name":"helper","line":2,"url":"/PROJECT/support.test.ts"}}`,
 		`{"method":"TestReporter.end","params":{"id":2,"status":"fail"}}`,
 		`{"method":"Debugger.scriptParsed","params":{"scriptId":"late","url":"/PROJECT/support.ts"}}`)
@@ -53,38 +83,6 @@ func TestParserDoesNotGuessOwnershipFromSource(t *testing.T) {
 	feed(t, p, time.Now(), `{"method":"TestReporter.found","params":{"id":1,"name":"helper","url":"/PROJECT/support.test.ts","line":2}}`)
 	if !p.unresolved() || len(rec.events) != 0 {
 		t.Fatal("declaration source was guessed to be a runnable entrypoint")
-	}
-}
-
-func TestOwnershipControlRecordsPreserveOrdinaryOutput(t *testing.T) {
-	const prefix = "__tt_bun_owner_nonce:"
-	text := "progress:" + prefix + `"/project/a.test.ts"` + "\ndone\npartial __tt_bun_"
-	for split := 0; split <= len(text); split++ {
-		var stdout, stderr strings.Builder
-		p := newRunParser("/PROJECT", func(event.Event) {})
-		p.ownerPrefix = prefix
-		r := inspectorRun{parser: p, emit: func(e event.Event) {
-			if e.Stream == event.StreamStdout {
-				stdout.WriteString(e.Text)
-			} else {
-				stderr.WriteString(e.Text)
-			}
-		}}
-		r.output(event.StreamStdout, text[:split])
-		r.output(event.StreamStdout, text[split:])
-		r.output(event.StreamStderr, "stderr "+prefix)
-		r.flushOutput()
-		if stdout.String() != "progress:done\npartial __tt_bun_" || stderr.String() != "stderr "+prefix {
-			t.Fatalf("split %d changed user output: stdout=%q stderr=%q", split, stdout.String(), stderr.String())
-		}
-	}
-	var output strings.Builder
-	p := newRunParser("/PROJECT", func(event.Event) {})
-	p.ownerPrefix = prefix
-	r := inspectorRun{parser: p, emit: func(e event.Event) { output.WriteString(e.Text) }}
-	r.output(event.StreamStdout, "unterminated progress")
-	if output.String() != "unterminated progress" {
-		t.Fatal("ordinary partial-line output was deferred")
 	}
 }
 
@@ -280,6 +278,57 @@ test("double",()=>expect(double(2)).toBe(4));
 			}
 			if n := named(t, s, "double"); n.Status != event.StatusPass || n.Failure != nil {
 				t.Fatalf("coverage handling overwrote completed test: %+v", n)
+			}
+		})
+	}
+}
+
+func TestRealBunOwnershipSurvivesPreloadConsoleMocks(t *testing.T) {
+	requireBun(t)
+	for name, setup := range map[string]string{
+		"debug":   `console.debug=()=>{};`,
+		"methods": `for(const key of Object.keys(console)){if(typeof console[key]==="function")console[key]=()=>{};}`,
+		"object":  `globalThis.console=new Proxy({}, {get:()=>()=>{}});`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := ownershipProject(t)
+			writeBunFiles(t, dir, map[string]string{
+				"bunfig.toml": "[test]\npreload=['./setup.ts']\n",
+				"setup.ts":    setup,
+				"helper.ts":   `import {test,expect} from "bun:test";export function define(name){test(name,()=>expect(2+2).toBe(4));}`,
+				"a.test.ts":   `import {define} from "./helper";define("first");`,
+				"b.test.ts":   `import {define} from "./helper";define("second");process.stdout.write("ordinary partial output");`,
+			})
+			a := New()
+			s := engine.New()
+			var output strings.Builder
+			if err := a.Run(runContext(t), dir, adapter.Selection{}, func(e event.Event) {
+				s.Apply(e)
+				if e.Type == event.TypeOutput && e.Stream == event.StreamStdout {
+					output.WriteString(e.Text)
+				}
+			}); err != nil {
+				t.Fatalf("console mock interrupted native execution: %v", err)
+			}
+			if sum := s.Summary(); sum.Total != 2 || sum.Passed != 2 || sum.Errored != 0 {
+				t.Fatalf("console mock lost native results: %+v", sum)
+			}
+			for test, file := range map[string]string{"first": "a.test.ts", "second": "b.test.ts"} {
+				n := named(t, s, test)
+				if n.ParentID != "bun:"+file || n.Location == nil || n.Location.File != filepath.Join(dir, "helper.ts") {
+					t.Fatalf("console mock changed entrypoint/source ownership: %+v", n)
+				}
+			}
+			if !strings.Contains(output.String(), "ordinary partial output") || strings.Contains(output.String(), "__tt_bun_owner_") {
+				t.Fatalf("observer changed user output: %q", output.String())
+			}
+			selected := named(t, s, "second")
+			rerun := engine.New()
+			if err := a.Run(runContext(t), dir, adapter.Selection{NodeIDs: []string{selected.ID}}, rerun.Apply); err != nil {
+				t.Fatal(err)
+			}
+			if sum := rerun.Summary(); sum.Total != 1 || sum.Passed != 1 || named(t, rerun, "second").ID != selected.ID {
+				t.Fatalf("console mock broke selected rerun: %+v", sum)
 			}
 		})
 	}

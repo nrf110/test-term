@@ -3,6 +3,7 @@ package bun
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -378,5 +379,42 @@ func TestReconcileEarlierRepeatCannotOverwriteLatestLiveResult(t *testing.T) {
 	}
 	if p.terminal[p.records[1].resultID()].Status != event.StatusFail {
 		t.Fatal("earlier repeat was not independently reconciled")
+	}
+}
+
+func TestParserInterruptedEarlierRepeatPreservesLatestResult(t *testing.T) {
+	for _, cleanup := range []event.Status{event.StatusSkip, event.StatusError} {
+		for _, latest := range []event.Status{event.StatusPass, event.StatusFail} {
+			t.Run(string(cleanup)+"/"+string(latest), func(t *testing.T) {
+				s := engine.New()
+				var rec parserRecorder
+				p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); s.Apply(e) })
+				now := time.Unix(100, 0)
+				enterFile(t, p, "/PROJECT/repeat.test.ts")
+				feed(t, p, now,
+					`{"method":"TestReporter.found","params":{"id":1,"name":"same","line":2,"url":"/PROJECT/repeat.test.ts"}}`,
+					`{"method":"TestReporter.start","params":{"id":1}}`)
+				enterFile(t, p, "/PROJECT/repeat.test.ts")
+				feed(t, p, now,
+					`{"method":"TestReporter.found","params":{"id":2,"name":"same","line":2,"url":"/PROJECT/repeat.test.ts"}}`,
+					`{"method":"TestReporter.start","params":{"id":2}}`)
+				if latest == event.StatusFail {
+					feed(t, p, now, `{"method":"LifecycleReporter.error","params":{"name":"Error","message":"latest failure"}}`)
+				}
+				feed(t, p, now.Add(125*time.Millisecond), fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":2,"status":%q}}`, latest))
+				before := *named(t, s, "same")
+				count := len(rec.events)
+				p.finish(cleanup, "transport interrupted")
+				after := named(t, s, "same")
+				if after.Status != latest || after.DurationMs != 125 || !reflect.DeepEqual(after.Failure, before.Failure) || p.running() {
+					t.Fatalf("earlier active repeat replaced latest completion: before=%+v after=%+v", before, after)
+				}
+				for _, e := range rec.events[count:] {
+					if e.Type == event.TypeNodeFinished {
+						t.Fatalf("earlier active repeat emitted stale cleanup: %+v", e)
+					}
+				}
+			})
+		}
 	}
 }

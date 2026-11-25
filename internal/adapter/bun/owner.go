@@ -1,18 +1,25 @@
 package bun
 
 import (
-	"strings"
-
-	"github.com/nrf110/test-term/internal/event"
+	"fmt"
+	"os"
+	"path/filepath"
 )
 
 // The additional native preload runs after project preloads and before test files.
 // Bun calls the JSC loader for every entrypoint, even when all imports are cached
 // or extensionless paths bypass plugin dispatch. Observe before evaluation.
-// Console metadata and declarations share the ordered inspector socket.
+// Debugger probes and declarations share the ordered inspector socket, without
+// calling project-controlled console methods or writing control data to stdout.
 // Native hooks bracket execution with acknowledged inspector flush barriers.
+// entrypointProbeLine is the zero-based executable line inside emit.
+const entrypointProbeLine = 2
+const entrypointProbeID = 1
+
 const entrypointObserver = `(() => {
-  const emit = console.debug.bind(console);
+  function emit(message) {
+    return message;
+  }
   const stringify = JSON.stringify;
   const prefix = %q;
   const pending = new Map();
@@ -86,46 +93,16 @@ const entrypointObserver = `(() => {
   report();
 })()`
 
-// console.debug also writes stdout. Hide only our nonce-prefixed control records;
-// all ordinary bytes remain live, including partial lines and prefix fragments.
-func (r *inspectorRun) output(stream event.Stream, text string) {
-	prefix := r.parser.ownerPrefix
-	if stream != event.StreamStdout || prefix == "" {
-		r.emit(event.Output("", stream, text))
-		return
+func writeEntrypointObserver(dir, prefix string) (string, error) {
+	// Bun excludes node_modules from native coverage even when test files are
+	// included, so adapter instrumentation cannot change coverage thresholds.
+	observerDir := filepath.Join(dir, "node_modules", "tt-bun-observer")
+	if err := os.MkdirAll(observerDir, 0700); err != nil {
+		return "", err
 	}
-	r.stdout += text
-	for r.stdout != "" {
-		if index := strings.Index(r.stdout, prefix); index >= 0 {
-			if index > 0 {
-				r.emit(event.Output("", stream, r.stdout[:index]))
-				r.stdout = r.stdout[index:]
-			}
-			end := strings.IndexByte(r.stdout, '\n')
-			if end < 0 {
-				return
-			}
-			r.stdout = r.stdout[end+1:]
-			continue
-		}
-		keep := 0
-		for length := 1; length < len(prefix) && length <= len(r.stdout); length++ {
-			if strings.HasSuffix(r.stdout, prefix[:length]) {
-				keep = length
-			}
-		}
-		end := len(r.stdout) - keep
-		if end > 0 {
-			r.emit(event.Output("", stream, r.stdout[:end]))
-		}
-		r.stdout = r.stdout[end:]
-		return
+	path := filepath.Join(observerDir, "observer.js")
+	if err := os.WriteFile(path, []byte(fmt.Sprintf(entrypointObserver, prefix)), 0600); err != nil {
+		return "", err
 	}
-}
-
-func (r *inspectorRun) flushOutput() {
-	if r.stdout != "" && !strings.HasPrefix(r.stdout, r.parser.ownerPrefix) {
-		r.emit(event.Output("", event.StreamStdout, r.stdout))
-	}
-	r.stdout = ""
+	return path, nil
 }

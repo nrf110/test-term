@@ -13,6 +13,88 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 	}
 	cases := []scriptCase{
 		{
+			name:    "pipe clobber operator retains bang redirect target",
+			command: `>|! function prepare { :; bun test; }; printf done`,
+		},
+		{
+			name:    "literal command after bang redirected function",
+			command: `>|! function prepare { :; bun test; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "zsh foreach keeps keyword function body opaque",
+			command: `foreach mode (native) function prepare { :; bun test; }; end; printf 'DONE\n'`,
+		},
+		{
+			name:    "literal command after zsh foreach function",
+			command: "foreach mode (native) function prepare { :; bun test; }; end\nbun test",
+			want:    true,
+		},
+		{
+			name:    "foreach preserves ordinary function argument",
+			command: "foreach mode (native) printf '%s\\n' function; end\nbun test",
+			want:    true,
+		},
+		{
+			name:    "later zsh short conditional branch keeps function body opaque",
+			command: `if (false) { :; } else { function prepare { :; bun test; }; }; printf 'DONE\n'`,
+		},
+		{
+			name:    "literal command after later short conditional function",
+			command: "if (false) { :; } else { function prepare { :; bun test; }; }\nbun test",
+			want:    true,
+		},
+		{
+			name:    "later short conditional preserves ordinary function argument",
+			command: "if (false) { :; } else { printf '%s\\n' function; }\nbun test",
+			want:    true,
+		},
+		{
+			name:    "later short elif branch keeps function body opaque",
+			command: `if (false) { :; } elif (true) { function prepare { :; bun test; }; }; printf done`,
+		},
+		{
+			name:    "literal command after later short elif function",
+			command: "if (false) { :; } elif (true) { function prepare { :; bun test; }; }\nbun test",
+			want:    true,
+		},
+		{
+			name:    "quoted substring arithmetic keeps array subscript text opaque",
+			command: `unset VALUE; printf '%s\n' "${VALUE:arr['}"; bun test; # ']}"; printf 'AFTER\n'`,
+		},
+		{
+			name:    "literal command after quoted substring arithmetic",
+			command: `unset VALUE; printf '%s\n' "${VALUE:arr['}"; bun test; # ']}"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "quoted parameter array subscript keeps command text opaque",
+			command: `printf '%s\n' "${VALUES['}"; bun test; # ']}"; printf done`,
+		},
+		{
+			name:    "literal command after quoted parameter array subscript",
+			command: `printf '%s\n' "${VALUES['}"; bun test; # ']}"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "substring length arithmetic keeps nested array text opaque",
+			command: `printf '%s\n' "${VALUE:0:INDICES[arr['}"; bun test; # ']]}"; printf done`,
+		},
+		{
+			name:    "literal command after substring length arithmetic",
+			command: `printf '%s\n' "${VALUE:0:INDICES[arr['}"; bun test; # ']]}"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "unterminated arithmetic subscript rejects apparent command",
+			command: `printf '%s\n' "${VALUE:arr['}"; bun test; # ]}"; bun test`,
+		},
+		{
+			name:    "simple arithmetic substring preserves following command",
+			command: `printf '%s\n' "${VALUE:1:2}"; bun test`,
+			want:    true,
+		},
+		{
 			name:    "zsh short for keeps keyword function body opaque",
 			command: `for mode (native) function prepare { :; bun test; }; printf 'DONE\n'`,
 		},
@@ -1806,7 +1888,7 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			command: "<input bun test",
 		},
 	}
-	for _, operator := range []string{">>&", ">>|"} {
+	for _, operator := range []string{">>&", ">>|", ">!", ">>!", ">&!", ">>&!"} {
 		cases = append(cases,
 			scriptCase{
 				name:    "multichar redirect keeps keyword function opaque " + operator,
@@ -1825,6 +1907,15 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			scriptCase{
 				name:    "multichar redirected function preserves earlier pipeline evidence " + operator,
 				command: "bun test | " + operator + " /dev/null function prepare { :; }\nprintf done",
+				want:    true,
+			},
+			scriptCase{
+				name:    "multichar redirect preserves compound substitution rejection " + operator,
+				command: "for mode (native) :\nprintf '%s\\n' $(" + operator + ` /dev/null case x in x) printf SAFE;; y) :; bun test;; esac); printf 'AFTER\n'`,
+			},
+			scriptCase{
+				name:    "literal command after ordinary multichar redirected substitution " + operator,
+				command: `printf '%s\n' "$(` + operator + ` /dev/null printf SAFE)"; bun test`,
 				want:    true,
 			},
 		)

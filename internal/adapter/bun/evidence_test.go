@@ -1426,6 +1426,30 @@ func TestDetectBunEvidenceSourceBoundaries(t *testing.T) {
 		{"real delete operator remains runtime", `const holder={value:0};const value=(require < delete holder.value,1 > ("bun:test"));`, ".ts", false},
 		{"in after assertion does not erase runtime callee", `(require as unknown in {})("bun:test");`, ".ts", false},
 		{"instanceof after assertion does not erase runtime callee", `(require as unknown instanceof Object)("bun:test");`, ".ts", false},
+		{"TSX generic function type before quoted closing tag", `type X=<T>()=>T;const tests=require("bun:test");tests.test("native generic type",()=>{});const close="</T>";`, ".tsx", true},
+		{"TSX generic function annotation before quoted closing tag", `let identity:<T>()=>T;require("bun:test");const close="</T>";`, ".tsx", true},
+		{"TSX generic function field before quoted closing tag", `class X{identity:<T>()=>T;}require("bun:test");const close="</T>";`, ".tsx", true},
+		{"TSX generic function return type before quoted closing tag", `function identity():<T>()=>T{return null!;}require("bun:test");const close="</T>";`, ".tsx", true},
+		{"TSX generic function type preserves later regexp", `type X=<T>()=>T;/require("bun:test")/.test("");const close="</T>";`, ".tsx", false},
+		{"TSX erased type does not hide runtime JSX text", `type X=<T>()=>T;const view=<T>require("bun:test")</T>;`, ".tsx", false},
+		{"TSX erased type does not hide runtime JSX expression", `type X=<T>()=>T;const view=<T>{require("bun:test")}</T>;`, ".tsx", true},
+		{"TSX typed initializer remains runtime JSX text", `const view:unknown=<T>require("bun:test")</T>;`, ".tsx", false},
+		{"TSX typed initializer retains JSX expression", `const view:unknown=<T>{require("bun:test")}</T>;`, ".tsx", true},
+		{"mapped template literal key", "const {test}=require<{[P in `foo${string}`]:unknown}>(\"bun:test\");test(\"mapped template\",()=>{});", ".ts", true},
+		{"mapped template key in assertion", "(require as {[P in `foo${string}`]:unknown})(\"bun:test\");", ".tsx", true},
+		{"mapped template key remapping", "require<{[P in `foo${string}` as `bar${P}`]:unknown}>(\"bun:test\");", ".ts", true},
+		{"mapped template key retains runtime module suffix", "require(\"bun:test\" as {[P in `foo${string}`]:unknown}+\"other\");", ".ts", false},
+		{"runtime in template is not a mapped key", "const value=(require < \"key\" in `foo${String(0)}`,1 > (\"bun:test\"));", ".ts", false},
+		{"tagged template is not an erased type", "const value=(require < tag`foo`,1 > (\"bun:test\"));", ".ts", false},
+		{"qualified keyword template remains a runtime tag", "const result=(require < holder.in`foo`,1 > (\"bun:test\"));", ".ts", false},
+		{"nested runtime greater than is not generic", `const result=(require < (1 > 0),1 > ("bun:test"));console.log("NESTED_COMPARISON",result);`, ".ts", false},
+		{"runtime greater than in tuple candidate", `const result=(require < [1 > 0],1 > ("bun:test"));`, ".tsx", false},
+		{"runtime greater than in object candidate", `const result=(require < {value:1 > 0},1 > ("bun:test"));`, ".ts", false},
+		{"nested comparisons preserve following native call", `const result=(require < (1 > 0),1 > ("ordinary"));require("bun:test");`, ".ts", true},
+		{"nested greater than keeps import extra argument", `import("bun:test",left < (1 > 0),1 > (0));`, ".ts", false},
+		{"nested generic in grouped type", `require<(Array<string>)>("bun:test");`, ".ts", true},
+		{"nested generic in tuple type", `require<[Array<string>]>("bun:test");`, ".tsx", true},
+		{"nested generic in object type", `require<{value:Array<string>}>("bun:test");`, ".ts", true},
 	}
 	for _, keyword := range []string{"in", "instanceof", "as", "satisfies", "delete"} {
 		for _, assertion := range []string{"as", "satisfies"} {
@@ -1437,6 +1461,14 @@ func TestDetectBunEvidenceSourceBoundaries(t *testing.T) {
 				"qualified " + keyword + " query " + assertion + " module",
 				`const holder={` + keyword + `:"bun:test"};require("bun:test" ` + assertion + ` typeof holder.` + keyword + `);`,
 				".ts", true,
+			}, evidenceCase{
+				"qualified " + keyword + " type " + assertion + " callee",
+				`import type * as Native from "./types";const {test}=(require ` + assertion + ` Native.` + keyword + `)("bun:test");test("qualified keyword",()=>{});`,
+				".ts", true,
+			}, evidenceCase{
+				"qualified " + keyword + " type " + assertion + " module",
+				`import type * as Native from "./types";require("bun:test" ` + assertion + ` Native.` + keyword + `);`,
+				".tsx", true,
 			})
 		}
 		cases = append(cases, evidenceCase{
@@ -1447,6 +1479,14 @@ func TestDetectBunEvidenceSourceBoundaries(t *testing.T) {
 			"qualified " + keyword + " query retains runtime suffix",
 			`const holder={` + keyword + `:"bun:test"};require("bun:test" as typeof holder.` + keyword + `+"other");`,
 			".ts", false,
+		}, evidenceCase{
+			"qualified " + keyword + " type generic",
+			`import type * as Native from "./types";require<Native.` + keyword + `>("bun:test");`,
+			".ts", true,
+		}, evidenceCase{
+			"qualified " + keyword + " type retains runtime suffix",
+			`import type * as Native from "./types";(require as Native.` + keyword + `+1)("bun:test");`,
+			".ts", false,
 		})
 	}
 	for _, tc := range cases {
@@ -1454,6 +1494,7 @@ func TestDetectBunEvidenceSourceBoundaries(t *testing.T) {
 			root := t.TempDir()
 			writeBunFiles(t, root, map[string]string{
 				"package.json":       `{}`,
+				"types.ts":           `type T=unknown;export type {T as in,T as instanceof,T as as,T as satisfies,T as delete};`,
 				"case.test" + tc.ext: tc.source,
 			})
 			if _, got := New().Detect(root); got != tc.want {
@@ -1558,6 +1599,59 @@ func BenchmarkBunComparisonEvidence(b *testing.B) {
 			for range b.N {
 				if !importsBunTests(source, "case.test.ts") {
 					b.Fatal("native import was not detected")
+				}
+			}
+		})
+	}
+}
+
+func TestBunNestedJSXEvidenceBoundaries(t *testing.T) {
+	cases := []struct {
+		name   string
+		source string
+		want   bool
+	}{
+		{"descendant expression", `const view=<outer><inner>{require("bun:test")}</inner></outer>;`, true},
+		{"descendant attribute", `const view=<outer><inner value={require("bun:test")}/></outer>;`, true},
+		{"opaque descendant text", `const view=<outer><inner>require("bun:test")</inner></outer>;`, false},
+		{"descendant comma options", `import("bun:test",<outer><inner>{1,2}</inner><leaf value={3,4}/></outer>);`, true},
+		{"descendant comma extra argument", `import("bun:test",<outer><inner>{1,2}</inner></outer>,{});`, false},
+		{"separate expressions cannot join a callee", `const view=<outer><inner>{require}</inner><leaf>{("bun:test")}</leaf></outer>;`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := importsBunTests(tc.source, "case.test.tsx"); got != tc.want {
+				t.Fatalf("module evidence = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBunJSXEvidenceRollback(t *testing.T) {
+	// A failed parent must not retain the expressions of a successful child,
+	// including when the same failed suffix is recognized again.
+	mode := evidenceMode{jsx: true, typescript: true, jsxFailures: make(map[evidenceJSXFailure]struct{})}
+	prefix := []evidenceToken{{kind: 'i', text: "prefix"}}
+	source := `<outer><inner>{require("bun:test")}</inner></wrong>`
+	for attempt := range 2 {
+		tokens, consumed, ok := scanJSXEvidence(source, mode, prefix)
+		if ok || consumed != 0 || len(tokens) != 1 || tokens[0] != prefix[0] {
+			t.Fatalf("attempt %d: failed JSX retained tentative expressions: %v, %d, %v", attempt, tokens, consumed, ok)
+		}
+	}
+}
+
+func BenchmarkBunNestedJSXEvidence(b *testing.B) {
+	for _, depth := range []int{8, 32, 64} {
+		b.Run(strconv.Itoa(depth), func(b *testing.B) {
+			source := `const view=` + strings.Repeat("<a>", depth) +
+				`{` + strings.Repeat("0,", depth) + `require("bun:test")}` + strings.Repeat("</a>", depth) + `;`
+			b.ReportAllocs()
+			b.SetBytes(int64(len(source)))
+			b.ResetTimer()
+			for range b.N {
+				if !importsBunTests(source, "case.test.tsx") {
+					b.Fatal("descendant native require was not detected")
 				}
 			}
 		})

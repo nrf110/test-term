@@ -327,7 +327,7 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 			if token.kind == 't' && evidenceRuntimeTypeTag(tokens, i) {
 				invalid++
 			}
-			if token.kind == 'i' && !token.property && !evidenceTypeQueryMember(tokens, i) {
+			if token.kind == 'i' && !token.property && !evidenceQualifiedTypeMember(tokens, i) {
 				mappedKey := token.text == "in" && len(stack) >= 2 && stack[len(stack)-1].text == "[" && stack[len(stack)-2].text == "{"
 				if token.text == "extends" && len(stack) > 0 {
 					stack[len(stack)-1].conditional = true
@@ -379,6 +379,9 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 				}
 			}
 			if len(stack) == 0 || stack[len(stack)-1].text != open {
+				if open == "<" {
+					invalid++ // a runtime '>' inside a real delimiter
+				}
 				continue
 			}
 			d := stack[len(stack)-1]
@@ -458,7 +461,7 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 	for i := len(tokens) - 1; i >= 0; i-- {
 		token := tokens[i]
 		next := i + 1
-		allowed := token.kind == 'i' && (evidenceTypeQueryMember(tokens, i) ||
+		allowed := token.kind == 'i' && (evidenceQualifiedTypeMember(tokens, i) ||
 			token.text != "as" && token.text != "satisfies" && token.text != "instanceof" && token.text != "in" && token.text != "delete") ||
 			token.kind == 's' || token.kind == 'n'
 		if token.kind == 't' && token.template > 0 && !evidenceRuntimeTypeTag(tokens, i) {
@@ -495,7 +498,7 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 		if allowed {
 			suffixes[i] = max(next, suffixes[next])
 		}
-		if token.kind == 'i' && !evidenceTypeQueryMember(tokens, i) && (token.text == "as" || token.text == "satisfies") {
+		if token.kind == 'i' && !evidenceQualifiedTypeMember(tokens, i) && (token.text == "as" || token.text == "satisfies") {
 			types.assertions[i] = suffixes[i+1]
 			// Adjacent erased assertions share the same terminal boundary.
 			// Type queries can themselves mention require, so walking every
@@ -648,8 +651,11 @@ func evidenceRuntimeTypeTag(tokens []evidenceToken, i int) bool {
 	}
 	previous := tokens[i-1]
 	if previous.kind == 'i' {
+		if evidenceQualifiedTypeMember(tokens, i-1) {
+			return true // a keyword property is still a runtime tag
+		}
 		switch previous.text {
-		case "as", "satisfies", "keyof", "readonly", "extends", "infer", "is":
+		case "as", "satisfies", "keyof", "readonly", "extends", "infer", "is", "in":
 			return false
 		}
 		return true
@@ -717,6 +723,12 @@ func evidenceRuntimeTypeOperand(tokens []evidenceToken, i int, memberEnds *[]int
 func evidenceTypeQueryMember(tokens []evidenceToken, i int) bool {
 	return tokens[i].typeQuery && i > 0 &&
 		(tokens[i-1].text == "." || tokens[i-1].text == "?." || tokens[i-1].text == "#")
+}
+
+// Namespace-qualified types accept IdentifierName segments, including keywords,
+// without requiring a typeof query. Optional/private access remains query-only.
+func evidenceQualifiedTypeMember(tokens []evidenceToken, i int) bool {
+	return i > 0 && tokens[i-1].text == "." || evidenceTypeQueryMember(tokens, i)
 }
 
 // A private access is runtime syntax unless its receiver belongs to a typeof
@@ -1309,20 +1321,29 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 				statementExpected = true
 			}
 		}
-		if mode.jsx && c == '<' && canStartRegexp && !(mode.typescript && evidenceGenericArrow(source[i:])) {
+		bodyIndex := len(functionBodies) - 1
+		bodyPending := bodyIndex >= 0 && functionBodies[bodyIndex].braceDepth == len(braces) &&
+			functionBodies[bodyIndex].parenDepth == len(parens) && functionBodies[bodyIndex].bracketDepth == bracketDepth &&
+			functionBodies[bodyIndex].angleDepth == typeAngles
+		typeSyntax := mode.typescript && (typeAngles > 0 || typeAssertion || typeAlias.stage == 't' || variable.stage == 't' ||
+			bodyPending && functionBodies[bodyIndex].returnType ||
+			len(parens) > 0 && parens[len(parens)-1].typeSyntax ||
+			len(braces) > 0 && (braces[len(braces)-1].typeSyntax || braces[len(braces)-1].fieldType))
+		if mode.jsx && c == '<' && canStartRegexp && !typeSyntax && !(mode.typescript && evidenceGenericArrow(source[i:])) {
 			if mode.jsxFailures == nil {
 				mode.jsxFailures = make(map[evidenceJSXFailure]struct{})
 			}
-			if expressions, consumed, ok := scanJSXEvidence(source[i:], evidenceCurrentMode(mode, braces, parens, arrows)); ok {
-				tokens = append(tokens, evidenceToken{kind: 'x'})
-				tokens = append(tokens, expressions...)
-				tokens = append(tokens, evidenceToken{kind: 'x'})
+			start := len(tokens)
+			tokens = append(tokens, evidenceToken{kind: 'x'})
+			if expressions, consumed, ok := scanJSXEvidence(source[i:], evidenceCurrentMode(mode, braces, parens, arrows), tokens); ok {
+				tokens = append(expressions, evidenceToken{kind: 'x'})
 				i += consumed
 				canStartRegexp = false
 				statementExpected = false
 				lineBefore = false
 				continue
 			}
+			tokens = tokens[:start]
 		}
 		start := i
 		token := evidenceToken{kind: 'p', lineBefore: lineBefore, operand: canStartRegexp}
@@ -1660,14 +1681,6 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool) ([]e
 					classes = classes[:n-1] // property named class, not a class body
 				}
 			}
-			bodyIndex := len(functionBodies) - 1
-			bodyPending := bodyIndex >= 0 && functionBodies[bodyIndex].braceDepth == len(braces) &&
-				functionBodies[bodyIndex].parenDepth == len(parens) && functionBodies[bodyIndex].bracketDepth == bracketDepth &&
-				functionBodies[bodyIndex].angleDepth == typeAngles
-			typeSyntax := mode.typescript && (typeAngles > 0 || typeAssertion || typeAlias.stage == 't' || variable.stage == 't' ||
-				bodyPending && functionBodies[bodyIndex].returnType ||
-				len(parens) > 0 && parens[len(parens)-1].typeSyntax ||
-				len(braces) > 0 && (braces[len(braces)-1].typeSyntax || braces[len(braces)-1].fieldType))
 			if typeAssertion && assertionAngles == 0 && token.text != "<" && token.text != "." && token.text != "&" && token.text != "|" {
 				typeAssertion = false
 			}
@@ -2161,13 +2174,15 @@ func evidenceGenericArrow(source string) bool {
 // opaque. In particular, an opening <T> alone may be TypeScript type syntax.
 // Only expression-container tokens escape this recognizer; tag names, text,
 // and quoted attributes cannot become module-loading evidence.
-func scanJSXEvidence(source string, mode evidenceMode) (tokens []evidenceToken, consumed int, ok bool) {
+func scanJSXEvidence(source string, mode evidenceMode, accumulated []evidenceToken) (tokens []evidenceToken, consumed int, ok bool) {
+	tokens = accumulated
 	key := evidenceJSXFailure{remaining: len(source), async: mode.scope.async, generator: mode.scope.generator}
 	if _, failed := mode.jsxFailures[key]; failed {
-		return nil, 0, false
+		return accumulated, 0, false
 	}
 	defer func() {
 		if !ok {
+			tokens = accumulated // discard all tentative descendant expressions
 			mode.jsxFailures[key] = struct{}{}
 		}
 	}()
@@ -2278,11 +2293,11 @@ func scanJSXEvidence(source string, mode evidenceMode) (tokens []evidenceToken, 
 				}
 				return nil, 0, false
 			}
-			nested, consumed, ok := scanJSXEvidence(source[i:], mode)
+			nested, consumed, ok := scanJSXEvidence(source[i:], mode, tokens)
 			if !ok {
 				return nil, 0, false
 			}
-			tokens = append(tokens, nested...)
+			tokens = nested // share one accumulator through all enclosing elements
 			i += consumed
 		default:
 			i++

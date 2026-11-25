@@ -105,12 +105,13 @@ operators inside opaque command scopes conservatively provide no script evidence
 Arithmetic expansions, including zsh `$[...]`, keep subscripts opaque and distinguish
 shifts from heredocs. Function bodies stay opaque, including keyword-only definitions
 after pipelines/background commands, multi-character leading redirections, zsh short
-conditionals and short `for` headers, `coproc`/`repeat` prefixes, parenthesized `case` arms, multiple zsh names,
+conditionals (including later `else` branches), short `for`/`foreach` headers, `coproc`/`repeat` prefixes, parenthesized `case` arms, multiple zsh names,
 and negation, `time`, grouping, or zsh modifiers. `command -v`/`-V` operands remain ordinary query arguments.
 Empty array assignments, completed function pipelines, and zsh `&|` disown operators
-preserve following command prefixes. Nested parameter-default braces remain opaque;
-unsupported compound function bodies and command substitutions, including redirected
-compounds and zsh `repeat`/`foreach` scopes, provide no script evidence.
+preserve following command prefixes. Nested parameter-default braces and quoted
+substring-arithmetic subscripts remain opaque; unsupported compound function bodies
+and command substitutions, including zsh clobber-redirection-prefixed compounds and
+`repeat`/`foreach` scopes, provide no script evidence.
 Shell-dependent nested quoting in heredoc delimiters is rejected conservatively
 rather than exposing ambiguous input as executable commands.
 Carriage returns remain literal shell-word bytes, not separators. Backtick-shaped
@@ -129,7 +130,7 @@ opening comments), TypeScript angle,
 non-null and compound type assertions, asserted direct `require` callees, and
 parenthesized, optional and generic calls (including escaped identifiers,
 `as`/`satisfies`, nested type-parameter defaults and mapped
-types), BOM-prefixed imports, escaped module specifiers, quoted namespace exports,
+template key types), BOM-prefixed imports, escaped module specifiers, quoted namespace exports,
 and generic dynamic import options are recognized using the source file's lexical
 mode. Bun-accepted legacy escapes are recognized in strict and module sources as
 well as CommonJS; native closing HTML line comments remain opaque.
@@ -140,18 +141,20 @@ and predicate `is`, contextual `await`/`yield`
 predicate parameters, modifier-prefixed newline members after completed return types,
 setters, unnamed call signatures, readonly indexes, and unannotated or generic/optional
 methods, including computed method/accessor names, are recognized. Erased type queries
-with private or keyword-named members preserve callee and module-argument assertions.
+with private or keyword-named members, and ordinary namespace-qualified keyword
+types, preserve callee and module-argument assertions.
 JSX qualified names, self-closing tags,
 and closing tags accept native trivia without exposing literal child text as code.
-Failed JSX recognition shares suffix results per lexical goal, including deeply
-nested generic function types in `.tsx` files.
+Erased generic function types are not JSX. Nested JSX expressions share one token
+accumulator rather than copying descendant tokens at every enclosing tag; failed
+recognition shares suffix results per lexical goal.
 JSX and template expression containers preserve argument boundaries. Type-argument
 and erased-assertion lookahead is shared across call matching instead of repeatedly
 scanning comparison suffixes. Runtime calls (including computed and grouped callees),
 tagged templates, class expressions, object spreads, yield expressions,
 bare-parameter synchronous/async arrows, runtime `import.meta` and `super`/private-member
 expressions on arbitrary receivers, method implementations, conditionals, runtime-only operators, and
-regexp literals cannot masquerade as type arguments;
+regexp literals cannot masquerade as type arguments, including comparisons nested inside real delimiters;
 instantiation expressions preserve `instanceof`, XOR, template-tag, `<=`, and `<<`
 continuations. Direct `require` calls may include Bun's ignored extra arguments;
 dynamic imports retain their own argument boundaries. Conditional assertions and
@@ -203,7 +206,9 @@ valid native-test commands in other entries.
 Bun-compatible TOML table reopenings merge distinct fields in source order without
 reparsing or retaining growing document prefixes. A leading BOM and native CR/U+2028/
 U+2029 syntax line separators are accepted without rewriting quoted values. Native
-bare string values and multiline continuation whitespace retain Bun's root semantics.
+bare string values (including `inf`/`nan`), escaped slashes, braced Unicode escapes,
+and multiline continuation whitespace retain Bun's root semantics. Fractional values
+such as `.5` and `1.` normalize without changing their values.
 Duplicate values and scalar/table conflicts remain configuration errors.
 Relative `test.root` values resolve from the physical project directory, including
 projects opened through symlinks;
@@ -224,19 +229,21 @@ Project markers must also be regular files or symlinks to them. Special
 `package.json` files provide no script evidence, and discovery rejects special
 `bunfig.toml` files without opening them.
 Directory symlinks are followed once per physical directory, bounding cycles and
-duplicate aliases. Unrelated cyclic file links do not prevent discovery. Cyclic
-test candidates do not hide valid siblings from detection or partial discovery;
-their access errors and explicit-root failures still surface. Runtime-only file aliases
-are recovered lazily for selected reruns, including case-insensitive native alias
-names and generated trees omitted by static discovery. Recovery searches the
-configured test root before unrelated project paths.
+duplicate aliases. Unrelated cyclic file links do not prevent discovery. Unreadable
+child directories and cyclic test candidates do not hide accessible siblings from
+detection or partial discovery; their access errors and explicit-root failures still
+surface. Runtime-only file aliases are recovered lazily for selected reruns, including
+case-insensitive test-name suffixes with native-supported lowercase file extensions
+and generated trees omitted by static discovery. Recovery searches the configured
+test root before unrelated project paths.
 Suites and cases populate live during execution, including nested describes,
 skipped tests, and repeated `test.each` cases. Empty describes retain internal
 metadata but appear only when a test descendant needs their hierarchy; empty files
 remain discoverable. Bun's configuration and preloads remain in effect.
 Configured `rerunEach` executions reuse declaration identities without merging
 distinct same-line cases. Earlier repeated outcomes remain available for report
-validation but cannot overwrite the latest execution's public result.
+validation but cannot overwrite the latest execution's public result, including
+when cancellation or transport failure cleans up an earlier active repeat.
 Repeated declarations refresh test and suite source metadata without changing
 their identities, including clearing navigation targets when source becomes unknown.
 Declaration counters and dependency waitlists publish new cases without rescanning
@@ -249,8 +256,9 @@ acknowledgement, without sleeps or process-wide exit prevention. `tt` also reads
 Bun's native JUnit report to repair missing terminal events on shutdown paths that
 bypass teardown, when live declarations establish their identities.
 An additional temporary native preload installs the observer after project preloads,
-without rewriting project files or configuration. Observer code is excluded from
-project coverage.
+without rewriting project files or configuration. Auto-continuing debugger probes
+carry ordered control messages independently of project console mocks, without
+printing or filtering user output. Observer code is excluded from project coverage.
 Missing reports are accepted for zero-test runs only after both file-local and
 global teardown complete and an inspector flush resumes; premature exits during
 evaluation or hooks are errors.
@@ -261,8 +269,10 @@ omissions remain reporting errors.
 Recovered durations use only globally feasible ancestry assignments: a uniquely
 identified report case retains its duration, while genuinely ambiguous duplicate
 timings remain zero.
-Equivalent sibling timing choices reuse globally coherent assignment witnesses
-instead of rebuilding the complete report assignment for each test.
+Equivalent sibling timing choices reuse globally coherent assignment witnesses.
+Impossible concrete-lineage targets share negative proofs across siblings; a
+leaf-specific outcome failure never disproves the whole lineage. Selected-leaf
+search state is released after each query instead of retaining wide keys per test.
 Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
 duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
@@ -290,8 +300,8 @@ percent-bearing filenames are not URL-decoded.
 Bun's working-directory string-prefix stripping, including external sibling paths,
 is reproduced only for report comparison; physical ownership and source locations
 remain unchanged.
-A passive JSC loader observer installed through the inspector identifies the
-native entrypoint before evaluation. It covers cached helpers, direct `Bun.jest`
+A passive JSC loader observer installed by the additional native preload identifies
+the native entrypoint before evaluation. It covers cached helpers, direct `Bun.jest`
 calls, and extensionless paths that bypass Bun's plugin dispatch.
 Imported helpers, including
 top-level declarations and test-named sources outside the test root, stream live

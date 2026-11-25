@@ -149,3 +149,63 @@ func TestBunNonRegularProjectMarkers(t *testing.T) {
 		}
 	}
 }
+
+func TestBunUnreadableChildKeepsAccessibleSiblings(t *testing.T) {
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{
+		"package.json":     "{}",
+		"a/hidden.test.ts": "import 'bun:test';",
+		"z.test.ts":        "import {test} from 'bun:test'; test('accessible',()=>{});",
+	})
+	child := filepath.Join(root, "a")
+	if err := os.Chmod(child, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(child, 0755) })
+	if _, err := os.ReadDir(child); !errors.Is(err, fs.ErrPermission) {
+		if err == nil {
+			t.Skip("filesystem permissions do not deny directory access")
+		}
+		t.Fatal(err)
+	}
+	a := New()
+	if detection, ok := a.Detect(root); !ok || detection.RootDir != root {
+		t.Fatalf("unreadable child hid native sibling: %+v, %v", detection, ok)
+	}
+	var nodes []event.Event
+	err := a.Discover(context.Background(), root, func(e event.Event) { nodes = append(nodes, e) })
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("Discover lost child access diagnostic: %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].NodeID != "bun:z.test.ts" {
+		t.Fatalf("unreadable child hid accessible discovery: %+v", nodes)
+	}
+	if loc, ok := a.Locate("bun:z.test.ts"); !ok || loc.File != identityPath(filepath.Join(root, "z.test.ts")) {
+		t.Fatalf("accessible sibling lost source location: %+v, %v", loc, ok)
+	}
+	if err := walkTestFiles(context.Background(), child, func(string) error {
+		t.Fatal("unreadable walk root emitted a file")
+		return nil
+	}); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("unreadable root error was suppressed: %v", err)
+	}
+	callbackErr := errors.New("stop discovery callback")
+	if err := walkTestFiles(context.Background(), root, func(string) error { return callbackErr }); err != callbackErr {
+		t.Fatalf("callback error was replaced by access diagnostic: %v", err)
+	}
+	visited := 0
+	if err := walkTestFiles(context.Background(), root, func(string) error {
+		visited++
+		return fs.SkipAll
+	}); !errors.Is(err, fs.ErrPermission) || visited != 1 {
+		t.Fatalf("SkipAll lost partial access diagnostic: %v, visits=%d", err, visited)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := walkTestFiles(ctx, root, func(string) error {
+		cancel()
+		return nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation was replaced by access diagnostic: %v", err)
+	}
+}

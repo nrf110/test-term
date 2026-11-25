@@ -48,7 +48,7 @@ const testFilePattern = `(?:\.test|_test|\.spec|_spec)\.(?:js|jsx|ts|tsx|mjs|cjs
 
 var (
 	testFileRe        = regexp.MustCompile(testFilePattern)
-	runtimeTestFileRe = regexp.MustCompile("(?i)" + testFilePattern)
+	runtimeTestFileRe = regexp.MustCompile(`(?i:\.test|_test|\.spec|_spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)$`)
 	skipDirs          = map[string]bool{
 		"node_modules": true, "vendor": true, "testdata": true,
 		"dist": true, "build": true, "coverage": true,
@@ -759,6 +759,28 @@ func normalizeBunConfigValues(source string) string {
 						continue
 					}
 				}
+				if end < len(source) && source[end] == '/' {
+					replace(i, end+1, "/")
+					i = end + 1
+					continue
+				}
+				if end+1 < len(source) && source[end] == 'u' && source[end+1] == '{' {
+					digits := end + 2
+					next, codepoint := digits, rune(0)
+					for next < len(source) && next-digits < 6 {
+						digit, ok := shellHexDigit(source[next])
+						if !ok {
+							break
+						}
+						codepoint = codepoint*16 + rune(digit)
+						next++
+					}
+					if next > digits && next < len(source) && source[next] == '}' && utf8.ValidRune(codepoint) {
+						replace(i, next+1, fmt.Sprintf(`\U%08X`, codepoint))
+						i = next + 1
+						continue
+					}
+				}
 				i = min(i+2, len(source))
 				continue
 			}
@@ -811,6 +833,27 @@ func normalizeBunConfigValues(source string) string {
 			value = len(containers) > 0 && containers[len(containers)-1] == '['
 		case ' ', '\t', '\r', '\n':
 		default:
+			if value && (c == '.' || c == '+' || c == '-' || c >= '0' && c <= '9') {
+				end := i + 1
+				for end < len(source) && !strings.ContainsRune(" \t\r\n#,]}", rune(source[end])) {
+					end++
+				}
+				token := source[i:end]
+				unsigned := strings.TrimPrefix(strings.TrimPrefix(token, "+"), "-")
+				dot := strings.IndexByte(unsigned, '.')
+				if dot == 0 || dot > 0 && (dot+1 == len(unsigned) || unsigned[dot+1] == 'e' || unsigned[dot+1] == 'E') {
+					// The native JSON number helper validates decimal digits,
+					// separators and exponents before filling a missing side of
+					// the decimal point. Other TOML scalars stay untouched.
+					number := []byte(strings.TrimPrefix(token, "+"))
+					if normalized, width := normalizeBunPackageNumber(number); width == len(number) && width > 0 {
+						replace(i, end, string(normalized))
+					}
+				}
+				i = end
+				value = false
+				continue
+			}
 			if value && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$') {
 				end := i + 1
 				for end < len(source) {
@@ -822,8 +865,8 @@ func normalizeBunConfigValues(source string) string {
 				}
 				word := source[i:end]
 				switch word {
-				case "true", "false", "inf", "nan":
-					// Retain strict TOML's existing scalar validation.
+				case "true", "false":
+					// Retain strict TOML's existing boolean validation.
 				default:
 					replace(i, i, `"`)
 					replace(end, end, `"`)
@@ -1026,8 +1069,8 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 	}
 	filePattern := testFileRe
 	if generated {
-		// Runtime-only aliases follow Bun's case-insensitive filename
-		// matching; the inexpensive static discovery boundary is unchanged.
+		// Bun discovers case-insensitive test suffixes, but exact positional
+		// arguments require a lowercase supported extension.
 		filePattern = runtimeTestFileRe
 	}
 	if !info.IsDir() {
@@ -1065,7 +1108,13 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 		visited[physical] = true
 		entries, err := os.ReadDir(physical)
 		if err != nil {
-			return err
+			if physical == physicalRoot {
+				return err
+			}
+			if candidateErr == nil {
+				candidateErr = err
+			}
+			return nil
 		}
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {

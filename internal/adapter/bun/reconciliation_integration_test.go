@@ -323,7 +323,7 @@ func captureReconciliationRun(t *testing.T, dir string) (*runParser, []byte, *en
 		parser: captured, emit: live.Apply, events: make(chan inspectorEvent, 256),
 		ioCtx: ioCtx, stopIO: stopIO, cancel: cancel,
 	}
-	cmd := exec.CommandContext(childCtx, "bun", "test", "--inspect-wait=127.0.0.1:0", "--reporter=junit", "--reporter-outfile="+reportPath)
+	cmd := exec.CommandContext(childCtx, "bun", "test", "--inspect-wait=127.0.0.1:0", "--reporter=junit", "--reporter-outfile="+reportPath, "--preload="+ownershipObserver(t, r))
 	cmd.Dir = dir
 	if err := r.start(cmd); err != nil {
 		cancel()

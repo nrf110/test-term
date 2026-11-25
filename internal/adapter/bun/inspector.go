@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -68,10 +69,10 @@ type inspectorRun struct {
 	waitErr      error
 	socketClosed bool
 	stderr       string
-	stdout       string
 	line         string
 	endpoint     string
 	nextRequest  int
+	observerPath string
 }
 
 // Run streams native inspector results. Selected leaves and suites rerun their
@@ -143,20 +144,14 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 	}
 	defer os.RemoveAll(reportDir)
 	reportPath := filepath.Join(reportDir, "results.xml")
-	// Keep adapter instrumentation out of native project coverage, including
-	// configurations that opt test files into coverage.
-	observerDir := filepath.Join(reportDir, "node_modules", "tt-bun-observer")
-	if err := os.MkdirAll(observerDir, 0700); err != nil {
-		return report(fmt.Errorf("creating Bun observer directory: %w", err))
-	}
-	observerPath := filepath.Join(observerDir, "observer.js")
-	if err := os.WriteFile(observerPath, []byte(fmt.Sprintf(entrypointObserver, p.ownerPrefix)), 0600); err != nil {
+	observerPath, err := writeEntrypointObserver(reportDir, p.ownerPrefix)
+	if err != nil {
 		return report(fmt.Errorf("creating Bun entrypoint observer: %w", err))
 	}
 	args = append(args, "--reporter=junit", "--reporter-outfile="+reportPath, "--preload="+observerPath)
 	childCtx, cancel := context.WithCancel(ctx)
 	ioCtx, stopIO := context.WithCancel(context.Background())
-	r := &inspectorRun{parser: p, emit: emit, events: make(chan inspectorEvent, 256), ioCtx: ioCtx, stopIO: stopIO, cancel: cancel}
+	r := &inspectorRun{parser: p, emit: emit, events: make(chan inspectorEvent, 256), ioCtx: ioCtx, stopIO: stopIO, cancel: cancel, observerPath: observerPath}
 	cmd := exec.CommandContext(childCtx, "bun", args...)
 	cmd.Dir = dir
 	if err := r.start(cmd); err != nil {
@@ -322,7 +317,7 @@ func (r *inspectorRun) consume(e inspectorEvent) error {
 		return r.parser.handle(e.data, time.Now())
 	case "output":
 		text := string(e.data)
-		r.output(e.stream, text)
+		r.emit(event.Output("", e.stream, text))
 		if e.stream == event.StreamStderr {
 			r.stderr += text
 			if len(r.stderr) > 64<<10 {
@@ -389,11 +384,18 @@ func (r *inspectorRun) initialize(ctx context.Context) error {
 		params any
 	}{
 		{"Inspector.enable", nil}, {"Runtime.enable", nil}, {"Debugger.enable", nil},
-		{"Debugger.setBreakpointsActive", map[string]bool{"active": false}},
+		{"Debugger.setBreakpointsActive", map[string]bool{"active": true}},
+		{"Debugger.setBreakpointByUrl", map[string]any{
+			"urlRegex":   regexp.QuoteMeta(filepath.ToSlash(r.observerPath)) + "$",
+			"lineNumber": entrypointProbeLine,
+			"options": map[string]any{
+				"autoContinue": true,
+				"actions":      []map[string]any{{"type": "probe", "id": entrypointProbeID, "data": "message"}},
+			},
+		}},
 		{"Debugger.setPauseOnDebuggerStatements", map[string]bool{"enabled": false}},
 		{"Debugger.setPauseOnExceptions", map[string]string{"state": "none"}},
 		{"LifecycleReporter.enable", nil}, {"TestReporter.enable", nil},
-		{"Console.enable", nil},
 		{"Inspector.initialized", nil},
 	}
 	r.nextRequest = len(commands)
@@ -539,7 +541,6 @@ func (r *inspectorRun) close() {
 			_ = r.consume(e)
 		}
 	}
-	r.flushOutput()
 	r.stopIO()
 	r.readers.Wait()
 }

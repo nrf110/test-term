@@ -1,7 +1,6 @@
 package bun
 
 import (
-	"encoding/json"
 	"errors"
 	"net/url"
 	"os"
@@ -55,21 +54,10 @@ func TestBunMissingReportAllowance(t *testing.T) {
 				}
 			}
 			if !tc.incomplete {
-				control, err := json.Marshal("\x01" + filepath.Join(p.root, "empty.test.ts"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				message, err := json.Marshal(map[string]any{
-					"method": "Console.messageAdded",
-					"params": map[string]any{"message": map[string]any{"text": p.ownerPrefix + string(control)}},
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				feed(t, p, time.Now(), string(message))
+				feed(t, p, time.Now(), ownershipControl(t, p, "\x01"+filepath.Join(p.root, "empty.test.ts")))
 			}
 			if !tc.globalIncomplete {
-				feed(t, p, time.Now(), `{"method":"Console.messageAdded","params":{"message":{"text":"OWNER:\"\\u0002\""}}}`)
+				feed(t, p, time.Now(), ownershipControl(t, p, "\x02"))
 			}
 			if tc.nextFile {
 				enterFile(t, p, filepath.Join(p.root, "next.test.ts"))
@@ -412,7 +400,7 @@ func TestRealBunRuntimeOnlyAliasSelections(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "project")
 	writeBunFiles(t, root, map[string]string{"package.json": bunScriptPackage(t, "bun test")})
-	titles := []string{"dist", "vendor", "testdata", "build", "coverage", "outside", "directory", "uppercase"}
+	titles := []string{"dist", "vendor", "testdata", "build", "coverage", "outside", "directory", "uppercase", "uppercase-extension"}
 	sources := make(map[string]string)
 	for _, title := range titles {
 		source := filepath.Join(root, title, "source")
@@ -432,6 +420,10 @@ func TestRealBunRuntimeOnlyAliasSelections(t *testing.T) {
 			source = filepath.Join(root, "dist", "uppercase-source")
 			alias = filepath.Join(root, "dist", "uppercase.TEST.ts")
 		}
+		if title == "uppercase-extension" {
+			source = filepath.Join(root, "dist", "case-source")
+			alias = filepath.Join(root, "dist", "z.test.ts")
+		}
 		writeBunFiles(t, filepath.Dir(source), map[string]string{
 			filepath.Base(source): "import {test} from 'bun:test';test('" + title + "',()=>{});",
 		})
@@ -445,6 +437,13 @@ func TestRealBunRuntimeOnlyAliasSelections(t *testing.T) {
 		}
 		if err := os.Symlink(source, alias); err != nil {
 			t.Fatal(err)
+		}
+		if title == "uppercase-extension" {
+			// Bun discovers this spelling during a full run but rejects its
+			// uppercase extension when passed as an exact positional argument.
+			if err := os.Symlink(source, filepath.Join(root, "dist", "A.TEST.TS")); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	a := New()

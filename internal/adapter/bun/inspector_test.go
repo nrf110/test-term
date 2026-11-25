@@ -187,7 +187,7 @@ test("waits for transport loss", () => Promise.withResolvers().promise, 30000);
 		events: make(chan inspectorEvent, 256), ioCtx: ioCtx, stopIO: stopIO, cancel: cancel,
 	}
 	r.parser.ownerPrefix = "__tt_test_transport_owner:"
-	cmd := exec.CommandContext(childCtx, bunPath, "test", "--inspect-wait=127.0.0.1:0")
+	cmd := exec.CommandContext(childCtx, bunPath, "test", "--inspect-wait=127.0.0.1:0", "--preload="+ownershipObserver(t, r))
 	cmd.Dir = dir
 	if err := r.start(cmd); err != nil {
 		cancel()
@@ -263,7 +263,7 @@ func TestRealBunFastGeneratedSuiteStreamsWithoutFinalReport(t *testing.T) {
 			r.parser.ownerPrefix = "__tt_test_burst_owner:"
 			// No JUnit reporter: every result and source below must come from
 			// the live inspector, not successful end-of-run reconstruction.
-			cmd := exec.CommandContext(childCtx, bunPath, "test", "--inspect-wait=127.0.0.1:0")
+			cmd := exec.CommandContext(childCtx, bunPath, "test", "--inspect-wait=127.0.0.1:0", "--preload="+ownershipObserver(t, r))
 			cmd.Dir = dir
 			if err := r.start(cmd); err != nil {
 				cancel()

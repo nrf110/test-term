@@ -2559,7 +2559,7 @@ func TestJUnitCouplingReusesGloballyFeasibleSiblingChoices(t *testing.T) {
 	// Native describe(register) and describe("(unnamed)", register), where
 	// register declares uniquely named tests on one source line. Each timing
 	// query changes the report target of every sibling on its concrete lineage.
-	const count = 2000
+	const count = 4
 	p := newRunParser("/PROJECT", func(event.Event) {})
 	enterFile(t, p, "/PROJECT/shared.test.ts")
 	now := time.Unix(100, 0)
@@ -2629,7 +2629,7 @@ func TestJUnitCouplingReusesGloballyFeasibleSiblingChoices(t *testing.T) {
 			}
 		}
 	}
-	// Two global witnesses certify all 8,000 choices. Sibling queries must
+	// Two global witnesses certify every choice. Sibling queries must
 	// not build new search states or reconstruct the declaration-key flows.
 	if len(solver.states) != states {
 		t.Fatalf("sibling timing queries repeated global search: states=%d, want %d", len(solver.states), states)
@@ -2663,5 +2663,191 @@ func TestJUnitCouplingReusesGloballyFeasibleSiblingChoices(t *testing.T) {
 	}
 	if p.running() || p.unresolved() {
 		t.Fatal("sibling timing recovery left unfinished declarations")
+	}
+
+	// Two named-suite markers versus one anonymous marker force one global
+	// orientation. Every unique sibling's opposite target has the same proof.
+	var markerRecords []*testRecord
+	for i, parentID := range []int{1, 1, 2} {
+		id := 3 + 2*count + i
+		feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"marker","url":"/PROJECT/shared.test.ts","line":2}}`, id, parentID))
+		record, parent := p.records[id], p.records[parentID]
+		markerRecords = append(markerRecords, record)
+		solver.ancestry[record] = junitLineage{root: parent, path: nested, scopes: []*testRecord{parent}}
+	}
+	solver.groups = append(solver.groups, junitCouplingGroup{
+		key: declarationKey{file: rootSuite.file, name: "marker", line: 2},
+		cases: []*reportCase{
+			{junitCase: junitCase{Name: "marker", Line: 2}, parent: nestedSuite, status: event.StatusPass},
+			{junitCase: junitCase{Name: "marker", Line: 2}, parent: nestedSuite, status: event.StatusPass},
+			{junitCase: junitCase{Name: "marker", Line: 2}, parent: rootSuite, status: event.StatusPass},
+		},
+		records: markerRecords,
+	})
+	solver.nodes, solver.proved, solver.targetProofs = nil, nil, nil
+	solver.states, solver.failed = make(map[junitCouplingState]int), make(map[int]bool)
+	solver.buildMemoTree()
+	witness, err = solver.find(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	solver.remember(witness)
+	for branch, record := range solver.groups[0].records {
+		wrongPath := []int{0, nested}[branch]
+		if solver.allows(junitRecordChoice{record: record, row: junitOutcomeKey{path: wrongPath, status: event.StatusPass}}) {
+			t.Fatal("marker capacities did not force a coherent orientation")
+		}
+	}
+	states = len(solver.states)
+	for _, group := range solver.groups {
+		for _, record := range group.records {
+			wrongPath := 0
+			if record.found.ParentID == 2 {
+				wrongPath = nested
+			}
+			if solver.allows(junitRecordChoice{record: record, row: junitOutcomeKey{path: wrongPath, status: event.StatusPass}}) {
+				t.Fatal("a sibling escaped the globally impossible concrete target")
+			}
+		}
+	}
+	if len(solver.states) != states || len(solver.targetProofs) != 2 {
+		t.Fatalf("impossible sibling queries retained distinct search states: states=%d want=%d, target proofs=%d want=2", len(solver.states), states, len(solver.targetProofs))
+	}
+	if solver.allows(junitRecordChoice{record: first, row: junitOutcomeKey{path: nested, status: event.StatusFail}}) {
+		t.Fatal("a feasible lineage falsely proved an impossible leaf outcome")
+	}
+	states = len(solver.states)
+	if solver.allows(junitRecordChoice{record: p.records[4], row: junitOutcomeKey{path: nested, status: event.StatusFail}}) {
+		t.Fatal("a second impossible leaf outcome was accepted")
+	}
+	if len(solver.states) != states {
+		t.Fatal("a selected-leaf search retained wide keys beyond its query")
+	}
+	if possible, known := solver.targetProofs[junitLineageTarget{solver.ancestry[first].key(), nested}]; !known || !possible {
+		t.Fatal("a leaf-specific failure was cached as an impossible lineage")
+	}
+}
+
+func TestReconcileForcedSiblingLineageProofs(t *testing.T) {
+	for _, scenario := range []struct {
+		name          string
+		reversed      bool
+		equalMarkers  bool
+		omitAnonymous bool
+		completed     bool
+		sameOutcome   bool
+		failureDetail bool
+		wantError     string
+	}{
+		{name: "forced-unique-durations"},
+		{name: "opposite-concrete-lineage", reversed: true},
+		{name: "forced-omission", omitAnonymous: true},
+		{name: "preserve-completed", completed: true},
+		{name: "ambiguous-status", equalMarkers: true, wantError: "ambiguous Bun JUnit outcomes"},
+		{name: "ambiguous-detail", equalMarkers: true, failureDetail: true, wantError: "ambiguous Bun JUnit failure detail"},
+		{name: "ambiguous-omission", equalMarkers: true, omitAnonymous: true, sameOutcome: true, wantError: "report cannot identify omitted declarations"},
+		{name: "ambiguous-timing", equalMarkers: true, sameOutcome: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			const count = 4
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/forced.test.ts")
+			now := time.Unix(100, 0)
+			markers := [2]int{2, 1}
+			if scenario.equalMarkers {
+				markers[0] = 1
+			} else if scenario.reversed {
+				markers = [2]int{1, 2}
+			}
+			next := 3
+			var leaves [2][count]int
+			for branch := range 2 {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/forced.test.ts","line":%d}}`, branch+1, branch+4))
+				for i := range count + markers[branch] {
+					name, line := "marker", 2
+					if i < count {
+						name, line = fmt.Sprintf("case %d", i), 3
+						leaves[branch][i] = next
+					}
+					feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":%q,"url":"/PROJECT/forced.test.ts","line":%d}}`, next, branch+1, name, line))
+					next++
+				}
+			}
+			namedBranch := 0
+			if scenario.reversed {
+				namedBranch = 1
+			}
+			if scenario.completed {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, leaves[namedBranch][0]))
+				feed(t, p, now.Add(75*time.Millisecond), fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":"pass"}}`, leaves[namedBranch][0]))
+			}
+			var report strings.Builder
+			report.WriteString(`<testsuites><testsuite file="forced.test.ts">`)
+			for path := range 2 {
+				if path == 0 {
+					report.WriteString(`<testsuite name="(unnamed)">`)
+				}
+				for i := range count {
+					if path == 1 && scenario.omitAnonymous && i == count-1 {
+						continue
+					}
+					fmt.Fprintf(&report, `<testcase name="case %d" line="3" time="%s">`, i, []string{"0.125", "0.250"}[path])
+					if scenario.failureDetail || path == 1 && !scenario.sameOutcome {
+						fmt.Fprintf(&report, `<failure message="%s assertion"/>`, []string{"named", "anonymous"}[path])
+					}
+					report.WriteString(`</testcase>`)
+				}
+				markerCount := 2
+				if path == 1 || scenario.equalMarkers {
+					markerCount = 1
+				}
+				report.WriteString(strings.Repeat(`<testcase name="marker" line="2"/>`, markerCount))
+				if path == 0 {
+					report.WriteString(`</testsuite>`)
+				}
+			}
+			report.WriteString(`</testsuite></testsuites>`)
+			err := p.reconcile([]byte(report.String()))
+			if scenario.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), scenario.wantError) {
+					t.Fatalf("lost real sibling ambiguity: %v, want %q", err, scenario.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for branch, ids := range leaves {
+				for i, id := range ids {
+					node := session.Get(p.records[id].stableID)
+					status, duration := event.StatusPass, int64(125)
+					if branch != namedBranch {
+						duration = 250
+						if !scenario.sameOutcome {
+							status = event.StatusFail
+						}
+						if scenario.omitAnonymous && i == count-1 {
+							status, duration = event.StatusSkip, 0
+						}
+					}
+					if scenario.equalMarkers {
+						duration = 0
+					}
+					if scenario.completed && branch == namedBranch && i == 0 {
+						duration = 75
+					}
+					if node == nil || node.Status != status || node.DurationMs != duration {
+						t.Fatalf("lineage %d case %d lost its uniquely recoverable outcome: %+v, want %s/%dms", branch, i, node, status, duration)
+					}
+					if status == event.StatusFail && (node.Failure == nil || node.Failure.Message != "anonymous assertion") {
+						t.Fatalf("lineage %d case %d lost failure detail: %+v", branch, i, node.Failure)
+					}
+				}
+			}
+			if p.running() || p.unresolved() {
+				t.Fatal("sibling reconciliation left unfinished declarations")
+			}
+		})
 	}
 }

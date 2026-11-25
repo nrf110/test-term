@@ -564,6 +564,15 @@ func TestBunNativeConfigurationValues(t *testing.T) {
 		{"bare array and nested inline values", "labels=[first,{name=second}]\n[test]\nroot=tests\n", "tests"},
 		{"bare reopened value", "[test]\ncoverage=false\n[test]\nroot=tests\n", "tests"},
 		{"bare BOM and syntax separators", "\xef\xbb\xbf[test]\rroot=tests\u2028[test]\u2029coverage=false\r", "tests"},
+		{"bare nan is a string", "[test]\nroot=nan\n", "nan"},
+		{"bare inf is a string", "[test]\nroot=inf\n", "inf"},
+		{"leading decimal point", "[test]\nroot=tests\ncoverageThreshold=.5\n", "tests"},
+		{"trailing decimal point", "[test]\nroot=tests\ncoverageThreshold=1.\n", "tests"},
+		{"numeric inline and reopened tables", "test={root=tests,coverageThreshold=.5}\n[test]\ntimeout=1.\n", "tests"},
+		{"escaped slash", "[test]\nroot=\"tests\\/cases\"\n", "tests/cases"},
+		{"braced Unicode escape", "[test]\nroot=\"tests\\u{20}cases\"\n", "tests cases"},
+		{"multiline braced Unicode escape", "[test]\nroot=\"\"\"tests\\u{20}cases\"\"\"\n", "tests cases"},
+		{"hex escape", "[test]\nroot=\"tests\\x20cases\"\n", "tests cases"},
 		{"continuation keeps space", "[test]\nroot=\"\"\"tests\\\n cases\"\"\"\n", "tests cases"},
 		{"continuation keeps tabs", "[test]\nroot=\"\"\"tests\\\n\t cases\"\"\"\n", "tests\t cases"},
 		{"continuation keeps blank line", "[test]\nroot=\"\"\"tests\\\n\n cases\"\"\"\n", "tests\n cases"},
@@ -602,6 +611,25 @@ func TestBunNativeConfigurationValues(t *testing.T) {
 				t.Fatalf("native config discovered %+v; want only %q", got, wantFile)
 			}
 		})
+	}
+}
+
+func TestBunNativeConfigurationScalars(t *testing.T) {
+	document, err := decodeBunConfig("leading=.5 # .9 is a comment\ntrailing=1.\nvalues=[-.5,+1.,1.e2,{threshold=.25}]\nwords=[inf,nan]\nliteral='.5 \\/ \\u{20}'\nquoted=\".5 inf nan \\\\/ \\\\u{20}\"\n[test]\nroot=tests\n[test]\ncoverageThreshold=.5\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"leading":  float64(.5),
+		"trailing": float64(1),
+		"values":   []any{float64(-.5), float64(1), float64(100), map[string]any{"threshold": float64(.25)}},
+		"words":    []any{"inf", "nan"},
+		"literal":  `.5 \/ \u{20}`,
+		"quoted":   `.5 inf nan \/ \u{20}`,
+		"test":     map[string]any{"root": "tests", "coverageThreshold": float64(.5)},
+	}
+	if !reflect.DeepEqual(document, want) {
+		t.Fatalf("native scalar values changed: %#v; want %#v", document, want)
 	}
 }
 
@@ -680,6 +708,14 @@ func TestBunReopenedConfigurationRetainsErrors(t *testing.T) {
 		"[test]\nroot=42\n",
 		"[test]\nroot=\"bad\\q\"\n",
 		"[test]\nroot=\"\"\"bad\\q\"\"\"\n",
+		"[test]\nroot=tests\ncoverageThreshold=.\n",
+		"[test]\nroot=tests\ncoverageThreshold=1.e\n",
+		"[test]\nroot=tests\ncoverageThreshold=1._0\n",
+		"[test]\nroot=tests\ncoverageThreshold=.5oops\n",
+		"[test]\nroot=\"tests\\u{}cases\"\n",
+		"[test]\nroot=\"tests\\u{110000}cases\"\n",
+		"[test]\nroot=\"tests\\u{D800}cases\"\n",
+		"[test]\nroot=\"tests\\u{ZZ}cases\"\n",
 		"test={root=tests coverage=false}\n",
 		"test={root=tests,root=other}\n",
 		"[test]\nroot=tests\nbad key=value\n",

@@ -130,20 +130,28 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 		return fmt.Errorf("Bun inspector error: %s", envelope.Error)
 	}
 	switch envelope.Method {
-	case "Console.messageAdded":
+	case "Debugger.didSampleProbe":
 		var params struct {
-			Message struct {
-				Text string `json:"text"`
-			} `json:"message"`
+			Sample struct {
+				ProbeID int `json:"probeId"`
+				Payload struct {
+					Type  string `json:"type"`
+					Value string `json:"value"`
+				} `json:"payload"`
+			} `json:"sample"`
 		}
 		if err := decodeParams(envelope.Params, &params); err != nil {
-			return fmt.Errorf("Console.messageAdded: %w", err)
+			return fmt.Errorf("Debugger.didSampleProbe: %w", err)
 		}
-		if p.ownerPrefix == "" || !strings.HasPrefix(params.Message.Text, p.ownerPrefix) {
+		if params.Sample.ProbeID != entrypointProbeID || p.ownerPrefix == "" {
 			return nil
 		}
+		text := params.Sample.Payload.Value
+		if params.Sample.Payload.Type != "string" || !strings.HasPrefix(text, p.ownerPrefix) {
+			return fmt.Errorf("invalid Bun entrypoint probe")
+		}
 		var file string
-		if err := json.Unmarshal([]byte(strings.TrimPrefix(params.Message.Text, p.ownerPrefix)), &file); err != nil {
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(text, p.ownerPrefix)), &file); err != nil {
 			return fmt.Errorf("Bun entrypoint metadata: %w", err)
 		}
 		// NUL cannot begin a file path; these nonce-prefixed control records
@@ -668,7 +676,7 @@ func (p *runParser) running() bool { return len(p.active) > 0 }
 // an assertion failure. The transport separately emits infrastructure detail.
 func (p *runParser) finish(status event.Status, message string) {
 	for _, record := range p.declarations {
-		if record.kind != event.KindTest || record.stableID == "" {
+		if record.kind != event.KindTest || record.stableID == "" || record.superseded {
 			continue
 		}
 		if _, ok := p.active[record.found.ID]; !ok {

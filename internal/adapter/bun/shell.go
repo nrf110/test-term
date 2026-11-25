@@ -274,7 +274,7 @@ func shellFunctionKeywordPrefix(words []string) bool {
 				return false
 			}
 			i++ // zsh's repeat count precedes the command.
-		case "for":
+		case "for", "foreach":
 			// zsh's short loop places the command directly after its
 			// variable and parenthesized word list, without do.
 			if i+2 >= len(words) ||
@@ -287,6 +287,12 @@ func shellFunctionKeywordPrefix(words []string) bool {
 			// directly by a brace group, without then/do or a separator.
 			if i+1 < len(words) && strings.HasPrefix(words[i+1], "(") && strings.HasSuffix(words[i+1], ")") {
 				i++
+			}
+		case "}":
+			// A later short-conditional branch can follow a completed brace
+			// group in the same command prefix.
+			if i+1 == len(words) || words[i+1] != "else" && words[i+1] != "elif" {
+				return false
 			}
 		case "then", "else", "do", "!", "{", "noglob", "nocorrect", "coproc":
 		default:
@@ -414,10 +420,10 @@ func shellOpaque(source string, i int, close byte) (int, bool) {
 	return shellOpaqueScope(source, i, close, shellCommand, false)
 }
 
-// Removal and replacement patterns honor Bash single quotes even inside a
-// double-quoted expansion. Identify the operator, not hashes in a default value
-// or the leading hash of a length expansion.
-func shellParameterPattern(source string, i int) bool {
+// Locate the operator after a parameter name and optional arithmetic subscript.
+// The subscript has its own quote scope even inside a double-quoted expansion.
+// Unknown parameter heads remain opaque to the ordinary parameter scanner.
+func shellParameterPrefix(source string, i int) (int, bool, bool) {
 	i = shellContinuationEnd(source, i)
 	if i < len(source) && source[i] == '!' {
 		i = shellContinuationEnd(source, i+1)
@@ -434,16 +440,16 @@ func shellParameterPattern(source string, i int) bool {
 		i = shellContinuationEnd(source, i+1)
 	}
 	if i == start {
-		return false
+		return start, false, true
 	}
 	if i < len(source) && source[i] == '[' {
 		end, ok := shellOpaqueScope(source, i+1, ']', shellArithmetic, false)
 		if !ok {
-			return false
+			return end, false, false
 		}
 		i = shellContinuationEnd(source, end)
 	}
-	return i < len(source) && strings.ContainsRune("#%/", rune(source[i]))
+	return i, i < len(source) && strings.ContainsRune("#%/", rune(source[i])), true
 }
 
 // A leading redirection does not consume a compound command's keyword
@@ -468,7 +474,14 @@ func shellScopeRedirection(source string, i int) (int, bool, bool) {
 	if i < len(source) && operator == '>' && source[i] == '>' {
 		i = shellContinuationEnd(source, i+1)
 	}
+	clobber := operator == '>'
 	if i < len(source) && (source[i] == '&' || operator == '<' && source[i] == '>' || operator == '>' && source[i] == '|') {
+		clobber = clobber && source[i] != '|'
+		i = shellContinuationEnd(source, i+1)
+	}
+	if clobber && i < len(source) && source[i] == '!' {
+		// zsh's clobber suffix belongs to >, >>, >&, and >>&, not to
+		// their target. A leading redirect must preserve commandStart.
 		i = shellContinuationEnd(source, i+1)
 	}
 	for i < len(source) {
@@ -487,7 +500,25 @@ func shellScopeRedirection(source string, i int) (int, bool, bool) {
 func shellOpaqueScope(source string, i int, close byte, scope shellScope, doubleQuoted bool) (int, bool) {
 	var quote byte
 	parameterBraces := 0
-	patternQuotes := scope == shellParameter && doubleQuoted && shellParameterPattern(source, i)
+	patternQuotes := false
+	if scope == shellParameter {
+		end, pattern, ok := shellParameterPrefix(source, i)
+		if !ok {
+			return end, false
+		}
+		if end > i {
+			i = end
+			patternQuotes = doubleQuoted && pattern
+			if i < len(source) && source[i] == ':' {
+				offset := shellContinuationEnd(source, i+1)
+				if offset < len(source) && !strings.ContainsRune("-+=?", rune(source[offset])) {
+					// Substring offsets/lengths are arithmetic, including
+					// quoted array subscripts whose text can contain }.
+					return shellOpaqueScope(source, offset, close, shellArithmetic, false)
+				}
+			}
+		}
+	}
 	// Continuations do not create word boundaries; escaped characters and
 	// quoted or expanded words do not turn a following hash into a comment.
 	wordBoundary := true
