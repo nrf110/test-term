@@ -49,6 +49,7 @@ type reportCase struct {
 	status   event.Status
 	record   *testRecord
 	preserve bool
+	enrich   bool
 }
 
 // Intern complete paths as parent/name pairs, not joined strings: native titles
@@ -359,7 +360,7 @@ func (p *runParser) reconcile(data []byte) error {
 			delete(p.active, protocolID)
 		}
 		previous, finished := p.terminal[key]
-		if c.preserve {
+		if c.preserve && !c.enrich {
 			continue
 		}
 		sameTerminal := active == nil && finished && previous.Status == c.status
@@ -377,7 +378,7 @@ func (p *runParser) reconcile(data []byte) error {
 			}
 		}
 		if sameTerminal {
-			// Only a uniquely owned report may enrich a generic live failure.
+			// All feasible report assignments agree on this failure detail.
 			// Keep its live timing and never replace actual inspector detail.
 			if message != "" {
 				previous.Failure = &event.Failure{Message: message}
@@ -645,12 +646,13 @@ func intersectsJUnitPaths(a []int, b map[int]bool) bool {
 }
 
 type junitRecordClass struct {
-	records       []*testRecord
-	paths         []int
-	status        event.Status
-	finished      bool
-	preserve      bool
-	ambiguousTime bool
+	records         []*testRecord
+	paths           []int
+	status          event.Status
+	finished        bool
+	preserve        bool
+	ambiguousTime   bool
+	ambiguousDetail bool
 }
 
 type junitOutcomeKey struct {
@@ -741,6 +743,7 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 		a.eachChosen(func(record *testRecord, row junitOutcomeKey) { chosen[record] = row })
 	}
 	ambiguousTime := make(map[*testRecord]bool)
+	ambiguousDetail := make(map[*testRecord]bool)
 	for i, a := range relaxed {
 		key := solver.groups[i].key
 		for j, class := range a.records {
@@ -766,10 +769,11 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 					// alternatives while it can still have a unique report case.
 					timing := !class.preserve && !ambiguous && !row.key.omitted && row.key != previous
 					identity := previous.omitted != row.key.omitted
-					outcome := !class.preserve && (previous.status != row.key.status ||
-						previous.failure != row.key.failure || previous.error != row.key.error ||
-						previous.hasFailure != row.key.hasFailure || previous.hasError != row.key.hasError)
-					if !identity && !outcome && !timing {
+					detail := previous.failure != row.key.failure || previous.error != row.key.error ||
+						previous.hasFailure != row.key.hasFailure || previous.hasError != row.key.hasError
+					outcome := !class.preserve && (previous.status != row.key.status || detail)
+					enrichment := class.preserve && record.failureFallback && !ambiguousDetail[record] && detail
+					if !identity && !outcome && !timing && !enrichment {
 						continue
 					}
 					if !solver.allows(junitRecordChoice{record: record, row: row.key}) {
@@ -784,6 +788,9 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 						}
 						return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
 					}
+					if enrichment {
+						ambiguousDetail[record] = true
+					}
 					ambiguous = true
 				}
 				if ambiguous {
@@ -793,7 +800,7 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 		}
 	}
 	for _, a := range witness {
-		a.apply(ambiguousTime)
+		a.apply(ambiguousTime, ambiguousDetail)
 	}
 	return nil
 }
@@ -1594,12 +1601,15 @@ func (a *junitAssignment) assign(key declarationKey) error {
 				continue
 			}
 			count += row.count
-			if target != nil && !class.preserve {
-				if target.status != row.key.status {
+			if target != nil {
+				if !class.preserve && target.status != row.key.status {
 					return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: missing inspector terminals cannot identify the owning parent", key.name, key.file)
 				}
 				if target.failure != row.key.failure || target.error != row.key.error || target.hasFailure != row.key.hasFailure || target.hasError != row.key.hasError {
-					return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
+					if !class.preserve {
+						return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
+					}
+					a.records[j].ambiguousDetail = true
 				}
 			}
 			target = &row.key
@@ -1609,12 +1619,12 @@ func (a *junitAssignment) assign(key declarationKey) error {
 		}
 		a.records[j].ambiguousTime = count > 1
 	}
-	a.apply(nil)
+	a.apply(nil, nil)
 	return nil
 }
 
 // Apply a proved flow only after every declaration's outcome has been checked.
-func (a *junitAssignment) apply(ambiguousTime map[*testRecord]bool) {
+func (a *junitAssignment) apply(ambiguousTime, ambiguousDetail map[*testRecord]bool) {
 	recordCursor := make([]int, len(a.records))
 	rowCursor := make([]int, len(a.rows))
 	for _, edge := range a.edges {
@@ -1630,6 +1640,9 @@ func (a *junitAssignment) apply(ambiguousTime map[*testRecord]bool) {
 			c := row.cases[rowCursor[edge.row]]
 			rowCursor[edge.row]++
 			c.record, c.preserve = record, class.preserve
+			// Completed outcomes constrain ownership, but generic live failures
+			// can still gain detail when every feasible row gives the same reason.
+			c.enrich = class.preserve && record.failureFallback && !class.ambiguousDetail && !ambiguousDetail[record]
 			if class.ambiguousTime || ambiguousTime[record] {
 				c.Time = 0
 			}

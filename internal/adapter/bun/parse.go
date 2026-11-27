@@ -557,7 +557,8 @@ func resultStatus(status string) (event.Status, error) {
 }
 
 func localSource(path string) bool {
-	if strings.HasPrefix(path, "file://") {
+	fileScheme := len(path) >= len("file:") && strings.EqualFold(path[:len("file:")], "file:")
+	if fileScheme && strings.HasPrefix(path[len("file:"):], "//") {
 		authority := path[len("file://"):]
 		if end := strings.IndexAny(authority, "/?#"); end >= 0 {
 			authority = authority[:end]
@@ -568,7 +569,7 @@ func localSource(path string) bool {
 			return false
 		}
 	}
-	return path != "" && (filepath.IsAbs(path) || !strings.Contains(path, ":") || strings.HasPrefix(path, "file:"))
+	return path != "" && (filepath.IsAbs(path) || !strings.Contains(path, ":") || fileScheme)
 }
 
 func (p *runParser) errorDetail(params json.RawMessage) (event.Failure, error) {

@@ -45,7 +45,7 @@ func TestBunMissingSourceIdentities(t *testing.T) {
 			absolute := root + string(filepath.Separator) + relative
 			fileURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(absolute)}).String()
 			want := filepath.Join(canonical, filepath.FromSlash(tc.rel))
-			for _, source := range []string{relative, absolute, fileURL} {
+			for _, source := range []string{relative, absolute, fileURL, "FILE" + fileURL[4:], "FiLe" + fileURL[4:]} {
 				id, file, err := fileIdentity(root, source)
 				if err != nil || id != "bun:"+tc.rel || file != want {
 					t.Errorf("source %q: id=%q file=%q err=%v; want %q at %q", source, id, file, err, "bun:"+tc.rel, want)
@@ -129,10 +129,11 @@ func TestRealBunLocalhostAndMissingSourceLocations(t *testing.T) {
 	requireBun(t)
 	root := t.TempDir()
 	writeBunFiles(t, root, map[string]string{
-		"package.json":    bunScriptPackage(t, "bun test"),
-		"actual/dir/keep": "",
-		"actual/local.js": "mapped source",
-		"missing.js":      "unrelated source",
+		"package.json":           bunScriptPackage(t, "bun test"),
+		"actual/dir/keep":        "",
+		"actual/local.js":        "mapped source",
+		"actual/local space%.js": "mapped source",
+		"missing.js":             "unrelated source",
 	})
 	if err := os.Symlink(filepath.Join("actual", "dir"), filepath.Join(root, "link")); err != nil {
 		t.Fatal(err)
@@ -150,6 +151,16 @@ func TestRealBunLocalhostAndMissingSourceLocations(t *testing.T) {
 			name:   "uppercase local authority",
 			source: (&url.URL{Scheme: "file", Host: "LOCALHOST", Path: filepath.ToSlash(filepath.Join(root, "actual", "local.js"))}).String(),
 			want:   filepath.Join(canonical, "actual", "local.js"),
+		},
+		{
+			name:   "uppercase file scheme",
+			source: (&url.URL{Scheme: "FILE", Host: "LOCALHOST", Path: filepath.ToSlash(filepath.Join(root, "actual", "local.js"))}).String(),
+			want:   filepath.Join(canonical, "actual", "local.js"),
+		},
+		{
+			name:   "mixed file scheme and encoded path",
+			source: (&url.URL{Scheme: "FiLe", Path: filepath.ToSlash(filepath.Join(root, "actual", "local space%.js"))}).String(),
+			want:   filepath.Join(canonical, "actual", "local space%.js"),
 		},
 		{
 			name:   "missing mapped leaf",
@@ -184,5 +195,43 @@ func TestRealBunLocalhostAndMissingSourceLocations(t *testing.T) {
 	}
 	if diagnostic := session.Get(runtimeID); diagnostic != nil {
 		t.Fatalf("ordinary mapped failures produced a runtime diagnostic: %+v", diagnostic)
+	}
+}
+
+func TestParserMixedCaseFileURLBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		source, want string
+		wantErr      bool
+	}{
+		{source: "FILE://LOCALHOST/PROJECT/mapped%20file.ts", want: "/PROJECT/mapped file.ts"},
+		{source: "FiLe:///PROJECT/mapped%25file.ts", want: "/PROJECT/mapped%file.ts"},
+		{source: "FiLe://example.invalid/PROJECT/remote.ts"},
+		{source: "FiLe:generated.ts", want: "/PROJECT/FiLe:generated.ts"},
+		{source: "FiLe:///PROJECT/bad%zz.ts", wantErr: true},
+		{source: "FILE:", wantErr: true},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			p := newRunParser("/PROJECT", func(event.Event) {})
+			failure, err := p.errorDetail([]byte(`{"message":"mapped failure","urls":["` + tc.source + `"],"lineColumns":[4,8]}`))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("malformed local URL metadata was silently accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if failure.Message != "mapped failure" {
+				t.Fatalf("source metadata changed failure detail: %+v", failure)
+			}
+			if tc.want == "" {
+				if len(failure.Frames) != 0 {
+					t.Fatalf("remote source supplied a local navigation target: %+v", failure.Frames)
+				}
+			} else if len(failure.Frames) != 1 || failure.Frames[0] != (event.Frame{File: tc.want, Line: 4, Col: 8}) {
+				t.Fatalf("mapped failure frame = %+v; want %q:4:8", failure.Frames, tc.want)
+			}
+		})
 	}
 }

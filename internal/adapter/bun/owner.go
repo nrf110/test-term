@@ -8,14 +8,15 @@ import (
 	"strings"
 )
 
-// The additional native preload runs after project preloads and before test files.
+// Compile the additional native preload through the inspector before project
+// preloads register file-loader plugins. Bun's module cache then evaluates it in
+// the normal preload order, after project preloads and before test files, without
+// sending adapter code through project transformations or changing their imports.
 // Bun calls the JSC loader for every entrypoint, even when all imports are cached
 // or extensionless paths bypass plugin dispatch. Observe before evaluation.
 // Debugger probes and declarations share the ordered inspector socket, without
 // calling project-controlled console methods or writing control data to stdout.
 // Native hooks bracket execution with acknowledged inspector flush barriers.
-// Compile the observer from a string after project plugins transform its preload:
-// minifiers must not rename the symbolic probe function or its parameter.
 const entrypointProbeID = 1
 
 const entrypointObserver = `
@@ -106,6 +107,11 @@ func writeEntrypointObserver(dir, prefix string) (string, error) {
 	// included, so adapter instrumentation cannot change coverage thresholds.
 	observerDir := filepath.Join(dir, "node_modules", "tt-bun-observer")
 	if err := os.MkdirAll(observerDir, 0700); err != nil {
+		return "", err
+	}
+	// Bun canonicalizes preload paths; compile under the same module-cache key.
+	observerDir, err := filepath.EvalSymlinks(observerDir)
+	if err != nil {
 		return "", err
 	}
 	path := filepath.Join(observerDir, "observer.js")

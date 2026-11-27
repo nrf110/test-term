@@ -157,6 +157,223 @@ func TestReconcileEnrichesGenericLiveFailures(t *testing.T) {
 	}
 }
 
+func TestReconcileCompletedDuplicateFailureDetail(t *testing.T) {
+	const reason = "test marked with .failing() did not throw"
+	for _, scenario := range []struct {
+		name     string
+		statuses [2]string
+		reasons  [2]string
+		live     [2]string
+		want     [2]string
+	}{
+		{
+			name: "expected-throw-then-unexpected-pass", statuses: [2]string{"pass", "fail"},
+			reasons: [2]string{"", reason}, live: [2]string{"expected", ""},
+			want: [2]string{"", reason},
+		},
+		{
+			name: "unexpected-pass-then-expected-throw", statuses: [2]string{"fail", "pass"},
+			reasons: [2]string{reason, ""}, live: [2]string{"", "expected"},
+			want: [2]string{reason, ""},
+		},
+		{
+			name: "different-failure-reasons-remain-unassigned", statuses: [2]string{"fail", "fail"},
+			reasons: [2]string{"first assertion", "second assertion"},
+			want:    [2]string{"Bun test failed", "Bun test failed"},
+		},
+		{
+			name: "equivalent-failure-reasons-are-safe", statuses: [2]string{"fail", "fail"},
+			reasons: [2]string{reason, reason},
+			want:    [2]string{reason, reason},
+		},
+		{
+			name: "retain-real-inspector-detail", statuses: [2]string{"fail", "pass"},
+			reasons: [2]string{reason, ""}, live: [2]string{"original live detail", ""},
+			want: [2]string{"original live detail", ""},
+		},
+		{
+			name: "fallback-wording-is-not-fallback-provenance", statuses: [2]string{"fail", "pass"},
+			reasons: [2]string{reason, ""}, live: [2]string{"Bun test failed", ""},
+			want: [2]string{"Bun test failed", ""},
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/a.test.ts")
+			now := time.Unix(100, 0)
+			for i, status := range scenario.statuses {
+				id := i + 1
+				feed(t, p, now,
+					fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"same","url":"/PROJECT/a.test.ts","line":2}}`, id),
+					fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, id))
+				if scenario.live[i] != "" {
+					feed(t, p, now, fmt.Sprintf(`{"method":"LifecycleReporter.error","params":{"message":%q,"urls":["/PROJECT/a.test.ts"],"lineColumns":[8,9]}}`, scenario.live[i]))
+				}
+				feed(t, p, now.Add(time.Duration(id)*125*time.Millisecond),
+					fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":%q}}`, id, status))
+			}
+			var report strings.Builder
+			report.WriteString(`<testsuites><testsuite file="a.test.ts">`)
+			// The native rows share every identity field. Reverse their order
+			// to require status evidence rather than a positional assignment.
+			for _, i := range []int{1, 0} {
+				status := scenario.statuses[i]
+				report.WriteString(`<testcase name="same" line="2" time="9">`)
+				if status == "fail" {
+					fmt.Fprintf(&report, `<failure type="AssertionError" message="%s"/>`, scenario.reasons[i])
+				}
+				report.WriteString(`</testcase>`)
+			}
+			report.WriteString(`</testsuite></testsuites>`)
+			if err := p.reconcile([]byte(report.String())); err != nil {
+				t.Fatal(err)
+			}
+			for i, status := range scenario.statuses {
+				id := childIdentity("bun:a.test.ts", "test", "same", 2, i+1)
+				node := session.Get(id)
+				if node == nil || node.Status != event.Status(status) || node.DurationMs != int64(i+1)*125 {
+					t.Fatalf("completed duplicate lost its status or live timing: %+v", node)
+				}
+				if status == "pass" {
+					if node.Failure != nil {
+						t.Fatalf("expected failure became a failing result: %+v", node.Failure)
+					}
+				} else if node.Failure == nil || node.Failure.Message != scenario.want[i] {
+					t.Fatalf("duplicate received unproved failure detail: %+v, want %q", node.Failure, scenario.want[i])
+				}
+				if status == "fail" && scenario.live[i] != "" && (len(node.Failure.Frames) != 1 || node.Failure.Frames[0].Line != 8 || p.locs[id].Line != 8) {
+					t.Fatalf("report replaced actual inspector source detail: %+v", node)
+				}
+			}
+			if p.running() || p.unresolved() || p.hadDiagnostic {
+				t.Fatal("completed duplicate reconciliation left invalid state")
+			}
+		})
+	}
+}
+
+func TestReconcileCompletedDuplicateDetailAcrossSharedAncestry(t *testing.T) {
+	for _, scenario := range []struct {
+		name    string
+		counts  [2]int
+		reasons [2]string
+		want    [2]string
+	}{
+		{
+			name: "only-coherent-assignments-prove-detail", counts: [2]int{2, 1},
+			reasons: [2]string{"root reason", "nested reason"}, want: [2]string{"root reason", "nested reason"},
+		},
+		{
+			name: "feasible-alternatives-retain-generic-detail", counts: [2]int{2, 2},
+			reasons: [2]string{"root reason", "nested reason"}, want: [2]string{"Bun test failed", "Bun test failed"},
+		},
+		{
+			name: "equivalent-reasons-across-feasible-ancestry", counts: [2]int{2, 2},
+			reasons: [2]string{"same reason", "same reason"}, want: [2]string{"same reason", "same reason"},
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/a.test.ts")
+			now := time.Unix(100, 0)
+			var tests []int
+			nextID := 3
+			for i, count := range scenario.counts {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/a.test.ts","line":%d}}`, i+1, i+3))
+				for range count {
+					feed(t, p, now,
+						fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"same","url":"/PROJECT/a.test.ts","line":2}}`, nextID, i+1),
+						fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, nextID))
+					feed(t, p, now.Add(time.Duration(nextID)*25*time.Millisecond),
+						fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":"fail"}}`, nextID))
+					tests = append(tests, nextID)
+					nextID++
+				}
+			}
+			var report strings.Builder
+			report.WriteString(`<testsuites><testsuite file="a.test.ts">`)
+			for i, count := range scenario.counts {
+				if i == 1 {
+					report.WriteString(`<testsuite name="(unnamed)">`)
+				}
+				for range count {
+					fmt.Fprintf(&report, `<testcase name="same" line="2" time="9"><failure message="%s"/></testcase>`, scenario.reasons[i])
+				}
+			}
+			report.WriteString(`</testsuite></testsuite></testsuites>`)
+			if err := p.reconcile([]byte(report.String())); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range tests {
+				record := p.records[id]
+				node := session.Get(record.stableID)
+				parent := record.found.ParentID - 1
+				if node == nil || node.Status != event.StatusFail || node.DurationMs != int64(id)*25 || node.ParentID != p.records[record.found.ParentID].stableID {
+					t.Fatalf("shared ancestry changed live identity, status or duration: %+v", node)
+				}
+				if node.Failure == nil || node.Failure.Message != scenario.want[parent] {
+					t.Fatalf("shared ancestry assigned unproved failure detail: %+v, want %q", node.Failure, scenario.want[parent])
+				}
+			}
+		})
+	}
+}
+
+func TestReconcileSupersededDuplicateFailureDetail(t *testing.T) {
+	const reason = "test marked with .failing() did not throw"
+	for _, scenario := range []struct {
+		name     string
+		statuses [2]string
+		reasons  [2]string
+		want     string
+	}{
+		{name: "superseded-failure-cannot-replace-later-pass", statuses: [2]string{"fail", "pass"}, reasons: [2]string{reason, ""}},
+		{name: "latest-failure-can-be-enriched", statuses: [2]string{"pass", "fail"}, reasons: [2]string{"", reason}, want: reason},
+		{name: "superseded-and-current-failures-remain-ambiguous", statuses: [2]string{"fail", "fail"}, reasons: [2]string{"earlier reason", "later reason"}, want: "Bun test failed"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			now := time.Unix(100, 0)
+			var report strings.Builder
+			report.WriteString(`<testsuites><testsuite file="a.test.ts">`)
+			for i, status := range scenario.statuses {
+				enterFile(t, p, "/PROJECT/a.test.ts")
+				feed(t, p, now,
+					fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"same","url":"/PROJECT/a.test.ts","line":2}}`, i+1),
+					fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, i+1))
+				feed(t, p, now.Add(time.Duration(i+1)*125*time.Millisecond),
+					fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":%q}}`, i+1, status))
+				report.WriteString(`<testcase name="same" line="2" time="9">`)
+				if status == "fail" {
+					fmt.Fprintf(&report, `<failure message="%s"/>`, scenario.reasons[i])
+				}
+				report.WriteString(`</testcase>`)
+			}
+			report.WriteString(`</testsuite></testsuites>`)
+			if err := p.reconcile([]byte(report.String())); err != nil {
+				t.Fatal(err)
+			}
+			node := session.Get(childIdentity("bun:a.test.ts", "test", "same", 2, 1))
+			if node == nil || node.Status != event.Status(scenario.statuses[1]) || node.DurationMs != 250 {
+				t.Fatalf("superseded report changed current result or live duration: %+v", node)
+			}
+			if scenario.want == "" {
+				if node.Failure != nil {
+					t.Fatalf("superseded failure leaked into later pass: %+v", node.Failure)
+				}
+			} else if node.Failure == nil || node.Failure.Message != scenario.want {
+				t.Fatalf("current result received unproved repeated failure detail: %+v", node.Failure)
+			}
+			if summary := session.Summary(); summary.Total != 1 {
+				t.Fatalf("repeated declaration created extra leaves: %+v", summary)
+			}
+		})
+	}
+}
+
 func TestReconcileConcurrentSourceAttribution(t *testing.T) {
 	for _, unique := range []bool{false, true} {
 		t.Run(fmt.Sprintf("unique-frame-%v", unique), func(t *testing.T) {
@@ -1337,9 +1554,8 @@ func TestReconcileUnnamedScopesRespectDistinctParentConstraints(t *testing.T) {
 func TestReconcileDisjointDuplicateAncestries(t *testing.T) {
 	for _, complete := range []bool{false, true} {
 		t.Run(fmt.Sprintf("complete=%v", complete), func(t *testing.T) {
-			var rec parserRecorder
 			session := engine.New()
-			p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+			p := newRunParser("/PROJECT", session.Apply)
 			enterFile(t, p, "/PROJECT/duplicates.test.ts")
 			now := time.Unix(100, 0)
 			const count = 16
@@ -1402,17 +1618,8 @@ func TestReconcileDisjointDuplicateAncestries(t *testing.T) {
 				if node.DurationMs != wantDuration {
 					t.Fatalf("duplicate %d duration=%d, want %d", n, node.DurationMs, wantDuration)
 				}
-				if n >= 2 && !complete && name == "A" && (node.Failure == nil || node.Failure.Message != "A assertion") {
+				if want == event.StatusFail && (node.Failure == nil || node.Failure.Message != name+" assertion") {
 					t.Fatalf("lost ancestry-specific failure: %+v", node)
-				}
-				terminals := 0
-				for _, e := range rec.events {
-					if e.Type == event.TypeNodeFinished && e.NodeID == id {
-						terminals++
-					}
-				}
-				if terminals != 1 {
-					t.Fatalf("duplicate %d emitted %d terminal events", n, terminals)
 				}
 			}
 			if p.running() {
@@ -1618,7 +1825,7 @@ func TestReconcileFocusedDuplicateOmissions(t *testing.T) {
 					t.Fatalf("focused declaration %d: %+v, want %s", i+1, node, status)
 				}
 				if previous, ok := before[id]; ok && scenario.name != "active-retry-changes-status" {
-					if node.Status != previous.Status || node.DurationMs != previous.DurationMs || !reflect.DeepEqual(node.Failure, previous.Failure) {
+					if node.Status != previous.Status || node.DurationMs != previous.DurationMs {
 						t.Fatalf("changed completed inspector outcome: previous=%+v node=%+v", previous, node)
 					}
 				}

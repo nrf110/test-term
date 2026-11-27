@@ -166,10 +166,10 @@ func runsBunTests(source string) bool {
 				continue
 			}
 		}
-		if word == "esac" && len(cases) > 0 && shellFunctionKeywordPrefix(words) {
+		if word == "esac" && len(cases) > 0 && shellFunctionKeywordPrefix(words, word) {
 			cases = cases[:len(cases)-1]
 		}
-		if word == "[[" && shellFunctionKeywordPrefix(words) {
+		if word == "[[" && shellFunctionKeywordPrefix(words, word) {
 			// Conditional logical operators combine expressions, not shell
 			// commands. Keep the whole condition in its reserved-word position.
 			end, ok = shellOpaqueScope(source, end, ']', shellConditional, false)
@@ -184,7 +184,7 @@ func runsBunTests(source string) bool {
 		// outside our command-prefix subset (case arms, background jobs, or
 		// zsh modifiers and multiple names). Never expose their bodies.
 		// Disambiguate the optional keyword at its own command boundary.
-		keyword := word == "function" && shellFunctionKeywordPrefix(words)
+		keyword := word == "function" && shellFunctionKeywordPrefix(words, word)
 		if !shellAssignment(word) {
 			var definition bool
 			end, definition, ok = shellFunctionDefinition(source, end, keyword)
@@ -204,7 +204,7 @@ func runsBunTests(source string) bool {
 				continue
 			}
 		}
-		if word == "case" && shellFunctionKeywordPrefix(words) {
+		if word == "case" && shellFunctionKeywordPrefix(words, word) {
 			cases = append(cases, shellCaseWord)
 			words = append(words, word)
 			i = end
@@ -384,7 +384,7 @@ func shellFunctionPrefixStart(words []string) int {
 	// remains an argument after a pipeline, background job, or case pattern.
 	for i := len(words) - 1; i >= 0; i-- {
 		parenthesizedPattern := strings.HasPrefix(words[i], "(") && strings.HasSuffix(words[i], ")") &&
-			(i == 0 || i >= 3 && words[i-3] == "case" && words[i-1] == "in" && shellFunctionKeywordPrefix(words[:i-3]))
+			(i == 0 || i >= 3 && words[i-3] == "case" && words[i-1] == "in" && shellFunctionKeywordPrefix(words[:i-3], "case"))
 		if words[i] == "|" || words[i] == "&" || words[i] == ")" || parenthesizedPattern {
 			return i + 1
 		}
@@ -394,13 +394,18 @@ func shellFunctionPrefixStart(words []string) int {
 
 // Reserved words, redirections, and command modifiers can prefix the function
 // keyword without becoming supported literal Bun command prefixes.
-func shellFunctionKeywordPrefix(words []string) bool {
+// next is the pending reserved word, so a named coprocess can establish its
+// case-pattern or conditional scope before that opener enters words.
+func shellFunctionKeywordPrefix(words []string, next string) bool {
 	words = words[shellFunctionPrefixStart(words):]
 	for i := 0; i < len(words); i++ {
 		word := words[i]
 		switch word {
 		case "time":
 			if i+1 < len(words) && words[i+1] == "-p" {
+				i++
+			}
+			if i+1 < len(words) && words[i+1] == "--" {
 				i++
 			}
 		case "command", "builtin", "exec":
@@ -421,7 +426,18 @@ func shellFunctionKeywordPrefix(words []string) bool {
 				return false
 			}
 			i++ // zsh's repeat count precedes the command.
-		case "for", "foreach":
+		case "for", "select":
+			// Without an explicit word list, do directly follows the
+			// iterator name; it need not follow a command separator.
+			if i+2 < len(words) && words[i+2] == "do" {
+				i += 2
+				continue
+			}
+			if word == "select" {
+				return false
+			}
+			fallthrough
+		case "foreach":
 			if word == "for" && i+1 < len(words) && strings.HasPrefix(words[i+1], "(") {
 				header := words[i+1]
 				second := shellContinuationEnd(header, 1)
@@ -461,10 +477,22 @@ func shellFunctionKeywordPrefix(words []string) bool {
 				return false
 			}
 		case "coproc":
-			// Bash permits a name only before a coprocess brace body.
-			// Do not consume ordinary command names or their arguments.
-			if i+2 < len(words) && words[i+2] == "{" {
-				i++
+			// Bash permits a name before any compound shell command,
+			// not before an ordinary command and its arguments.
+			if i+1 < len(words) {
+				compound := next
+				if i+2 < len(words) {
+					compound = words[i+2]
+				}
+				switch compound {
+				case "{", "if", "while", "until", "for", "select", "case", "[[":
+					i++
+				default:
+					if strings.HasPrefix(compound, "(") && strings.HasSuffix(compound, ")") ||
+						strings.HasPrefix(compound, "[[") && strings.HasSuffix(compound, "]]") {
+						i++
+					}
+				}
 			}
 		case "then", "else", "do", "always", "!", "{", "noglob", "nocorrect":
 		default:

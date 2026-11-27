@@ -112,6 +112,8 @@ conditionals (including negated bracket conditions and later `else` branches),
 multi-iterator short `for`/`foreach` headers, arithmetic short loops, named `coproc`
 commands, `repeat` prefixes, `always` cleanup blocks, parenthesized `case` arms,
 multiple zsh names, and negation, `time`, grouping, or zsh modifiers.
+This includes delimiter-free `for`/`select name do` headers, Bash `time --` and
+`time -p --` prefixes, and named coprocesses with non-brace compound commands.
 Case-arm patterns, including literal `function` names and nested cases, remain data
 rather than function declarations; real function bodies inside arms stay opaque.
 `command -v`/`-V` operands remain ordinary query arguments. Conditional `[[ ... ]]`
@@ -177,6 +179,9 @@ continuations. Direct `require` calls may include Bun's ignored extra arguments;
 dynamic imports retain their own argument boundaries. Conditional assertions and
 defaulted generic function assertions preserve executable module calls.
 Infix `as`/`satisfies` assertions do not turn runtime comparisons into type arguments.
+Prefix and infix function-type assertions keep erased parameter/return syntax out
+of runtime arrow scopes, preserving division and the actual operand's `await`
+regexp context.
 ASI after a completed assertion restores `await`/`yield` regexp context without
 terminating unfinished multiline types.
 Defaulted generic async arrows retain their async scope; switch-case colons restore
@@ -230,14 +235,16 @@ commands or suppress valid native-test commands in other entries.
 Bun-compatible TOML table reopenings merge distinct fields in source order without
 reparsing or retaining growing document prefixes. A leading BOM and native CR/U+2028/
 U+2029 syntax line separators and semicolon-prefixed comment lines are accepted
-without rewriting quoted values. Same-line assignments, quoted-key colon assignments,
-and native bare string values (including `@`-prefixed names and `inf`/`nan`),
+without rewriting quoted values. Same-line assignments, even without intervening
+whitespace, quoted-key colon assignments, and native bare string values (including
+`@`-prefixed names and `inf`/`nan`),
 identity escapes,
 zero-padded braced Unicode escapes, and multiline continuations retain Bun's root
 semantics, including Bun 1.3.5's swapped tab/form-feed escapes.
 Multiline strings preserve their initial newline. Legacy-octal and uppercase-radix
-integers, and fractional values such as `.5` and `1.`, normalize without changing
-their native values; wide integers follow native floating-point rounding.
+integers, signed numbers with horizontal whitespace after their sign, and fractional
+values such as `.5` and `1.`, normalize without changing their native values;
+wide integers follow native floating-point rounding.
 Duplicate values and scalar/table conflicts remain configuration errors.
 Non-string `test.root` values use the project root, matching native Bun.
 Non-table `test` settings are ignored and do not themselves enable Bun detection.
@@ -248,6 +255,8 @@ file can itself be the configured root. macOS case aliases resolve to the same
 physical identities and source locations. Existing symlink prefixes resolve before
 parent (`..`) components are collapsed, including project marker lookups, nearest
 project boundaries, mapped sources that do not exist on disk, and configured roots.
+Local file URLs accept case-insensitive schemes and `localhost` authorities;
+remote-authority URLs do not become navigation targets.
 File IDs escape `%`
 and `:` without changing displayed filenames, keeping raw paths distinct from
 generated suite/test IDs. Symlink entrypoints retain their runnable filenames for
@@ -298,11 +307,14 @@ bypass teardown, when live declarations establish their identities.
 Uniquely owned report reasons also enrich generic live failures, including
 unexpectedly passing `.failing` tests and assertion-count mismatches, without replacing
 actual inspector error details or live durations.
-An additional temporary native preload installs the observer after project preloads,
-without rewriting project files or configuration. Auto-continuing debugger probes
-target a nonce-named function rather than a source line. The preload compiles the
-observer from a quoted body after project JavaScript transforms, preserving its
-control identifiers through minification as well as inserted or reformatted code.
+For completed duplicates, status and ancestry constrain report ownership; generic
+failure detail is enriched only when every feasible assignment agrees on it.
+An additional temporary native preload evaluates the observer after project preloads,
+without rewriting project files or configuration. The inspector precompiles only
+the adapter module before project preloads run, using its canonical preload path
+as the module-cache key. Project file-loader transformations therefore never receive
+the observer source, without disabling project plugins or changing teardown order.
+Auto-continuing debugger probes target a nonce-named function rather than a source line.
 Probes carry ordered control messages independently of project console mocks,
 without printing or filtering user output. Observer code remains excluded from
 project coverage.

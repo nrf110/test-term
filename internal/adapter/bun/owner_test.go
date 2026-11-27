@@ -44,6 +44,7 @@ func ownershipObserver(t *testing.T, r *inspectorRun) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	r.observerPath = path
 	return path
 }
 
@@ -122,6 +123,91 @@ plugin({name:'user-fixture',setup(build){
 	}
 	if !strings.Contains(output.String(), "user preload output") || strings.Contains(output.String(), "__tt_bun_owner_") {
 		t.Fatalf("observer changed visible user output:\n%s", output.String())
+	}
+}
+
+func TestRealBunOwnershipObserverIsolatedFromProjectTransforms(t *testing.T) {
+	requireBun(t)
+	for _, tc := range []struct {
+		name   string
+		filter string
+	}{
+		{name: "javascript", filter: `/\.js$/`},
+		{name: "every file module", filter: `/.*/`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := ownershipProject(t)
+			writeBunFiles(t, dir, map[string]string{
+				"bunfig.toml": "[test]\npreload = ['./first.ts', './second.ts']\n",
+				"first.ts": `import {plugin} from 'bun';
+import {readFileSync} from 'node:fs';
+import {afterAll} from 'bun:test';
+globalThis.preloadOrder = ['first'];
+afterAll(() => console.log('FIRST-GLOBAL-DONE'));
+plugin({name:'project-runtime-injection',setup(build){
+  build.onLoad({filter:` + tc.filter + `},args=>({
+    loader:'js',
+    contents:"import './runtime.ts';\n"+readFileSync(args.path,'utf8')
+  }));
+}});
+`,
+				"second.ts": `import {afterAll} from 'bun:test';
+globalThis.preloadOrder.push('second');
+afterAll(() => console.log('SECOND-GLOBAL-DONE'));
+`,
+				"runtime.ts": `globalThis.injected = 42;`,
+				"factory.js": `import {test,expect} from 'bun:test';
+export function register() {
+  test('transformed factory',()=>expect(globalThis.injected).toBe(42));
+}
+`,
+				"main.test.js": `import {test,expect,afterAll} from 'bun:test';
+import {register} from './factory.js';
+test('native transformed',()=>{
+  expect(globalThis.injected).toBe(42);
+  expect(globalThis.preloadOrder).toEqual(['first','second']);
+});
+register();
+afterAll(() => console.log('LOCAL-DONE'));
+`,
+			})
+			a := New()
+			s := engine.New()
+			ctx := runContext(t)
+			if err := a.Discover(ctx, dir, s.Apply); err != nil {
+				t.Fatal(err)
+			}
+			var output strings.Builder
+			if err := a.Run(ctx, dir, adapter.Selection{}, func(e event.Event) {
+				s.Apply(e)
+				if e.Type == event.TypeOutput {
+					output.WriteString(e.Text)
+				}
+			}); err != nil {
+				t.Fatalf("adapter module entered project transform pipeline: %v\n%s", err, output.String())
+			}
+			if sum := s.Summary(); sum.Total != 2 || sum.Passed != 2 || sum.Failed != 0 || sum.Errored != 0 {
+				t.Fatalf("project transform results: %+v\n%s", sum, output.String())
+			}
+			if node := s.Get(runtimeID); node != nil {
+				t.Fatalf("project transform produced a runtime diagnostic: %+v", node)
+			}
+			for _, name := range []string{"native transformed", "transformed factory"} {
+				node := named(t, s, name)
+				if node.ParentID != "bun:main.test.js" || node.Status != event.StatusPass {
+					t.Fatalf("project transform changed entrypoint ownership: %+v", node)
+				}
+			}
+			factory := named(t, s, "transformed factory")
+			if factory.Location == nil || factory.Location.File != filepath.Join(dir, "factory.js") {
+				t.Fatalf("project transform lost declaration source: %+v", factory)
+			}
+			text := output.String()
+			local, first, second := strings.Index(text, "LOCAL-DONE"), strings.Index(text, "FIRST-GLOBAL-DONE"), strings.Index(text, "SECOND-GLOBAL-DONE")
+			if local < 0 || first <= local || second <= first {
+				t.Fatalf("project teardown order changed:\n%s", text)
+			}
+		})
 	}
 }
 

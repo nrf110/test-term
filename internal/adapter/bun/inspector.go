@@ -70,6 +70,7 @@ type inspectorRun struct {
 	stderr       string
 	line         string
 	endpoint     string
+	observerPath string
 	nextRequest  int
 }
 
@@ -152,7 +153,7 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 	args = append(args, "--reporter=junit", "--reporter-outfile="+reportPath, "--preload="+observerPath)
 	childCtx, cancel := context.WithCancel(ctx)
 	ioCtx, stopIO := context.WithCancel(context.Background())
-	r := &inspectorRun{parser: p, emit: emit, events: make(chan inspectorEvent, 256), ioCtx: ioCtx, stopIO: stopIO, cancel: cancel}
+	r := &inspectorRun{parser: p, emit: emit, events: make(chan inspectorEvent, 256), ioCtx: ioCtx, stopIO: stopIO, cancel: cancel, observerPath: observerPath}
 	cmd := exec.CommandContext(childCtx, "bun", args...)
 	cmd.Dir = dir
 	if err := r.start(cmd); err != nil {
@@ -398,56 +399,77 @@ func (r *inspectorRun) initialize(ctx context.Context) error {
 		{"Debugger.setPauseOnDebuggerStatements", map[string]bool{"enabled": false}},
 		{"Debugger.setPauseOnExceptions", map[string]string{"state": "none"}},
 		{"LifecycleReporter.enable", nil}, {"TestReporter.enable", nil},
-		{"Inspector.initialized", nil},
 	}
-	r.nextRequest = len(commands)
 	r.parser.flush = r.flush
-	for i, c := range commands {
-		request := inspectorRequest{i + 1, c.method, c.params}
-		if err := wsjson.Write(ctx, conn, request); err != nil {
+	for _, c := range commands {
+		if _, err := r.initializeRequest(ctx, c.method, c.params); err != nil {
 			return err
 		}
-		replied := false
-		for !replied {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case e := <-r.events:
-				if e.kind == "message" {
-					var reply struct {
-						ID     int             `json:"id"`
-						Error  json.RawMessage `json:"error"`
-						Result struct {
-							WasThrown bool `json:"wasThrown"`
-							Result    struct {
-								Description string `json:"description"`
-							} `json:"result"`
+	}
+	// Load and compile only the adapter's module before project preloads can
+	// install file-loader transformations. Do not evaluate it here: native
+	// preload evaluation must still follow every configured project preload.
+	expression := fmt.Sprintf("Promise.resolve(Loader.loadModule(%q, undefined, undefined))", r.observerPath)
+	promiseID, err := r.initializeRequest(ctx, "Runtime.evaluate", map[string]string{"expression": expression})
+	if err != nil {
+		return err
+	}
+	if promiseID == "" {
+		return errors.New("compiling Bun entrypoint observer did not return a promise")
+	}
+	if _, err := r.initializeRequest(ctx, "Runtime.awaitPromise", map[string]any{"promiseObjectId": promiseID, "returnByValue": true}); err != nil {
+		return err
+	}
+	_, err = r.initializeRequest(ctx, "Inspector.initialized", nil)
+	return err
+}
+
+// Initialization and barrier acknowledgements share one monotonically increasing
+// request sequence, including notifications received while awaiting a reply.
+func (r *inspectorRun) initializeRequest(ctx context.Context, method string, params any) (string, error) {
+	r.nextRequest++
+	requestID := r.nextRequest
+	if err := wsjson.Write(ctx, r.conn, inspectorRequest{requestID, method, params}); err != nil {
+		return "", err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case e := <-r.events:
+			if e.kind == "message" {
+				var reply struct {
+					ID     int             `json:"id"`
+					Error  json.RawMessage `json:"error"`
+					Result struct {
+						WasThrown bool `json:"wasThrown"`
+						Result    struct {
+							ObjectID    string `json:"objectId"`
+							Description string `json:"description"`
 						} `json:"result"`
-					}
-					if err := json.Unmarshal(e.data, &reply); err != nil {
-						return err
-					}
-					if len(reply.Error) > 0 && string(reply.Error) != "null" {
-						return fmt.Errorf("%s: %s", c.method, reply.Error)
-					}
-					if reply.ID == i+1 {
-						if reply.Result.WasThrown {
-							return fmt.Errorf("%s: %s", c.method, reply.Result.Result.Description)
-						}
-						replied = true
-						continue
-					}
+					} `json:"result"`
 				}
-				if err := r.consume(e); err != nil {
-					return err
+				if err := json.Unmarshal(e.data, &reply); err != nil {
+					return "", err
 				}
-				if r.waitSeen && i < len(commands)-1 {
-					return fmt.Errorf("Bun exited during inspector initialization: %v", r.waitErr)
+				if len(reply.Error) > 0 && string(reply.Error) != "null" {
+					return "", fmt.Errorf("%s: %s", method, reply.Error)
 				}
+				if reply.ID == requestID {
+					if reply.Result.WasThrown {
+						return "", fmt.Errorf("%s: %s", method, reply.Result.Result.Description)
+					}
+					return reply.Result.Result.ObjectID, nil
+				}
+			}
+			if err := r.consume(e); err != nil {
+				return "", err
+			}
+			if r.waitSeen && method != "Inspector.initialized" {
+				return "", fmt.Errorf("Bun exited during inspector initialization: %v", r.waitErr)
 			}
 		}
 	}
-	return nil
 }
 
 // A native hook remains pending until every preceding declaration/result has

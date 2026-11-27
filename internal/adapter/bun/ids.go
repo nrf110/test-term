@@ -16,11 +16,11 @@ const runtimeID = "bun:/runtime"
 // project-relative identity. Existing aliases resolve to the filesystem's spelling
 // so Bun's canonical runtime paths match discovery on case-insensitive volumes.
 func fileIdentity(root, path string) (id string, abs string, err error) {
-	if path == "file:" {
+	if strings.EqualFold(path, "file:") {
 		return "", "", fmt.Errorf("Bun file URL has no path")
 	}
 	// Opaque file:relative names are valid raw paths, not absolute file URLs.
-	if strings.HasPrefix(path, "file:/") {
+	if len(path) > len("file:") && strings.EqualFold(path[:len("file:")], "file:") && path[len("file:")] == '/' {
 		parsed, parseErr := url.Parse(path)
 		if parseErr != nil {
 			return "", "", parseErr

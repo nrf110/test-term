@@ -2422,6 +2422,103 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			},
 		)
 	}
+	// These are inert detection fixtures, including modern Bash grammar that
+	// need not be supported by the host shell.
+	for _, prefix := range []struct {
+		name string
+		text string
+		tail string
+	}{
+		{"delimiter-free for", "for arg do", "done; "},
+		{"delimiter-free select", "select arg do", "done; "},
+		{"time option terminator", "time --", ""},
+		{"portable time option terminator", "time -p --", ""},
+		{"named conditional coprocess", "coproc worker if", "then :; fi; wait; "},
+	} {
+		cases = append(cases,
+			scriptCase{
+				name:    prefix.name + " keeps uninvoked keyword function opaque",
+				command: prefix.text + ` function prepare { :; bun test; }; ` + prefix.tail + "vitest --run",
+			},
+			scriptCase{
+				name:    prefix.name + " preserves following literal command",
+				command: prefix.text + ` function prepare { :; bun test; }; ` + prefix.tail + "bun test",
+				want:    true,
+			},
+			scriptCase{
+				name:    prefix.name + " preserves ordinary function argument",
+				command: prefix.text + ` printf function; ` + prefix.tail + "bun test",
+				want:    true,
+			},
+			scriptCase{
+				name:    prefix.name + " keeps quoted function text opaque",
+				command: prefix.text + ` printf '%s' 'function prepare { :; bun test; }'; ` + prefix.tail + "vitest --run",
+			},
+			scriptCase{
+				name:    prefix.name + " does not broaden literal Bun prefixes",
+				command: prefix.text + ` bun test; ` + prefix.tail + "vitest --run",
+			},
+		)
+	}
+	cases = append(cases,
+		scriptCase{
+			name:    "for explicit word list does not reserve function argument",
+			command: `for arg in do function; do printf done; done; bun test`,
+			want:    true,
+		},
+		scriptCase{
+			name:    "select explicit word list does not reserve function argument",
+			command: `select arg in do function; do printf done; done; bun test`,
+			want:    true,
+		},
+		scriptCase{
+			name:    "ordinary time terminator argument is not a function prefix",
+			command: `printf time -- function; bun test`,
+			want:    true,
+		},
+		scriptCase{
+			name:    "ordinary coproc argument is not a compound prefix",
+			command: `printf coproc worker if function; bun test`,
+			want:    true,
+		},
+		scriptCase{
+			name:    "named coprocess case keeps uninvoked function opaque",
+			command: `coproc worker case x in x) function prepare { :; bun test; };; esac; wait; vitest --run`,
+		},
+		scriptCase{
+			name:    "named coprocess case preserves following literal command",
+			command: `coproc worker case x in x) function prepare { :; bun test; };; esac; wait; bun test`,
+			want:    true,
+		},
+		scriptCase{
+			name:    "named coprocess case pattern is not a function declaration",
+			command: `coproc worker case x in function) :;; *) :;; esac; wait; bun test`,
+			want:    true,
+		},
+		scriptCase{
+			name:    "named coprocess case keeps quoted command pattern opaque",
+			command: `coproc worker case x in 'x; bun test') :;; esac; wait; vitest --run`,
+		},
+		scriptCase{
+			name:    "timing terminator preserves case pattern tracking",
+			command: `time -- case x in function) :;; *) :;; esac; bun test`,
+			want:    true,
+		},
+		scriptCase{
+			name:    "delimiter-free loop preserves case pattern tracking",
+			command: `for arg do case x in function) :;; *) :;; esac; done; bun test`,
+			want:    true,
+		},
+		scriptCase{
+			name:    "named coprocess conditional keeps logical operands opaque",
+			command: `coproc worker [[ ready && bun test ]]; wait; vitest --run`,
+		},
+		scriptCase{
+			name:    "named coprocess conditional preserves following literal command",
+			command: `coproc worker [[ ready && function ]]; wait; bun test`,
+			want:    true,
+		},
+	)
 	for _, descriptor := range []string{"0", "12", "1\\\n2"} {
 		cases = append(cases,
 			scriptCase{

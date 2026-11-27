@@ -453,6 +453,7 @@ func TestBunNonTableTestConfigurationFallsBack(t *testing.T) {
 		"test='not a table'\n",
 		"test=false\n",
 		"test=42\n",
+		"test=- 1\n",
 		"test=ignored\n",
 		"test=[]\n",
 		"test=['tests']\n",
@@ -669,6 +670,13 @@ func TestBunNativeConfigurationValues(t *testing.T) {
 		{"bare array and nested inline values", "labels=[first,{name=second}]\n[test]\nroot=tests\n", "tests"},
 		{"bare reopened value", "[test]\ncoverage=false\n[test]\nroot=tests\n", "tests"},
 		{"same-line quoted root", "[test]\nroot='tests' coverage=false\n", "tests"},
+		{"adjacent quoted root", "[test]\nroot='tests'coverage=false\n", "tests"},
+		{"adjacent quoted colon keys", "[test]\n\"root\":\"tests\"\"coverage\":false\n", "tests"},
+		{"adjacent dotted key", "note='unchanged'test . 'root'='tests'\n", "tests"},
+		{"adjacent array", "[test]\nlabels=['root=wrong',{note='coverage=false'}]root='tests'\n", "tests"},
+		{"adjacent inline table", "metadata={note='root=wrong'}test={root='tests'}\n", "tests"},
+		{"adjacent multiline string", "[test]\nnote=\"\"\"root='wrong'\ncoverage=true\"\"\"root='tests'\n", "tests"},
+		{"adjacent quoted root with literal assignment", "[test]\nroot='tests coverage=false'coverage=false\n", "tests coverage=false"},
 		{"same-line bare root", "[test]\nroot=tests coverage=false\n", "tests"},
 		{"same-line numeric value", "[test]\ntimeout=100 root='tests'\n", "tests"},
 		{"same-line boolean value", "[test]\ncoverage=false root='tests'\n", "tests"},
@@ -691,6 +699,8 @@ func TestBunNativeConfigurationValues(t *testing.T) {
 		{"native uppercase radix timeout", "[test]\nroot=tests\ntimeout=0X10\n", "tests"},
 		{"wide decimal metadata", "unused=9223372036854775808\n[test]\nroot='tests'\n", "tests"},
 		{"wide negative decimal metadata", "unused=-9223372036854775809\n[test]\nroot='tests'\n", "tests"},
+		{"spaced positive metadata", "unused=+ 1\n[test]\nroot='tests'\n", "tests"},
+		{"spaced negative metadata", "unused=- \t1\n[test]\nroot='tests'\n", "tests"},
 		{"semicolon project comment", "; project config\n[test]\nroot='tests'\n", "tests"},
 		{"indented semicolon comment", " \t; project [not a table]\n[test]\nroot='tests'\n ; root='wrong'\n", "tests"},
 		{"semicolon after Unicode newline", "; project\u2028[test]\u2029; root='wrong'\u2028root='tests'\n", "tests"},
@@ -809,6 +819,26 @@ func TestBunNativeConfigurationScalars(t *testing.T) {
 		if got := document["test"].(map[string]any)["timeout"]; got != tc.want {
 			t.Fatalf("native integer %s = %#v; want %d", tc.token, got, tc.want)
 		}
+	}
+}
+
+func TestBunConfigurationTokenBoundaries(t *testing.T) {
+	document, err := decodeBunConfig("negative=- 1\npositive=+ \t1\nfraction=- .5\nvalues=[- 2,+ \t3,{value=- 4}]\nquoted=\"- 1 root='other'\"\nliteral='+ 1 \"root\":\"other\"'\n# root='wrong'coverage=true\nmetadata={note='root=wrong'}test.root='tests' # root='wrong'coverage=true\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"negative": int64(-1),
+		"positive": int64(1),
+		"fraction": float64(-.5),
+		"values":   []any{int64(-2), int64(3), map[string]any{"value": int64(-4)}},
+		"quoted":   "- 1 root='other'",
+		"literal":  `+ 1 "root":"other"`,
+		"metadata": map[string]any{"note": "root=wrong"},
+		"test":     map[string]any{"root": "tests"},
+	}
+	if !reflect.DeepEqual(document, want) {
+		t.Fatalf("token normalization changed values or assignment boundaries: %#v; want %#v", document, want)
 	}
 }
 
@@ -933,6 +963,20 @@ func TestBunReopenedConfigurationRetainsErrors(t *testing.T) {
 		"test.\"root\" bare: \"tests\"\n",
 		"unused=\"left\":\"right\"\n[test]\nroot='tests'\n",
 		"[test]\n\"root\": tests: cases\n",
+		"[test] root='tests'\n",
+		"[test]root='tests'\n",
+		"[test]\nroot='tests'root='other'\n",
+		"[test]\n\"root\":\"tests\"\"root\":\"other\"\n",
+		"[test]\nroot='tests'options=true options.first=false\n",
+		"[test]\nroot='tests'coverage=123abc\n",
+		"[test]\nroot='tests'coverage=+ 123abc\n",
+		"[test]\nroot='tests'coverage=- .5oops\n",
+		"[test]\nroot='tests'coverage=+ +1\n",
+		"[test]\nroot='tests'coverage=- -1\n",
+		"[test]\nroot='tests'coverage=+ nope\n",
+		"[test]\nroot='tests'coverage=-\n",
+		"test={root='tests'coverage=false}\n",
+		"[test]\nlabels=['first'root='wrong']root='tests'\n",
 	} {
 		t.Run(config, func(t *testing.T) {
 			root := t.TempDir()

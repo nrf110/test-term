@@ -1240,6 +1240,8 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 	restrictedStatement := 0 // return/debugger/generator yield, break/continue, or their label
 	typeAssertion := false
 	assertionAngles := 0
+	assertionParameters := false // an operand-position generic function type head
+	prefixAssertionDepth := 0    // outer angle of a non-JSX prefix assertion
 	var assertionBoundary evidenceTypeAlias
 	lineBefore := false
 	var moduleDeclaration evidenceTypeAlias // n: static module clause, x/f: open/closed export clause, e: module, a: attributes
@@ -1382,6 +1384,14 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 		asyncHead := mode.typescript && c == '<' && len(tokens) > 0 && tokens[len(tokens)-1].text == "async" &&
 			tokens[len(tokens)-1].operand && !tokens[len(tokens)-1].property && !lineBefore
 		genericArrow := mode.typescript && c == '<' && !typeSyntax && (canStartRegexp || asyncHead) && evidenceGenericArrow(source[i:])
+		if mode.typescript && !mode.jsx && c == '<' && canStartRegexp && !typeSyntax && !genericArrow {
+			// Until the closing angle this is erased syntax, including any
+			// function-type arrows. Afterwards the real operand resumes in
+			// the enclosing scope. A generic arrow's parameter list, if any,
+			// is recognized normally after this same closing angle.
+			prefixAssertionDepth = typeAngles + 1
+			typeSyntax = true
+		}
 		if mode.jsx && c == '<' && canStartRegexp && !typeSyntax && !genericArrow {
 			if mode.jsxFailures == nil {
 				mode.jsxFailures = make(map[evidenceJSXFailure]struct{})
@@ -1709,7 +1719,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 				canStartRegexp = false
 			}
 			if mode.typescript {
-				inType := argumentType || typeAssertion || typeAlias.stage == 't' || variable.stage == 't' ||
+				inType := argumentType || typeAssertion || prefixAssertionDepth > 0 || typeAlias.stage == 't' || variable.stage == 't' ||
 					len(parens) > 0 && (parens[len(parens)-1].typeSyntax || parens[len(parens)-1].parameterType)
 				if n := len(functionBodies); n > 0 && functionBodies[n-1].returnType {
 					inType = true
@@ -1721,7 +1731,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 				if inType {
 					// Type keywords are not their runtime unary operators:
 					// void is complete, while typeof/keyof need a type operand.
-					canStartRegexp = token.text == "typeof" || token.text == "keyof" || token.text == "readonly" || token.text == "infer" || token.text == "unique" || token.text == "new" || token.text == "abstract" || token.text == "asserts" || token.text == "extends" || token.text == "is"
+					canStartRegexp = token.text == "typeof" || token.text == "keyof" || token.text == "readonly" || token.text == "infer" || token.text == "unique" || token.text == "new" || token.text == "abstract" || token.text == "asserts" || token.text == "extends" || token.text == "is" || token.text == "as" || token.text == "satisfies"
 				}
 			}
 			switch token.text {
@@ -1753,6 +1763,13 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 				i++
 				token.text = source[start:i]
 			}
+			if mode.typescript && typeSyntax && token.text == "<<" {
+				// Erased nested angles are separate delimiters, not a shift.
+				// Visit the second opener normally so both participate in
+				// the type scope and the eventual operand resumption.
+				token.text = "<"
+				i--
+			}
 			for len(arrows) > 0 {
 				top := arrows[len(arrows)-1]
 				if !(token.text == ")" && top.parenDepth >= len(parens) ||
@@ -1769,8 +1786,21 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 					classes = classes[:n-1] // property named class, not a class body
 				}
 			}
-			if typeAssertion && assertionAngles == 0 && token.text != "<" && token.text != "." && token.text != "&" && token.text != "|" {
-				typeAssertion = false
+			if typeAssertion && assertionAngles == 0 && assertionBoundary.braceDepth == len(braces) &&
+				assertionBoundary.parenDepth == len(parens) && assertionBoundary.bracketDepth == bracketDepth {
+				continues := false
+				switch token.text {
+				case "<", ".", "&", "|", "[", "?", ":":
+					continues = true
+				case "(", "{":
+					continues = canStartRegexp
+				case "=>":
+					continues = len(tokens) > 0 && tokens[len(tokens)-1].typeParameters
+				}
+				if !continues {
+					typeAssertion = false
+					typeSyntax = false
+				}
 			}
 			memberLevel := len(braces) > 0 && (!braces[len(braces)-1].statement || braces[len(braces)-1].classBody) &&
 				braces[len(braces)-1].parenDepth == len(parens) && braces[len(braces)-1].bracketDepth == bracketDepth &&
@@ -2085,6 +2115,9 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 					}
 				}
 				if typeAssertion {
+					if assertionAngles == 0 {
+						assertionParameters = token.operand
+					}
 					assertionAngles++
 				}
 				canStartRegexp = true
@@ -2109,7 +2142,11 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 				}
 				if assertionAngles > 0 {
 					assertionAngles--
-					canStartRegexp = false
+					canStartRegexp = assertionAngles == 0 && assertionParameters
+				}
+				if prefixAssertionDepth > 0 && typeAngles < prefixAssertionDepth {
+					prefixAssertionDepth = 0
+					canStartRegexp = true
 				}
 				statementExpected = false
 			case ";":

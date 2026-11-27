@@ -899,8 +899,8 @@ func normalizeBunConfigValues(source string) (string, error) {
 		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
 			fresh = false
 		}
-		if (c == ' ' || c == '\t') && assigned && !value && !key && len(containers) == 0 {
-			end := i + 1
+		if assigned && !value && !key && len(containers) == 0 {
+			end := i
 			for end < len(source) && (source[end] == ' ' || source[end] == '\t') {
 				end++
 			}
@@ -908,8 +908,10 @@ func normalizeBunConfigValues(source string) (string, error) {
 				replace(i, end, "\n")
 				value, key, assigned = false, true, false
 			}
-			i = end
-			continue
+			if end > i {
+				i = end
+				continue
+			}
 		}
 		switch c {
 		case '#':
@@ -963,22 +965,35 @@ func normalizeBunConfigValues(source string) (string, error) {
 		case ' ', '\t', '\r', '\n':
 		default:
 			if value && (c == '.' || c == '+' || c == '-' || c >= '0' && c <= '9') {
-				end := i + 1
-				for end < len(source) && !strings.ContainsRune(" \t\r\n#;,]}", rune(source[end])) {
+				operand := i
+				if c == '+' || c == '-' {
+					next := i + 1
+					for next < len(source) && (source[next] == ' ' || source[next] == '\t') {
+						next++
+					}
+					if next < len(source) && (source[next] == '.' || source[next] >= '0' && source[next] <= '9') {
+						operand = next
+					}
+				}
+				end := operand + 1
+				for end < len(source) && !strings.ContainsRune(" \t\r\n#;,]}\"'[{", rune(source[end])) {
 					end++
 				}
 				token := source[i:end]
 				normalized := token
-				unsigned := strings.TrimPrefix(strings.TrimPrefix(token, "+"), "-")
+				if operand > i+1 {
+					normalized = source[i:i+1] + source[operand:end]
+				}
+				unsigned := strings.TrimPrefix(strings.TrimPrefix(normalized, "+"), "-")
 				dot := strings.IndexByte(unsigned, '.')
 				integerExtension := len(unsigned) > 1 && unsigned[0] == '0' &&
 					(unsigned[1] >= '0' && unsigned[1] <= '9' ||
 						strings.ContainsRune("XOB", rune(unsigned[1])) ||
-						token[0] == '+' || token[0] == '-')
+						normalized[0] == '+' || normalized[0] == '-')
 				if integerExtension || dot == 0 || dot > 0 && (dot+1 == len(unsigned) || unsigned[dot+1] == 'e' || unsigned[dot+1] == 'E') {
 					// Validate native integer spellings and incomplete decimal
 					// points before passing ordinary scalars to strict TOML.
-					number := []byte(strings.TrimPrefix(token, "+"))
+					number := []byte(strings.TrimPrefix(normalized, "+"))
 					if numberValue, width := normalizeBunPackageNumber(number); width == len(number) && width > 0 {
 						normalized = string(numberValue)
 					}
@@ -1041,8 +1056,8 @@ func normalizeBunConfigValues(source string) (string, error) {
 }
 
 // Recognize only a complete key followed by an assignment. The caller already
-// tracks values and containers, so whitespace inside strings, arrays and inline
-// tables never becomes a statement boundary. Leave invalid key syntax untouched.
+// tracks complete value tokens and containers, so adjacent declarations can be
+// separated without splitting strings, arrays, inline tables or malformed scalars.
 func bunConfigAssignmentAt(source string, i int) bool {
 	for i < len(source) {
 		quoted := source[i] == '"' || source[i] == '\''

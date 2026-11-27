@@ -1897,3 +1897,63 @@ func BenchmarkBunNestedJSXEvidence(b *testing.B) {
 		}
 	}
 }
+
+func TestDetectBunFunctionTypeAssertionScopes(t *testing.T) {
+	// Detection must erase the entire asserted type, but resume the real
+	// expression in its enclosing async/generator scope, not a type's arrow.
+	cases := []struct {
+		name   string
+		source string
+		ext    string
+		want   bool
+	}{
+		{"as function return before division", `const ratio = 8 as () => void / 2; require("bun:test").test("native",()=>{});`, ".tsx", true},
+		{"satisfies function return before division", `const ratio = 8 satisfies () => void / 2; require("bun:test").test("native",()=>{});`, ".tsx", true},
+		{"as nested function return before division", `const ratio = 8 as () => () => void / 2; require("bun:test");`, ".ts", true},
+		{"satisfies nested function return before division", `const ratio = 8 satisfies () => () => void / 2; require("bun:test");`, ".tsx", true},
+		{"as grouped function return before division", `const ratio = 8 as (() => (() => void)) / 2; require("bun:test");`, ".tsx", true},
+		{"satisfies generic function return before division", `const ratio = 8 satisfies <T>() => () => void / 2; require("bun:test");`, ".tsx", true},
+		{"as nested parameter function type before division", `const ratio = 8 as (callback: () => void) => void / 2; require("bun:test");`, ".ts", true},
+		{"as function return before regexp operand", `const result = 8 as () => void && /require("bun:test")/.test("");`, ".tsx", false},
+		{"satisfies function return before regexp operand", `const result = 8 satisfies () => void && /require("bun:test")/.test("");`, ".tsx", false},
+		{"as function return before actual operand", `const result = 8 as () => void && require("bun:test");`, ".tsx", true},
+		{"satisfies function return before actual operand", `const result = 8 satisfies () => void && require("bun:test");`, ".tsx", true},
+		{"as type arrow preserves top level await", `const result = 8 as () => number; await /require("bun:test")/.test("");`, ".ts", false},
+		{"satisfies type arrow preserves async scope", `async function f(){const result = 8 satisfies () => number; await /require("bun:test")/.test("");}`, ".tsx", false},
+		{"as type arrow preserves generator scope", `function* f(){const result = 8 as () => number; yield /require("bun:test")/.test("");}`, ".ts", false},
+		{"as function type before JSX text", `const value = 8 as () => void; const view = <Code>require("bun:test")</Code>;`, ".tsx", false},
+		{"as function type before JSX expression", `const value = 8 as () => void; const view = <Code>{require("bun:test")}</Code>;`, ".tsx", true},
+		{"satisfies function type before JSX text", `const value = 8 satisfies () => void; const view = <Code>require("bun:test")</Code>;`, ".tsx", false},
+		{"satisfies function type before JSX expression", `const value = 8 satisfies () => void; const view = <Code>{require("bun:test")}</Code>;`, ".tsx", true},
+		{"prefix function type resumes await regexp", `const result = <() => number> await /require("bun:test")/.test("");`, ".ts", false},
+		{"prefix function type resumes await load", `const result = <() => number> await require("bun:test");`, ".ts", true},
+		{"prefix nested function type resumes await regexp", `const result = <() => () => number> await /require("bun:test")/.test("");`, ".mts", false},
+		{"prefix nested function type resumes await load", `const result = <() => () => number> await require("bun:test");`, ".mts", true},
+		{"prefix grouped function type resumes await regexp", `const result = <(() => (() => number))> await /require("bun:test")/.test("");`, ".ts", false},
+		{"prefix function parameter type resumes await regexp", `const result = <(callback: () => number) => void> await /require("bun:test")/.test("");`, ".ts", false},
+		{"prefix generic function type resumes await regexp", `const result = <<T>() => () => T> await /require("bun:test")/.test("");`, ".ts", false},
+		{"prefix generic function type resumes await load", `const result = <<T>() => () => T> await require("bun:test");`, ".ts", true},
+		{"prefix type resumes direct regexp", `const result = <() => number> /require("bun:test")/.test("");`, ".ts", false},
+		{"prefix type resumes generator yield regexp", `function* f(){yield <() => number> /require("bun:test")/.test("");}`, ".ts", false},
+		{"prefix type preserves ordinary await identifier", `function f(){const await = 8; return <() => number> await / require("bun:test");}`, ".ts", true},
+		{"generic runtime arrow keeps ordinary scope", `const result = <T>() => {const await = 8; return await / require("bun:test");};`, ".ts", true},
+		{"generic runtime arrow keeps regexp opaque", `const result = <T>() => /require("bun:test")/.test("");`, ".ts", false},
+		{"generic runtime arrow keeps async scope", `const result = async <T>() => await /require("bun:test")/.test("");`, ".ts", false},
+		{"generic TSX runtime arrow keeps regexp opaque", `const result = <T,>() => /require("bun:test")/.test("");`, ".tsx", false},
+		{"generic TSX runtime arrow retains module load", `const result = <T,>() => require("bun:test");`, ".tsx", true},
+		{"TSX angle remains JSX text", `const result = <Code>require("bun:test")</Code>;`, ".tsx", false},
+		{"TSX angle retains JSX expression", `const result = <Code>{require("bun:test")}</Code>;`, ".tsx", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":       `{}`,
+				"case.test" + tc.ext: tc.source,
+			})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
