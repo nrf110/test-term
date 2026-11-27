@@ -110,7 +110,7 @@ func runsBunTests(source string) bool {
 			continue
 		}
 		// Single pipes, redirects, and grouping do not introduce command prefixes.
-		if strings.ContainsRune("|&)", rune(c)) || c == '<' || c == '>' {
+		if strings.ContainsRune("|&)", rune(c)) {
 			words = append(words, source[i:i+1])
 			i++
 			continue
@@ -190,12 +190,21 @@ func shellWord(source string, i int) (string, int, bool) {
 	var quote byte
 	for i < len(source) {
 		c := source[i]
+		next := i + 1
+		if c == '$' || c == '<' || c == '>' {
+			next = shellContinuationEnd(source, next)
+		}
+		if quote == 0 && (c == '<' || c == '>') && next < len(source) && source[next] == '(' {
+			end, ok := shellOpaque(source, next+1, ')')
+			if !ok {
+				return "", end, false
+			}
+			word.WriteString(source[i:end])
+			i = end
+			continue
+		}
 		if quote == 0 && strings.ContainsRune(" \t\n;&|()<>", rune(c)) {
 			break
-		}
-		next := i + 1
-		if c == '$' {
-			next = shellContinuationEnd(source, next)
 		}
 		if quote == 0 && c == '$' {
 			if next < len(source) && source[next] == '\'' {
@@ -522,8 +531,9 @@ func shellScopeRedirection(source string, i int) (int, bool, bool) {
 		return i, true, false // Heredocs need a command grammar.
 	}
 	if i < len(source) && source[i] == '(' {
-		end, ok := shellOpaque(source, i+1, ')')
-		return end, true, ok
+		// A process substitution is a word component, not a redirect.
+		// Its suffix and quotes must retain the same word boundary.
+		return start, false, true
 	}
 	if i < len(source) && operator == '>' && source[i] == '>' {
 		i = shellContinuationEnd(source, i+1)
@@ -637,6 +647,28 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 		} else if quote == 0 && c == close {
 			if scope != shellFunction || wordBoundary && shellTokenEnd(source, i+1) {
 				return i + 1, scope != shellFunction || commandStart
+			}
+		}
+		if (scope == shellCommand || scope == shellFunction) && quote == 0 {
+			if commandStart && wordBoundary && c == '[' && next < len(source) && source[next] == '[' && shellTokenEnd(source, next+1) {
+				end, ok := shellOpaqueScope(source, next+1, ']', shellConditional, false)
+				if !ok {
+					return end, false
+				}
+				i = end
+				wordBoundary = false
+				commandStart = false
+				continue
+			}
+			if (c == '<' || c == '>') && next < len(source) && source[next] == '(' {
+				_, end, ok := shellWord(source, i)
+				if !ok {
+					return end, false
+				}
+				i = end
+				wordBoundary = false
+				commandStart = false
+				continue
 			}
 		}
 		if (scope == shellCommand || scope == shellFunction) && quote == 0 && (wordBoundary || c == '<' || c == '>') {

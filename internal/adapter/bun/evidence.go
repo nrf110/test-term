@@ -807,7 +807,7 @@ type evidenceParen struct {
 	scopeOrder        int
 	typeSyntax        bool
 	parameterType     bool // a runtime parameter's erased annotation, before its default
-	typeParameterHead byte // n: name, b: binding, p: pattern, t: annotation; zero: grouped type
+	typeParameterHead byte // n: name, m: modifier or name, b: binding, p: pattern, t: annotation; zero: grouped type
 	braceDepth        int
 	bracketDepth      int
 	angleDepth        int
@@ -825,14 +825,16 @@ func markEvidenceTypeParameter(paren *evidenceParen, token evidenceToken) {
 		paren.typeParameterHead = 'n'
 		paren.parameterType = false
 	case ":":
-		if paren.typeParameterHead == 'b' || paren.typeParameterHead == 'p' || paren.typeParameterHead == 't' {
+		if paren.typeParameterHead == 'b' || paren.typeParameterHead == 'm' || paren.typeParameterHead == 'p' || paren.typeParameterHead == 't' {
 			paren.typeParameterHead = 't'
 			paren.parameterType = true
 		} else {
 			paren.typeParameterHead = 0
 		}
 	case "?":
-		if paren.typeParameterHead != 'b' && paren.typeParameterHead != 't' {
+		if paren.typeParameterHead == 'm' {
+			paren.typeParameterHead = 'b' // '?' rules out another modifier or binding
+		} else if paren.typeParameterHead != 'b' && paren.typeParameterHead != 't' {
 			paren.typeParameterHead = 0
 		}
 	case "=":
@@ -849,8 +851,16 @@ func markEvidenceTypeParameter(paren *evidenceParen, token evidenceToken) {
 			paren.typeParameterHead = 0
 		}
 	default:
-		if paren.typeParameterHead == 'n' && token.kind == 'i' {
+		if (paren.typeParameterHead == 'n' || paren.typeParameterHead == 'm') && token.kind == 'i' {
 			paren.typeParameterHead = 'b'
+			switch token.text {
+			case "public", "private", "protected", "readonly":
+				// Keep contextual modifiers tentative without identifying
+				// the owning constructor. Ordinary parameter names still
+				// take ':'/'?' annotations or an '=' default; only another
+				// identifier can extend a parameter-property modifier chain.
+				paren.typeParameterHead = 'm'
+			}
 		} else if paren.typeParameterHead != 't' {
 			paren.typeParameterHead = 0
 		}
@@ -2235,7 +2245,7 @@ func scanEvidenceNumber(source string, i int) int {
 	return i
 }
 
-// In TSX a comma or a real constraint after the first type parameter
+// In TSX a comma, default, or a real constraint after the first type parameter
 // disambiguates a generic arrow from JSX. Make that decision at the opening
 // syntax, not by searching ahead for a closing tag that may occur in a string.
 func evidenceGenericArrow(source string) bool {
@@ -2251,6 +2261,9 @@ func evidenceGenericArrow(source string) bool {
 	}
 	i = skipJSXTrivia(source, i)
 	if i < len(source) && source[i] == ',' {
+		return true
+	}
+	if i < len(source) && source[i] == '=' && (i+1 == len(source) || source[i+1] != '=' && source[i+1] != '>') {
 		return true
 	}
 	constraint, end, valid := evidenceIdentifier(source, i)

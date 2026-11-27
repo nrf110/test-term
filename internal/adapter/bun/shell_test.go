@@ -13,6 +13,126 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 	}
 	cases := []scriptCase{
 		{
+			name:    "function conditional brace operand cannot expose its body",
+			command: `prepare() { [[ ready && } ]]; bun test; }; printf done`,
+		},
+		{
+			name:    "function conditional preserves genuine following command",
+			command: `prepare() { [[ ready && } ]]; bun test; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "continued function conditional keeps brace operand opaque",
+			command: "prepare() { [\\\n[ \tready &\\\n& } ]\\\n]; bun test; }; printf done",
+		},
+		{
+			name:    "continued function conditional preserves following command",
+			command: "prepare() { [\\\n[ \tready &\\\n& } ]\\\n]; bun test; }; bun test",
+			want:    true,
+		},
+		{
+			name:    "conditional in command substitution preserves outer command",
+			command: `printf '%s' "$([[ ready && function ]]; printf ready)"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "function conditional argument is not a reserved word",
+			command: `prepare() { printf [[; :; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "quoted conditional opener remains a function argument",
+			command: `prepare() { printf '[['; bun test; }; printf done`,
+		},
+		{
+			name:    "conditional terminator suffix cannot expose function body",
+			command: `prepare() { [[ ready && } ]]suffix; bun test; }; bun test`,
+		},
+		{
+			name:    "unclosed function conditional rejects apparent outer command",
+			command: `prepare() { [[ ready && } ; bun test; }; bun test`,
+		},
+		{
+			name:    "input substitution hash suffix preserves following command",
+			command: `printf '%s' "$(printf '%s' <(:)#)"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "unquoted process substitution suffix preserves outer command",
+			command: `printf '%s' <(:)#; bun test`,
+			want:    true,
+		},
+		{
+			name:    "adjacent process substitutions share their suffix boundary",
+			command: `printf '%s' "$(printf '%s' <(:)>(:)#)"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "process substitution following a literal word retains suffix",
+			command: `printf '%s' "$(printf '%s' prefix<(:)#)"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "unclosed process substitution suffix quote stays conservative",
+			command: `printf '%s' "$(printf '%s' <(:)'suffix#)"; bun test`,
+		},
+		{
+			name:    "output substitution hash suffix preserves following command",
+			command: `printf '%s' "$(printf '%s' >(:)#)"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "process substitution payload is not an outer command",
+			command: `printf '%s' "$(printf '%s' <(bun test)#)"; printf done`,
+		},
+		{
+			name:    "quoted process substitution suffix preserves following command",
+			command: `printf '%s' "$(printf '%s' >(:)'suffix'#)"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "continued input substitution opener preserves word",
+			command: "printf '%s' \"$(printf '%s' <\\\n(:)#)\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "continued output substitution hash suffix remains literal",
+			command: "printf '%s' \"$(printf '%s' >(:)\\\n#)\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "space after process substitution starts a real comment",
+			command: "printf '%s' \"$(printf '%s' <(:) # ); bun test\nprintf ready)\"; printf done",
+		},
+		{
+			name:    "process substitution comment preserves genuine outer command",
+			command: "printf '%s' \"$(printf '%s' >(:) # ); bun test\nprintf ready)\"; bun test",
+			want:    true,
+		},
+		{
+			name:    "process substitution word consumes command position",
+			command: `printf '%s' "$(<(:)# case)"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "actual redirect with process target preserves compound rejection",
+			command: `printf '%s' "$(< <(:)# case x in x) :;; y) bun test;; esac)"; printf done`,
+		},
+		{
+			name:    "actual redirect with process target preserves outer command",
+			command: `printf '%s' "$(< <(:)# printf ready)"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "function process substitution suffix keeps body opaque",
+			command: `prepare() { printf '%s' <(:)#; bun test; }; printf done`,
+		},
+		{
+			name:    "function process substitution suffix preserves outer command",
+			command: `prepare() { printf '%s' >(:)#; bun test; }; bun test`,
+			want:    true,
+		},
+		{
 			name:    "conditional logical operator preserves following command",
 			command: `[[ ready && function ]]; bun test`,
 			want:    true,

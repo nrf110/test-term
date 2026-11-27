@@ -586,6 +586,41 @@ func TestRealBunUppercaseExtensionlessAliasSelections(t *testing.T) {
 	}
 }
 
+func TestRealBunUppercaseSourceSelectionIgnoresUnrelatedLoop(t *testing.T) {
+	requireBun(t)
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{
+		"package.json": "{}",
+		"A.test.TS":    "import {test,expect} from 'bun:test';test('uppercase source',()=>expect(42).toBe(42));",
+	})
+	a := New()
+	ctx := runContext(t)
+	full := engine.New()
+	if err := a.Run(ctx, root, adapter.Selection{}, full.Apply); err != nil {
+		t.Fatal(err)
+	}
+	declaration := named(t, full, "uppercase source")
+	if summary := full.Summary(); summary.Total != 1 || summary.Passed != 1 || full.Get(runtimeID) != nil {
+		t.Fatalf("uppercase full run: %+v", summary)
+	}
+	if err := os.Symlink("loop.test.ts", filepath.Join(root, "loop.test.ts")); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{declaration.ID, declaration.ParentID} {
+		selected := engine.New()
+		if err := a.Run(ctx, root, adapter.Selection{NodeIDs: []string{id}}, selected.Apply); err != nil {
+			t.Fatal(err)
+		}
+		if summary := selected.Summary(); summary.Total != 1 || summary.Passed != 1 || selected.Get(runtimeID) != nil {
+			t.Fatalf("uppercase source selection %q: %+v", id, summary)
+		}
+		n := named(t, selected, declaration.Name)
+		if n.ID != declaration.ID || n.ParentID != declaration.ParentID || n.Location == nil || declaration.Location == nil || *n.Location != *declaration.Location {
+			t.Fatalf("uppercase selection changed source identity: before=%+v after=%+v", declaration, n)
+		}
+	}
+}
+
 func TestRealBunNativeConfigurationForms(t *testing.T) {
 	requireBun(t)
 	for _, tc := range []struct{ name, config, directory string }{
@@ -594,15 +629,27 @@ func TestRealBunNativeConfigurationForms(t *testing.T) {
 		{"wide ignored integer", "unused=9223372036854775808\n[test]\nroot='tests'\n", "tests"},
 		{"semicolon comment", "; project config\n[test]\nroot='tests'\n", "tests"},
 		{"padded Unicode", "[test]\nroot=\"tests\\u{0000020}cases\"\n", "tests cases"},
+		{"numeric root falls back", "[test]\nroot=42\n", "."},
+		{"boolean root falls back", "[test]\nroot=true\n", "."},
+		{"array root falls back", "[test]\nroot=['missing']\n", "."},
+		{"table root falls back", "[test]\nroot={directory='missing'}\n", "."},
+		{"at-sign root", "[test]\nroot=@tests\n", "@tests"},
+		{"quoted colon assignment", "[test]\n\"root\": \"tests\"\n", "tests"},
+		{"dotted quoted colon assignment", "test.\"root\": tests\n", "tests"},
+		{"inline quoted colon assignment", "\"test\": {\"root\": tests}\n", "tests"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
+			helper := "../helper"
+			if tc.directory == "." {
+				helper = "./helper"
+			}
 			files := map[string]string{
 				"bunfig.toml":                    tc.config,
 				"helper.ts":                      "export {test} from 'bun:test';",
-				tc.directory + "/native.test.ts": "import {test} from '../helper';test('native configuration',()=>{});",
+				tc.directory + "/native.test.ts": "import {test} from '" + helper + "';test('native configuration',()=>{});",
 			}
-			if tc.directory != "tests" {
+			if tc.directory != "tests" && tc.directory != "." {
 				files["tests/unrelated.test.ts"] = "import {test} from '../helper';test('wrong root',()=>{});"
 			}
 			writeBunFiles(t, root, files)

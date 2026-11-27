@@ -657,21 +657,18 @@ func readTestConfig(root string) (bunConfig, error) {
 			return config, errors.New("read Bun test configuration: test must be a table")
 		}
 		config.Test = &bunTestConfig{}
-		if value, ok := fields["root"]; ok {
-			value, ok := value.(string)
-			if !ok {
-				return config, errors.New("read Bun test configuration: test.root must be a string")
-			}
+		// Bun ignores non-string roots and keeps its default project root.
+		if value, ok := fields["root"].(string); ok {
 			config.Test.Root = value
 		}
 	}
 	return config, nil
 }
 
-// Bun permits bare string values, native string continuations and reopened
-// tables. Normalize only the value extensions, then let BurntSushi validate all
-// keys, duplicates and scalar syntax. Decode reopened declarations once in source
-// order; no growing prefix copies or declaration snapshots survive.
+// Bun permits bare string values, quoted-key colon assignments, native string
+// continuations and reopened tables. Normalize those extensions, then let
+// BurntSushi validate keys, duplicates and scalar syntax. Decode reopened
+// declarations once in source order without retaining declaration snapshots.
 func decodeBunConfig(source string) (map[string]any, error) {
 	source = strings.TrimPrefix(source, "\xef\xbb\xbf")
 	if strings.ContainsAny(source, "\r\u2028\u2029") {
@@ -770,7 +767,7 @@ func normalizeBunConfigValues(source string) (string, error) {
 	triple, comment, value := false, false, false
 	literalBasic := false
 	stringStart := 0
-	fresh := true
+	fresh, key := true, true
 	for i := 0; i < len(source); {
 		c := source[i]
 		if quote != 0 {
@@ -850,6 +847,21 @@ func normalizeBunConfigValues(source string) (string, error) {
 			}
 			if c == quote {
 				if !triple {
+					if key {
+						// A colon is assignment syntax only after a quoted
+						// key segment, never inside a bare key or value.
+						end := i + 1
+						for end < len(source) && (source[end] == ' ' || source[end] == '\t') {
+							end++
+						}
+						if end < len(source) && source[end] == ':' {
+							replace(end, end+1, "=")
+							quote = 0
+							value, key = true, false
+							i = end + 1
+							continue
+						}
+					}
 					quote = 0
 				} else if i+2 < len(source) && source[i+1] == quote && source[i+2] == quote {
 					start := i
@@ -876,7 +888,7 @@ func normalizeBunConfigValues(source string) (string, error) {
 			comment = false
 			fresh = true
 			if len(containers) == 0 {
-				value = false
+				value, key = false, true
 			}
 		}
 		if comment {
@@ -918,19 +930,21 @@ func normalizeBunConfigValues(source string) (string, error) {
 				i++
 			}
 		case '=':
-			value = true
+			value, key = true, false
 		case '[', '{':
 			if value || len(containers) > 0 {
 				containers = append(containers, c)
 			}
+			key = c == '{'
 			value = c == '[' && value
 		case ']', '}':
 			if len(containers) > 0 {
 				containers = containers[:len(containers)-1]
 			}
-			value = false
+			value, key = false, false
 		case ',':
 			value = len(containers) > 0 && containers[len(containers)-1] == '['
+			key = len(containers) > 0 && containers[len(containers)-1] == '{'
 		case ' ', '\t', '\r', '\n':
 		default:
 			if value && (c == '.' || c == '+' || c == '-' || c >= '0' && c <= '9') {
@@ -979,7 +993,7 @@ func normalizeBunConfigValues(source string) (string, error) {
 				value = false
 				continue
 			}
-			if value && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$') {
+			if value && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$' || c == '@') {
 				end := i + 1
 				for end < len(source) {
 					c := source[end]
@@ -1395,7 +1409,7 @@ func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []s
 			}
 			a.mu.Unlock()
 		}
-		if !testFileRe.MatchString(filepath.Base(file)) {
+		if !runtimeTestFileRe.MatchString(filepath.Base(file)) {
 			if missing == nil {
 				missing = make(map[string]bool)
 			}
