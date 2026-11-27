@@ -448,6 +448,44 @@ func TestDiscoverBunConfiguredRoots(t *testing.T) {
 	}
 }
 
+func TestBunNonTableTestConfigurationFallsBack(t *testing.T) {
+	for _, config := range []string{
+		"test='not a table'\n",
+		"test=false\n",
+		"test=42\n",
+		"test=ignored\n",
+		"test=[]\n",
+		"test=['tests']\n",
+		"[[test]]\nroot='missing'\n",
+	} {
+		t.Run(config, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"bunfig.toml":         config,
+				"helper.ts":           `export {test} from "bun:test";`,
+				"top.test.ts":         `import {test} from "./helper";`,
+				"tests/inner.test.ts": `import {test} from "../helper";`,
+			})
+			a := New()
+			if detection, ok := a.Detect(root); ok {
+				t.Fatalf("ignored non-table test value detected Bun: %+v", detection)
+			}
+			writeBunFiles(t, root, map[string]string{"package.json": bunScriptPackage(t, "bun test")})
+			if detection, ok := a.Detect(root); !ok || detection.RootDir != root {
+				t.Fatalf("independent script evidence was ignored: %+v, %v", detection, ok)
+			}
+			var got []string
+			if err := a.Discover(context.Background(), root, func(e event.Event) { got = append(got, e.NodeID) }); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"bun:tests/inner.test.ts", "bun:top.test.ts"}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("ignored test config discovered %v; want default root %v", got, want)
+			}
+		})
+	}
+}
+
 func TestBunNonStringConfigurationRootFallsBack(t *testing.T) {
 	for _, rootValue := range []string{"42", "true", "false", "[]", "['missing']", "{}", "{directory='missing'}", "''", "'tests'"} {
 		t.Run(rootValue, func(t *testing.T) {
@@ -630,6 +668,19 @@ func TestBunNativeConfigurationValues(t *testing.T) {
 		{"bare dotted value", "test.root=tests\n", "tests"},
 		{"bare array and nested inline values", "labels=[first,{name=second}]\n[test]\nroot=tests\n", "tests"},
 		{"bare reopened value", "[test]\ncoverage=false\n[test]\nroot=tests\n", "tests"},
+		{"same-line quoted root", "[test]\nroot='tests' coverage=false\n", "tests"},
+		{"same-line bare root", "[test]\nroot=tests coverage=false\n", "tests"},
+		{"same-line numeric value", "[test]\ntimeout=100 root='tests'\n", "tests"},
+		{"same-line boolean value", "[test]\ncoverage=false root='tests'\n", "tests"},
+		{"same-line quoted key", "[test]\ncoverage=false 'root'='tests'\n", "tests"},
+		{"same-line quoted colon key", "[test]\ncoverage=false \"root\": tests\n", "tests"},
+		{"same-line dotted key", "metadata.enabled=false test . 'root'='tests'\n", "tests"},
+		{"same-line inline table", "metadata={labels=['root=wrong', {name=first}]} test={root='tests'}\n", "tests"},
+		{"same-line multiline array", "[test]\nlabels=[\n'root=wrong', # coverage=false\n{note='root=wrong coverage=true'},\n] root='tests' # root='wrong'\n", "tests"},
+		{"same-line quoted assignment text", "note=\"root='wrong' coverage=true\" test.root='tests'\n", "tests"},
+		{"same-line quoted root with spaces", "[test]\nroot='tests coverage=false' coverage=false\n", "tests coverage=false"},
+		{"same-line multiline string", "[test]\nnote=\"\"\"root='wrong'\ncoverage=true\"\"\" root='tests'\n", "tests"},
+		{"same-line reopened tables", "[test]\nroot='tests' timeout=100\n[test]\ncoverage=false note='root=wrong'\n", "tests"},
 		{"bare BOM and syntax separators", "\xef\xbb\xbf[test]\rroot=tests\u2028[test]\u2029coverage=false\r", "tests"},
 		{"bare nan is a string", "[test]\nroot=nan\n", "nan"},
 		{"bare inf is a string", "[test]\nroot=inf\n", "inf"},
@@ -859,6 +910,15 @@ func TestBunReopenedConfigurationRetainsErrors(t *testing.T) {
 		"[test]\nroot=\"tests\\1\"\n",
 		"[test]\nroot=\"tests\\12\"\n",
 		"test={root=tests coverage=false}\n",
+		"test={root='tests' coverage=false}\n",
+		"test={root='tests'\ncoverage=false}\n",
+		"[test]\nroot='tests' root='other'\n",
+		"[test]\nroot='tests' coverage=false coverage=true\n",
+		"[test]\nroot='tests' options=true options.first=false\n",
+		"[test]\nroot='tests' timeout=123abc\n",
+		"[test]\nroot=123abc coverage=false\n",
+		"[test]\nroot=tests cases coverage=false\n",
+		"[test]\nroot='tests' options={first=true second=false}\n",
 		"test={root=tests,root=other}\n",
 		"[test]\nroot=tests\nbad key=value\n",
 		"[test]\nroot=@ tests\n",
@@ -893,7 +953,7 @@ func TestBunReopenedConfigurationRetainsErrors(t *testing.T) {
 }
 
 func TestDiscoverBunErrorsAndEmpty(t *testing.T) {
-	for _, contents := range []string{"[test", "test = 'not a table'\n"} {
+	for _, contents := range []string{"[test", "test='unterminated\n", "test=false\n[test]\nroot='tests'\n"} {
 		t.Run(contents, func(t *testing.T) {
 			root := t.TempDir()
 			writeBunFiles(t, root, map[string]string{

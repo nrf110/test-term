@@ -359,7 +359,31 @@ func (p *runParser) reconcile(data []byte) error {
 			delete(p.active, protocolID)
 		}
 		previous, finished := p.terminal[key]
-		if c.preserve || (active == nil && finished && previous.Status == c.status) {
+		if c.preserve {
+			continue
+		}
+		sameTerminal := active == nil && finished && previous.Status == c.status
+		if sameTerminal && !c.record.failureFallback {
+			continue
+		}
+		var message string
+		detail := c.Failure
+		if c.Error != nil {
+			detail = c.Error
+		}
+		if c.status.Failing() {
+			if detail != nil {
+				message = strings.TrimSpace(strings.TrimSpace(detail.Message) + "\n" + strings.TrimSpace(detail.Text))
+			}
+		}
+		if sameTerminal {
+			// Only a uniquely owned report may enrich a generic live failure.
+			// Keep its live timing and never replace actual inspector detail.
+			if message != "" {
+				previous.Failure = &event.Failure{Message: message}
+				c.record.failureFallback = false
+				p.complete(c.record, previous)
+			}
 			continue
 		}
 		if !c.record.superseded {
@@ -372,10 +396,6 @@ func (p *runParser) reconcile(data []byte) error {
 		var failure *event.Failure
 		if c.status.Failing() {
 			p.failed = true
-			detail := c.Failure
-			if c.Error != nil {
-				detail = c.Error
-			}
 			fallback := "Bun test failed"
 			if c.status == event.StatusError {
 				fallback = "Bun test errored"
@@ -383,11 +403,8 @@ func (p *runParser) reconcile(data []byte) error {
 					fallback = "Bun test timed out"
 				}
 			}
-			if detail != nil {
-				message := strings.TrimSpace(strings.TrimSpace(detail.Message) + "\n" + strings.TrimSpace(detail.Text))
-				if message != "" {
-					fallback = message
-				}
+			if message != "" {
+				fallback = message
 			}
 			failure = executionFailure(active, fallback)
 			if len(failure.Frames) > 0 && !c.record.superseded {

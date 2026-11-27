@@ -1763,6 +1763,75 @@ func BenchmarkBunComparisonEvidence(b *testing.B) {
 	}
 }
 
+func TestDetectBunGenericArrowDeclarationScopes(t *testing.T) {
+	cases := []struct {
+		name   string
+		prefix string
+		suffix string
+	}{
+		{"trailing comma", `const render = <T,>(value: T): unknown => `, `;`},
+		{"multiple parameters", `const render = <T, U>(value: T): unknown => `, `;`},
+		{"default parameter", `const render = <T = unknown>(value: T): unknown => `, `;`},
+		{"constraint and default", `const render = <T extends {value: unknown}, U = T>(value: T): unknown => `, `;`},
+		{"const parameter", `const render = <const T,>(value: T): unknown => `, `;`},
+		{"nested generic default", `const render = <T = Map<string, Array<number>>>(value: T): unknown => `, `;`},
+		{"generic function default", `const render = <T = <U,>(value: U) => U>(value: T): unknown => `, `;`},
+		{"nested member defaults", `const render = <T = {callback:<U = unknown>(value:U)=>U; pair:[string,number]}>(value: T): unknown => `, `;`},
+		{"async head", `const render = async <T,>(value: T): Promise<unknown> => `, `;`},
+		{"nested runtime heads", `const render = <T,>(value: T): unknown => <U,>(inner: U): unknown => `, `;`},
+		{"JSX expression head", `const view = <outer>{<T,>(value: T): unknown => `, `}</outer>;`},
+		{"function return annotation", `const render = <T,>(value: T): (() => unknown) => () => `, `;`},
+		{"ordinary declarator boundary", `const first = 0, render = (value: unknown): unknown => `, `;`},
+		{"declarator after generic arrow", `const first = <T,>(value: T): unknown => value, render = (): unknown => `, `;`},
+		{"generic arrow after declarator", `const first = 0, render = <T,>(value: T): unknown => `, `;`},
+		{"comparison comma boundary", `const first = left < right, render = (): unknown => `, `;`},
+	}
+	for _, tc := range cases {
+		for _, expression := range []bool{false, true} {
+			name := tc.name + "/literal"
+			body := `require('bun:test')`
+			if expression {
+				name = tc.name + "/expression"
+				body = `{require('bun:test')}`
+			}
+			t.Run(name, func(t *testing.T) {
+				root := t.TempDir()
+				writeBunFiles(t, root, map[string]string{
+					"package.json":  `{}`,
+					"tsconfig.json": `{"compilerOptions":{"jsx":"react","jsxFactory":"h"}}`,
+					"case.test.tsx": tc.prefix + `<code>` + body + `</code>` + tc.suffix,
+				})
+				if _, got := New().Detect(root); got != expression {
+					t.Fatalf("Detect = %v; want %v", got, expression)
+				}
+			})
+		}
+	}
+}
+
+func TestBunGenericArrowScopeControls(t *testing.T) {
+	cases := []struct {
+		name   string
+		source string
+		want   bool
+	}{
+		{"async head retains regexp goal", `const render = async <T,>(value:T):Promise<unknown> => await /require('bun:test')/.test('');`, false},
+		{"ordinary head retains division", `const render = <T,>(value:T):unknown => {const await=8;return await/require('bun:test');};`, true},
+		{"nested generic resets async goal", `const render = async <T,>(value:T):Promise<unknown> => <U,>(inner:U):unknown => {const await=8;return await/require('bun:test');};`, true},
+		{"sibling annotation keeps regexp opaque", `const first = <T,>(value:T):unknown => value, second:()=>unknown = ()=>/require('bun:test')/.test('');`, false},
+		{"sibling initializer retains load", `const first = <T,>(value:T):unknown => value, second:unknown = require('bun:test');`, true},
+		{"nested block restores declarator", `const first = <T,>(value:T):unknown => {const inner=<U,>(item:U):unknown=>item;return inner(value);}, second:unknown = require('bun:test');`, true},
+		{"generic default quoted evidence stays erased", `const render = <T = "require('bun:test')", U = T>(value:T):unknown => value;`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := importsBunTests(tc.source, "case.test.tsx"); got != tc.want {
+				t.Fatalf("module evidence = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBunNestedJSXEvidenceBoundaries(t *testing.T) {
 	cases := []struct {
 		name   string

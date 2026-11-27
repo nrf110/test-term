@@ -7,6 +7,7 @@ import "strings"
 func runsBunTests(source string) bool {
 	var words []string
 	var heredocs []shellHeredoc
+	var cases []shellCasePhase
 	found := false
 	finish := func() {
 		i := 0
@@ -38,8 +39,37 @@ func runsBunTests(source string) bool {
 			}
 			continue
 		}
+		if len(cases) > 0 && cases[len(cases)-1] == shellCasePattern {
+			end, closed, ok := shellCasePatternEnd(source, i)
+			if !ok {
+				return false
+			}
+			if closed {
+				cases = cases[:len(cases)-1]
+				words = append(words, "esac")
+			} else {
+				cases[len(cases)-1] = shellCaseBody
+				// A pattern closes a structural function-keyword boundary,
+				// not a supported literal Bun command prefix.
+				words = append(words, ")")
+			}
+			i = end
+			continue
+		}
 		next := shellContinuationEnd(source, i+1)
 		logicalOperator := (c == '&' || c == '|') && next < len(source) && source[next] == c
+		if c == ';' && len(cases) > 0 && cases[len(cases)-1] == shellCaseBody &&
+			next < len(source) && strings.ContainsRune(";&|", rune(source[next])) {
+			// Bash uses ;;, ;&, and ;;&; zsh also accepts ;|. None of
+			// their following patterns may be interpreted as commands.
+			finish()
+			i = shellContinuationEnd(source, next+1)
+			if source[next] == ';' && i < len(source) && source[i] == '&' {
+				i++
+			}
+			cases[len(cases)-1] = shellCasePattern
+			continue
+		}
 		if c == ';' || c == '\n' || logicalOperator {
 			// A newline continuing a single-pipe command is not a fresh prefix.
 			if c != '\n' || len(words) == 0 || words[len(words)-1] != "|" {
@@ -119,6 +149,26 @@ func runsBunTests(source string) bool {
 		if !ok {
 			return false
 		}
+		if len(cases) > 0 {
+			switch cases[len(cases)-1] {
+			case shellCaseWord:
+				cases[len(cases)-1] = shellCaseIn
+				words = append(words, word)
+				i = end
+				continue
+			case shellCaseIn:
+				if word != "in" {
+					return false
+				}
+				cases[len(cases)-1] = shellCasePattern
+				words = append(words, word)
+				i = end
+				continue
+			}
+		}
+		if word == "esac" && len(cases) > 0 && shellFunctionKeywordPrefix(words) {
+			cases = cases[:len(cases)-1]
+		}
 		if word == "[[" && shellFunctionKeywordPrefix(words) {
 			// Conditional logical operators combine expressions, not shell
 			// commands. Keep the whole condition in its reserved-word position.
@@ -154,14 +204,83 @@ func runsBunTests(source string) bool {
 				continue
 			}
 		}
+		if word == "case" && shellFunctionKeywordPrefix(words) {
+			cases = append(cases, shellCaseWord)
+			words = append(words, word)
+			i = end
+			continue
+		}
 		words = append(words, word)
 		i = end
 	}
-	if len(heredocs) != 0 {
+	if len(heredocs) != 0 || len(cases) != 0 {
 		return false
 	}
 	finish()
 	return found
+}
+
+type shellCasePhase byte
+
+const (
+	shellCaseWord shellCasePhase = iota
+	shellCaseIn
+	shellCasePattern
+	shellCaseBody
+)
+
+// shellCasePatternEnd skips an arm's pattern, including an optional opening
+// parenthesis. Its words are data, even when they spell reserved words.
+func shellCasePatternEnd(source string, i int) (int, bool, bool) {
+	start := true
+	depth := 0
+	for i < len(source) {
+		c := source[i]
+		if c == ' ' || c == '\t' || c == '\n' {
+			i++
+			continue
+		}
+		if c == '#' {
+			for i < len(source) && source[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if next := shellContinuationEnd(source, i); next != i {
+			i = next
+			continue
+		}
+		switch c {
+		case '(':
+			if !start {
+				depth++
+			}
+			start = false
+			i++
+		case ')':
+			i++
+			if depth == 0 {
+				return i, false, true
+			}
+			depth--
+		case '|':
+			start = false
+			i++
+		case ';', '&', '<', '>':
+			return i, false, false
+		default:
+			word, end, ok := shellWord(source, i)
+			if !ok || end == i {
+				return end, false, false
+			}
+			if start && word == "esac" {
+				return end, true, true
+			}
+			start = false
+			i = end
+		}
+	}
+	return i, false, false
 }
 
 // shellContinuationEnd skips only unquoted physical continuations. Callers

@@ -24,17 +24,18 @@ type foundRecord struct {
 }
 
 type testRecord struct {
-	found      *foundRecord
-	stableID   string
-	kind       event.Kind
-	runnable   string // Native entrypoint, independent of the declaration source.
-	location   *event.Location
-	occurrence int
-	children   []*testRecord // Declarations waiting for this parent's identity.
-	pending    []transition
-	pass       int
-	resultKey  string // Repeated executions retain distinct report outcomes.
-	superseded bool
+	found           *foundRecord
+	stableID        string
+	kind            event.Kind
+	runnable        string // Native entrypoint, independent of the declaration source.
+	location        *event.Location
+	occurrence      int
+	children        []*testRecord // Declarations waiting for this parent's identity.
+	pending         []transition
+	pass            int
+	resultKey       string // Repeated executions retain distinct report outcomes.
+	superseded      bool
+	failureFallback bool // The live failure has no lifecycle error detail.
 }
 
 func (record *testRecord) resultID() string {
@@ -497,6 +498,7 @@ func (p *runParser) apply(record *testRecord, action transition) {
 			duration = 0
 		}
 	}
+	record.failureFallback = false
 	var failure *event.Failure
 	if action.status == event.StatusFail || action.status == event.StatusError {
 		p.failed = true
@@ -505,6 +507,7 @@ func (p *runParser) apply(record *testRecord, action transition) {
 			fallback = "Bun test timed out"
 		}
 		failure = executionFailure(action.execution, fallback)
+		record.failureFallback = action.execution == nil || len(action.execution.details) == 0
 		if !record.superseded && len(failure.Frames) > 0 {
 			frame := failure.Frames[0]
 			p.locs[id] = event.Location{File: frame.File, Line: frame.Line, Col: frame.Col}

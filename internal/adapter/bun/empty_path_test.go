@@ -1,10 +1,12 @@
 package bun
 
 import (
+	"context"
 	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -621,6 +623,81 @@ func TestRealBunUppercaseSourceSelectionIgnoresUnrelatedLoop(t *testing.T) {
 	}
 }
 
+func TestRealBunRuntimeAliasSelectionsIgnoreUnrelatedLoop(t *testing.T) {
+	requireBun(t)
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{
+		"package.json": "{}",
+		"dist/source":  "import {test,expect} from 'bun:test';test('runtime alias',()=>expect(42).toBe(42));",
+	})
+	alias := filepath.Join(root, "dist", "entry.test.ts")
+	if err := os.Symlink("source", alias); err != nil {
+		t.Fatal(err)
+	}
+	a := New()
+	ctx := runContext(t)
+	full := engine.New()
+	if err := a.Discover(ctx, root, full.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if roots := full.Snapshot(); len(roots) != 0 {
+		t.Fatalf("generated alias must remain runtime-only: %+v", roots)
+	}
+	if err := a.Run(ctx, root, adapter.Selection{}, full.Apply); err != nil {
+		t.Fatal(err)
+	}
+	declaration := named(t, full, "runtime alias")
+	if summary := full.Summary(); summary.Total != 1 || summary.Passed != 1 || full.Get(runtimeID) != nil {
+		t.Fatalf("initial alias run: %+v", summary)
+	}
+	// The walker encounters this unrelated failure before recovering the alias.
+	if err := os.Symlink("a-loop.test.ts", filepath.Join(root, "a-loop.test.ts")); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{declaration.ID, declaration.ParentID} {
+		selected := engine.New()
+		if err := a.Run(ctx, root, adapter.Selection{NodeIDs: []string{id}}, selected.Apply); err != nil {
+			t.Fatal(err)
+		}
+		if summary := selected.Summary(); summary.Total != 1 || summary.Passed != 1 || selected.Get(runtimeID) != nil {
+			t.Fatalf("alias selection %q: %+v", id, summary)
+		}
+		n := named(t, selected, declaration.Name)
+		if n.ID != declaration.ID || n.ParentID != declaration.ParentID ||
+			n.Location == nil || declaration.Location == nil || *n.Location != *declaration.Location {
+			t.Fatalf("alias selection changed source identity: before=%+v after=%+v", declaration, n)
+		}
+		// Invalidate the cached spelling so the next selection also has to
+		// recover its alias rather than bypassing the unrelated walk error.
+		next := filepath.Join(root, "dist", "next-"+filepath.Base(alias))
+		if err := os.Rename(alias, next); err != nil {
+			t.Fatal(err)
+		}
+		alias = next
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	for _, id := range []string{declaration.ID, declaration.ParentID} {
+		selected := engine.New()
+		if err := a.Run(cancelled, root, adapter.Selection{NodeIDs: []string{id}}, selected.Apply); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled alias selection returned %v", err)
+		}
+		if nodes := selected.Snapshot(); len(nodes) != 0 {
+			t.Fatalf("cancelled selection manufactured results: %+v", nodes)
+		}
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	selected := engine.New()
+	if err := a.Run(ctx, root, adapter.Selection{NodeIDs: []string{declaration.ID}}, selected.Apply); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("unresolved alias lost the retained walk error: %v", err)
+	}
+	if diagnostic := selected.Get(runtimeID); diagnostic == nil || diagnostic.Status != event.StatusError {
+		t.Fatalf("unresolved selection did not report its error: %+v", diagnostic)
+	}
+}
+
 func TestRealBunNativeConfigurationForms(t *testing.T) {
 	requireBun(t)
 	for _, tc := range []struct{ name, config, directory string }{
@@ -633,6 +710,10 @@ func TestRealBunNativeConfigurationForms(t *testing.T) {
 		{"boolean root falls back", "[test]\nroot=true\n", "."},
 		{"array root falls back", "[test]\nroot=['missing']\n", "."},
 		{"table root falls back", "[test]\nroot={directory='missing'}\n", "."},
+		{"string test entry is ignored", "test='not a table'\n", "."},
+		{"boolean test entry is ignored", "test=false\n", "."},
+		{"array test table is ignored", "[[test]]\nroot='missing'\n", "."},
+		{"same-line assignments", "[test]\nroot='tests' coverage=false\n", "tests"},
 		{"at-sign root", "[test]\nroot=@tests\n", "@tests"},
 		{"quoted colon assignment", "[test]\n\"root\": \"tests\"\n", "tests"},
 		{"dotted quoted colon assignment", "test.\"root\": tests\n", "tests"},
@@ -645,6 +726,7 @@ func TestRealBunNativeConfigurationForms(t *testing.T) {
 				helper = "./helper"
 			}
 			files := map[string]string{
+				"package.json":                   bunScriptPackage(t, "bun test"),
 				"bunfig.toml":                    tc.config,
 				"helper.ts":                      "export {test} from 'bun:test';",
 				tc.directory + "/native.test.ts": "import {test} from '" + helper + "';test('native configuration',()=>{});",

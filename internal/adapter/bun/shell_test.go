@@ -584,6 +584,104 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "later function case pattern preserves outer command",
+			command: `case x in x) :;; function) :;; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "first function case pattern preserves outer command",
+			command: `case x in function) :;; x) :;; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "function case selector remains data",
+			command: `case function in function) :;; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "parenthesized function pattern preserves outer command",
+			command: `case x in (x) :;; (function) :;; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "case pattern alternatives remain data",
+			command: `case x in x) :;; function|bun|'bun test') :;; esac; printf done`,
+		},
+		{
+			name:    "function pattern does not expose arm function body",
+			command: `case x in x) :;; function) function prepare { :; bun test; };; esac; printf done`,
+		},
+		{
+			name:    "literal command after function pattern arm definition",
+			command: `case x in x) :;; function) function prepare { :; bun test; };; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "empty parameter function after literal function pattern stays opaque",
+			command: `case x in function) prepare() { :; bun test; };; esac; printf done`,
+		},
+		{
+			name:    "ordinary function argument after literal function pattern",
+			command: `case x in function) printf function;; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested cases restore outer pattern position",
+			command: `case x in x) case y in function) :;; y) :;; esac;; function) :;; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested case function bodies stay opaque",
+			command: `case x in x) case y in function) function prepare { :; bun test; };; esac;; function) other() { :; bun test; };; esac; printf done`,
+		},
+		{
+			name:    "nested empty case restores outer pattern position",
+			command: `case x in x) case y in esac;; function) :;; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "last arm without terminator preserves outer command",
+			command: `case x in function) :; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "case argument does not open pattern state",
+			command: `printf case x in function; bun test`,
+			want:    true,
+		},
+		{
+			name:    "continued function pattern and comments preserve outer command",
+			command: "case x in\nx) :;;\n# next arm\nfunc\\\ntion) :;;\nesac\nbun test",
+			want:    true,
+		},
+		{
+			name:    "fallthrough pattern function remains data",
+			command: `case x in x) :;& function) function prepare { :; bun test; };; esac; printf done`,
+		},
+		{
+			name:    "fallthrough function pattern preserves outer command",
+			command: `case x in x) :;& function) :;; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "retested function pattern preserves outer command",
+			command: `case x in x) :;;& function) :;; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "zsh retested function pattern preserves outer command",
+			command: `case x in x) :;| function) :;; esac; bun test`,
+			want:    true,
+		},
+		{
+			name:    "reserved word patterns cannot introduce command evidence",
+			command: `case x in function) :;; case) :;; 'esac') :;; 'bun test') :;; esac; printf done`,
+		},
+		{
+			name:    "comments before alternative pattern arms remain inert",
+			command: "case x in\n# function) :; bun test\nx|function) :;; esac; printf done",
+		},
+		{
 			name:    "parenthesized case arm keeps keyword function opaque",
 			command: `case native in (native) function prepare { :; bun test; };; esac; printf 'DONE\n'`,
 		},

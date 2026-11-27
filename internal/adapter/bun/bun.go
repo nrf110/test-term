@@ -651,11 +651,8 @@ func readTestConfig(root string) (bunConfig, error) {
 	if err != nil {
 		return config, fmt.Errorf("read Bun test configuration: %w", err)
 	}
-	if table, ok := document["test"]; ok {
-		fields, ok := table.(map[string]any)
-		if !ok {
-			return config, errors.New("read Bun test configuration: test must be a table")
-		}
+	// Native Bun ignores scalar and array-valued test entries entirely.
+	if fields, ok := document["test"].(map[string]any); ok {
 		config.Test = &bunTestConfig{}
 		// Bun ignores non-string roots and keeps its default project root.
 		if value, ok := fields["root"].(string); ok {
@@ -665,10 +662,10 @@ func readTestConfig(root string) (bunConfig, error) {
 	return config, nil
 }
 
-// Bun permits bare string values, quoted-key colon assignments, native string
-// continuations and reopened tables. Normalize those extensions, then let
-// BurntSushi validate keys, duplicates and scalar syntax. Decode reopened
-// declarations once in source order without retaining declaration snapshots.
+// Bun permits bare string values, quoted-key colon assignments, same-line
+// assignments, native string continuations and reopened tables. Normalize those
+// extensions, then let BurntSushi validate keys, duplicates and scalar syntax.
+// Decode reopened declarations once in source order without retaining snapshots.
 func decodeBunConfig(source string) (map[string]any, error) {
 	source = strings.TrimPrefix(source, "\xef\xbb\xbf")
 	if strings.ContainsAny(source, "\r\u2028\u2029") {
@@ -767,7 +764,7 @@ func normalizeBunConfigValues(source string) (string, error) {
 	triple, comment, value := false, false, false
 	literalBasic := false
 	stringStart := 0
-	fresh, key := true, true
+	fresh, key, assigned := true, true, false
 	for i := 0; i < len(source); {
 		c := source[i]
 		if quote != 0 {
@@ -858,6 +855,9 @@ func normalizeBunConfigValues(source string) (string, error) {
 							replace(end, end+1, "=")
 							quote = 0
 							value, key = true, false
+							if len(containers) == 0 {
+								assigned = true
+							}
 							i = end + 1
 							continue
 						}
@@ -888,7 +888,7 @@ func normalizeBunConfigValues(source string) (string, error) {
 			comment = false
 			fresh = true
 			if len(containers) == 0 {
-				value, key = false, true
+				value, key, assigned = false, true, false
 			}
 		}
 		if comment {
@@ -898,6 +898,18 @@ func normalizeBunConfigValues(source string) (string, error) {
 		lineStart := fresh
 		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
 			fresh = false
+		}
+		if (c == ' ' || c == '\t') && assigned && !value && !key && len(containers) == 0 {
+			end := i + 1
+			for end < len(source) && (source[end] == ' ' || source[end] == '\t') {
+				end++
+			}
+			if bunConfigAssignmentAt(source, end) {
+				replace(i, end, "\n")
+				value, key, assigned = false, true, false
+			}
+			i = end
+			continue
 		}
 		switch c {
 		case '#':
@@ -931,6 +943,9 @@ func normalizeBunConfigValues(source string) (string, error) {
 			}
 		case '=':
 			value, key = true, false
+			if len(containers) == 0 {
+				assigned = true
+			}
 		case '[', '{':
 			if value || len(containers) > 0 {
 				containers = append(containers, c)
@@ -1023,6 +1038,61 @@ func normalizeBunConfigValues(source string) (string, error) {
 	}
 	out.WriteString(source[copied:])
 	return out.String(), nil
+}
+
+// Recognize only a complete key followed by an assignment. The caller already
+// tracks values and containers, so whitespace inside strings, arrays and inline
+// tables never becomes a statement boundary. Leave invalid key syntax untouched.
+func bunConfigAssignmentAt(source string, i int) bool {
+	for i < len(source) {
+		quoted := source[i] == '"' || source[i] == '\''
+		if quoted {
+			quote := source[i]
+			i++
+			for i < len(source) && source[i] != quote {
+				if source[i] == '\n' || source[i] == '\r' {
+					return false
+				}
+				if quote == '"' && source[i] == '\\' {
+					i++
+				}
+				i++
+			}
+			if i >= len(source) {
+				return false
+			}
+			i++
+		} else {
+			start := i
+			for i < len(source) {
+				c := source[i]
+				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+					break
+				}
+				i++
+			}
+			if i == start {
+				return false
+			}
+		}
+		for i < len(source) && (source[i] == ' ' || source[i] == '\t') {
+			i++
+		}
+		if i == len(source) {
+			return false
+		}
+		if source[i] == '=' || quoted && source[i] == ':' {
+			return true
+		}
+		if source[i] != '.' {
+			return false
+		}
+		i++
+		for i < len(source) && (source[i] == ' ' || source[i] == '\t') {
+			i++
+		}
+	}
+	return false
 }
 
 // Bun's basic strings use its native lexer escapes, including the swapped
@@ -1391,6 +1461,9 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 // Bun reports canonical entrypoints, even for file symlinks. Validate cached
 // runnable aliases before use, and recover missing test-suffixed aliases lazily.
 func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []string, aliasDir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var missing map[string]bool
 	for i, file := range files {
 		a.mu.RLock()
@@ -1466,11 +1539,17 @@ func (a *Adapter) resolveEntrypoints(ctx context.Context, root string, files []s
 			}
 			return nil
 		})
-		if err != nil {
-			return err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
+		// A walk retains unrelated candidate errors even after SkipAll. Once
+		// every requested source has an alias, those errors cannot prevent
+		// this selection from running.
 		if len(missing) == 0 {
 			break
+		}
+		if err != nil {
+			return err
 		}
 	}
 	if len(aliases) > 0 {

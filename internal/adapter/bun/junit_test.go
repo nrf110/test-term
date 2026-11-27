@@ -81,6 +81,82 @@ func TestReconcileLostInspectorTail(t *testing.T) {
 	}
 }
 
+func TestReconcileEnrichesGenericLiveFailures(t *testing.T) {
+	for _, scenario := range []struct {
+		name, status, report, live, want string
+		retry                            bool
+	}{
+		{
+			name: "unexpected failing pass", status: "fail",
+			report: `<failure message="test marked with .failing() did not throw" type="AssertionError"/>`,
+			want:   "test marked with .failing() did not throw",
+		},
+		{
+			name: "assertion count", status: "fail",
+			report: `<failure message="Expected more assertions">received zero</failure>`,
+			want:   "Expected more assertions\nreceived zero",
+		},
+		{
+			name: "timeout reason", status: "timeout",
+			report: `<error message="test exceeded its timeout" type="TimeoutError"/>`,
+			want:   "test exceeded its timeout",
+		},
+		{
+			name: "empty report detail", status: "fail",
+			report: `<failure/>`, want: "Bun test failed",
+		},
+		{
+			name: "retain inspector detail", status: "fail", live: "original live detail",
+			report: `<failure message="report reason"/>`, want: "original live detail",
+		},
+		{
+			name: "retain inspector message matching fallback", status: "fail", live: "Bun test failed",
+			report: `<failure message="report reason"/>`, want: "Bun test failed",
+		},
+		{
+			name: "retry resets prior detail", status: "fail", retry: true,
+			report: `<failure message="latest report reason"/>`, want: "latest report reason",
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session := engine.New()
+			p := newRunParser("/PROJECT", session.Apply)
+			enterFile(t, p, "/PROJECT/a.test.ts")
+			now := time.Unix(100, 0)
+			feed(t, p, now,
+				`{"method":"TestReporter.found","params":{"id":1,"name":"native","url":"/PROJECT/a.test.ts","line":2}}`)
+			if scenario.retry {
+				feed(t, p, now,
+					`{"method":"TestReporter.start","params":{"id":1}}`,
+					`{"method":"LifecycleReporter.error","params":{"message":"earlier attempt"}}`,
+					`{"method":"TestReporter.end","params":{"id":1,"status":"fail"}}`)
+			}
+			feed(t, p, now, `{"method":"TestReporter.start","params":{"id":1}}`)
+			if scenario.live != "" {
+				feed(t, p, now, fmt.Sprintf(`{"method":"LifecycleReporter.error","params":{"message":%q,"urls":["/PROJECT/a.test.ts"],"lineColumns":[4,8]}}`, scenario.live))
+			}
+			feed(t, p, now.Add(125*time.Millisecond),
+				fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":1,"status":%q}}`, scenario.status))
+			report := `<testsuites><testsuite file="a.test.ts"><testcase name="native" line="2" time="9">` +
+				scenario.report + `</testcase></testsuite></testsuites>`
+			if err := p.reconcile([]byte(report)); err != nil {
+				t.Fatal(err)
+			}
+			node := session.Get("bun:a.test.ts::test:native@2#1")
+			status := event.StatusFail
+			if scenario.status == "timeout" {
+				status = event.StatusError
+			}
+			if node == nil || node.Status != status || node.DurationMs != 125 || node.Failure == nil || node.Failure.Message != scenario.want {
+				t.Fatalf("reconciled failure lost reason, status, or live timing: %+v", node)
+			}
+			if scenario.live != "" && (len(node.Failure.Frames) != 1 || node.Failure.Frames[0].Line != 4 || p.locs[node.ID].Line != 4) {
+				t.Fatalf("reconciliation replaced inspector source detail: %+v", node)
+			}
+		})
+	}
+}
+
 func TestReconcileConcurrentSourceAttribution(t *testing.T) {
 	for _, unique := range []bool{false, true} {
 		t.Run(fmt.Sprintf("unique-frame-%v", unique), func(t *testing.T) {

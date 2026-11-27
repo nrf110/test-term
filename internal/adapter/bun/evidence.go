@@ -1235,6 +1235,8 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 	var instantiations []evidenceInstantiation
 	instantiationInvalid := 0
 	typeAngles := 0
+	genericArrowDepth := 0
+	genericArrowAsync := false
 	restrictedStatement := 0 // return/debugger/generator yield, break/continue, or their label
 	typeAssertion := false
 	assertionAngles := 0
@@ -1377,7 +1379,10 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 			bodyPending && functionBodies[bodyIndex].returnType ||
 			len(parens) > 0 && (parens[len(parens)-1].typeSyntax || parens[len(parens)-1].parameterType) ||
 			len(braces) > 0 && (braces[len(braces)-1].typeSyntax || braces[len(braces)-1].fieldType))
-		if mode.jsx && c == '<' && canStartRegexp && !typeSyntax && !(mode.typescript && evidenceGenericArrow(source[i:])) {
+		asyncHead := mode.typescript && c == '<' && len(tokens) > 0 && tokens[len(tokens)-1].text == "async" &&
+			tokens[len(tokens)-1].operand && !tokens[len(tokens)-1].property && !lineBefore
+		genericArrow := mode.typescript && c == '<' && !typeSyntax && (canStartRegexp || asyncHead) && evidenceGenericArrow(source[i:])
+		if mode.jsx && c == '<' && canStartRegexp && !typeSyntax && !genericArrow {
 			if mode.jsxFailures == nil {
 				mode.jsxFailures = make(map[evidenceJSXFailure]struct{})
 			}
@@ -2067,11 +2072,17 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 				classHeader := len(classes) > 0 && classes[len(classes)-1].braceDepth == len(braces) && classes[len(classes)-1].parenDepth == len(parens) && classes[len(classes)-1].bracketDepth == bracketDepth
 				methodHeader := memberLevel && braces[len(braces)-1].methodHead
 				fieldType := memberLevel && braces[len(braces)-1].fieldType
-				if mode.typescript && !canStartRegexp && !typeSyntax && !pendingFunction && !bodyPending && !classHeader && !methodHeader && !fieldType && typeAlias.stage == 0 && variable.stage != 't' {
+				if mode.typescript && !canStartRegexp && !typeSyntax && !genericArrow && !pendingFunction && !bodyPending && !classHeader && !methodHeader && !fieldType && typeAlias.stage == 0 && variable.stage != 't' {
 					instantiations = append(instantiations, evidenceInstantiation{evidenceConditional: evidenceConditional{braceDepth: len(braces), parenDepth: len(parens), bracketDepth: bracketDepth}, invalid: instantiationInvalid, async: len(tokens) > 0 && tokens[len(tokens)-1].text == "async" && !token.lineBefore})
 				}
-				if mode.typescript && (typeSyntax || pendingFunction || bodyPending || classHeader || methodHeader || fieldType || typeAlias.stage != 0 || variable.stage == 't') {
+				if mode.typescript && (typeSyntax || genericArrow || pendingFunction || bodyPending || classHeader || methodHeader || fieldType || typeAlias.stage != 0 || variable.stage == 't') {
 					typeAngles++
+					if genericArrow {
+						// Type-parameter commas/defaults belong to the head,
+						// not to the containing variable declaration.
+						genericArrowDepth = typeAngles
+						genericArrowAsync = asyncHead
+					}
 				}
 				if typeAssertion {
 					assertionAngles++
@@ -2081,6 +2092,11 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 			case ">":
 				canStartRegexp = true
 				if typeAngles > 0 {
+					if typeAngles == genericArrowDepth {
+						token.async = genericArrowAsync
+						genericArrowDepth = 0
+						genericArrowAsync = false
+					}
 					typeAngles--
 					canStartRegexp = false
 				} else if n := len(instantiations); n > 0 {

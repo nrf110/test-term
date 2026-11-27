@@ -99,8 +99,10 @@ Quoted command examples (including ANSI-C strings), nested command substitutions
 heredoc input (including numeric file descriptors, ANSI-C quoting, literal
 substitution/arithmetic-shaped delimiters, continued logical lines, and indented
 continued headers), BOM-prefixed hashbangs, commented-out imports,
-and JSX text remain opaque to detection, including JSX tag comments and generic
-components. Backslash-newline continuations preserve expansion openers and logical
+and JSX text remain opaque to detection, including JSX tag comments, generic
+components, and generic-arrow initializers with typed returns. Their JSX expression
+containers still provide executable module evidence. Backslash-newline continuations
+preserve expansion openers and logical
 comment boundaries, and can join `&&` and `||` command prefixes. Continued `<<`
 operators inside opaque command scopes conservatively provide no script evidence.
 Arithmetic expansions, including zsh `$[...]`, keep subscripts opaque and distinguish
@@ -110,6 +112,8 @@ conditionals (including negated bracket conditions and later `else` branches),
 multi-iterator short `for`/`foreach` headers, arithmetic short loops, named `coproc`
 commands, `repeat` prefixes, `always` cleanup blocks, parenthesized `case` arms,
 multiple zsh names, and negation, `time`, grouping, or zsh modifiers.
+Case-arm patterns, including literal `function` names and nested cases, remain data
+rather than function declarations; real function bodies inside arms stay opaque.
 `command -v`/`-V` operands remain ordinary query arguments. Conditional `[[ ... ]]`
 operands remain opaque across their internal `&&` and `||` operators, including
 inside functions and command substitutions.
@@ -226,8 +230,9 @@ commands or suppress valid native-test commands in other entries.
 Bun-compatible TOML table reopenings merge distinct fields in source order without
 reparsing or retaining growing document prefixes. A leading BOM and native CR/U+2028/
 U+2029 syntax line separators and semicolon-prefixed comment lines are accepted
-without rewriting quoted values. Quoted-key colon assignments and native bare
-string values (including `@`-prefixed names and `inf`/`nan`), identity escapes,
+without rewriting quoted values. Same-line assignments, quoted-key colon assignments,
+and native bare string values (including `@`-prefixed names and `inf`/`nan`),
+identity escapes,
 zero-padded braced Unicode escapes, and multiline continuations retain Bun's root
 semantics, including Bun 1.3.5's swapped tab/form-feed escapes.
 Multiline strings preserve their initial newline. Legacy-octal and uppercase-radix
@@ -235,6 +240,7 @@ integers, and fractional values such as `.5` and `1.`, normalize without changin
 their native values; wide integers follow native floating-point rounding.
 Duplicate values and scalar/table conflicts remain configuration errors.
 Non-string `test.root` values use the project root, matching native Bun.
+Non-table `test` settings are ignored and do not themselves enable Bun detection.
 Relative `test.root` values resolve from the physical project directory, including
 projects opened through symlinks;
 missing or dangling configured roots produce discovery errors. A matching test
@@ -266,6 +272,8 @@ surface. Runtime-only file aliases are recovered lazily for selected reruns, inc
 case-insensitive test-name suffixes with native-supported lowercase file extensions
 and generated trees omitted by static discovery. Recovery searches the configured
 test root before unrelated project paths.
+Once every selected alias is recovered, unrelated traversal errors do not block the
+rerun; cancellation and unresolved-entrypoint errors still surface.
 Suites and cases populate live during execution, including nested describes,
 skipped tests, and repeated `test.each` cases. Empty describes retain internal
 metadata but appear only when a test descendant needs their hierarchy; empty files
@@ -287,6 +295,9 @@ is still running even for fast generated suites. These barriers resume on
 acknowledgement, without sleeps or process-wide exit prevention. `tt` also reads
 Bun's native JUnit report to repair missing terminal events on shutdown paths that
 bypass teardown, when live declarations establish their identities.
+Uniquely owned report reasons also enrich generic live failures, including
+unexpectedly passing `.failing` tests and assertion-count mismatches, without replacing
+actual inspector error details or live durations.
 An additional temporary native preload installs the observer after project preloads,
 without rewriting project files or configuration. Auto-continuing debugger probes
 target a nonce-named function rather than a source line. The preload compiles the
