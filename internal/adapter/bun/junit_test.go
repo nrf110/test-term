@@ -3149,3 +3149,112 @@ func TestReconcileForcedSiblingLineageProofs(t *testing.T) {
 		})
 	}
 }
+
+func independentJUnitPairs(tb testing.TB, pairs int, emit func(event.Event)) (*runParser, []byte) {
+	tb.Helper()
+	p := newRunParser("/PROJECT", emit)
+	if err := p.beginFile("/PROJECT/pairs.test.ts"); err != nil {
+		tb.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	handle := func(message string) {
+		if err := p.handle([]byte(message), now); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	for pair := range pairs {
+		for branch := range 2 {
+			parent := pair*6 + branch + 1
+			handle(fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/pairs.test.ts","line":%d}}`, parent, pair*2+5+branch))
+			for child := range 2 {
+				id := pair*6 + 3 + branch*2 + child
+				handle(fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"pair %d case %d","url":"/PROJECT/pairs.test.ts","line":3}}`, id, parent, pair, child))
+			}
+		}
+	}
+	var report strings.Builder
+	report.WriteString(`<testsuites><testsuite file="pairs.test.ts">`)
+	for path := range 2 {
+		if path == 1 {
+			report.WriteString(`<testsuite name="(unnamed)">`)
+		}
+		for pair := range pairs {
+			for child := range 2 {
+				fmt.Fprintf(&report, `<testcase name="pair %d case %d" line="3" time="%s">`, pair, child, []string{"0.125", "0.250"}[path])
+				if child == 1 {
+					fmt.Fprintf(&report, `<failure message="pair %d assertion"/>`, pair)
+				}
+				report.WriteString(`</testcase>`)
+			}
+		}
+	}
+	report.WriteString(`</testsuite></testsuite></testsuites>`)
+	return p, []byte(report.String())
+}
+
+func TestReconcileIndependentAmbiguousSuitePairs(t *testing.T) {
+	for _, pairs := range []int{1, 32, 128} {
+		t.Run(fmt.Sprint(pairs), func(t *testing.T) {
+			session := engine.New()
+			p, report := independentJUnitPairs(t, pairs, session.Apply)
+			if err := p.reconcile(report); err != nil {
+				t.Fatal(err)
+			}
+			for pair := range pairs {
+				for branch := range 2 {
+					for child := range 2 {
+						record := p.records[pair*6+3+branch*2+child]
+						node := session.Get(record.stableID)
+						status := event.StatusPass
+						if child == 1 {
+							status = event.StatusFail
+						}
+						if node == nil || node.Status != status || node.DurationMs != 0 {
+							t.Fatalf("pair %d branch %d case %d lost its outcome or guessed ambiguous timing: %+v", pair, branch, child, node)
+						}
+						if child == 1 && (node.Failure == nil || node.Failure.Message != fmt.Sprintf("pair %d assertion", pair)) {
+							t.Fatalf("pair %d branch %d lost failure detail: %+v", pair, branch, node.Failure)
+						}
+						if node.ParentID != p.records[record.found.ParentID].stableID || node.Location.File != "/PROJECT/pairs.test.ts" || node.Location.Line != 3 {
+							t.Fatalf("pair %d branch %d changed its live identity: %+v", pair, branch, node)
+						}
+					}
+				}
+			}
+			if p.running() || p.unresolved() {
+				t.Fatal("independent suite recovery left unfinished declarations")
+			}
+		})
+	}
+	t.Run("global-rejection", func(t *testing.T) {
+		var rec parserRecorder
+		p, report := independentJUnitPairs(t, 32, rec.emit)
+		report = []byte(strings.Replace(string(report),
+			`<testcase name="pair 31 case 0" line="3" time="0.125"></testcase>`,
+			`<testcase name="pair 31 case 0" line="3" time="0.125"><failure message="unowned assertion"/></testcase>`, 1))
+		if err := p.reconcile(report); err == nil || !strings.Contains(err.Error(), "ambiguous Bun JUnit outcomes") {
+			t.Fatalf("independent proofs hid an ambiguous outcome: %v", err)
+		}
+		for _, e := range rec.events {
+			if e.Type == event.TypeNodeFinished {
+				t.Fatalf("rejected report emitted a partial result: %+v", e)
+			}
+		}
+	})
+}
+
+func BenchmarkReconcileIndependentAmbiguousSuitePairs(b *testing.B) {
+	for _, pairs := range []int{16, 32, 64, 128, 256} {
+		b.Run(fmt.Sprint(pairs), func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				b.StopTimer()
+				p, report := independentJUnitPairs(b, pairs, func(event.Event) {})
+				b.StartTimer()
+				if err := p.reconcile(report); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

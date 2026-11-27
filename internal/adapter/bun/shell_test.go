@@ -729,6 +729,129 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			command: `FILES=(bun test); printf done`,
 		},
 		{
+			name:    "associative assignment key cannot supply command evidence",
+			command: `declare -A values; values[foo; bun test; bar]=ready; printf done`,
+		},
+		{
+			name:    "associative assignment preserves genuine following command",
+			command: `declare -A values; values[foo; bun test; bar]=ready; bun test`,
+			want:    true,
+		},
+		{
+			name:    "quoted assignment key retains bracket characters",
+			command: `declare -A values; values["]; bun test; ["]=ready; printf done`,
+		},
+		{
+			name:    "quoted assignment key preserves following command",
+			command: `declare -A values; values["]; bun test; ["]=ready; bun test`,
+			want:    true,
+		},
+		{
+			name:    "parameter expanded assignment key keeps command text opaque",
+			command: `declare -A values; values[${key:-']; bun test; ['}]=ready; printf done`,
+		},
+		{
+			name:    "parameter expanded assignment key preserves following command",
+			command: `declare -A values; values[${key:-']; bun test; ['}]=ready; bun test`,
+			want:    true,
+		},
+		{
+			name:    "command expanded assignment key keeps its own bracket scope",
+			command: `declare -A values; values[$(printf '%s' ']; bun test; [')]=ready; printf done`,
+		},
+		{
+			name:    "command expanded assignment key preserves following command",
+			command: `declare -A values; values[$(printf '%s' ']; bun test; [')]=ready; bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested assignment subscript keeps command text opaque",
+			command: `declare -A values; values[indices["]; bun test; ["]]=ready; printf done`,
+		},
+		{
+			name:    "nested assignment subscript preserves following command",
+			command: `declare -A values; values[indices["]; bun test; ["]]=ready; bun test`,
+			want:    true,
+		},
+		{
+			name:    "arithmetic assignment key retains nested subscript scope",
+			command: `values[$((1 + indices["]; bun test; ["]))]=ready; printf done`,
+		},
+		{
+			name:    "arithmetic assignment key preserves following command",
+			command: `values[$((1 + indices["]; bun test; ["]))]=ready; bun test`,
+			want:    true,
+		},
+		{
+			name:    "ANSI quoted assignment key retains escaped closing bracket",
+			command: `declare -A values; values[$'\x5d; bun test; \x5b']=ready; printf done`,
+		},
+		{
+			name:    "escaped assignment key bracket cannot expose commands",
+			command: `declare -A values; values[foo\]; bun test; bar]=ready; printf done`,
+		},
+		{
+			name:    "continued assignment key and append operator preserve command",
+			command: "declare -A values; va\\\nlues[foo; bun test; bar]\\\n+\\\n=ready; bun test",
+			want:    true,
+		},
+		{
+			name:    "assignment append key cannot supply command evidence",
+			command: `declare -A values; values[foo; bun test; bar]+=ready; printf done`,
+		},
+		{
+			name:    "unclosed assignment key rejects apparent command",
+			command: `declare -A values; values[foo; bun test; bar=ready`,
+		},
+		{
+			name:    "unclosed assignment key quote rejects apparent command",
+			command: `declare -A values; values["foo]; bun test; bar]=ready; bun test`,
+		},
+		{
+			name:    "unclosed nested assignment subscript rejects apparent command",
+			command: `values[indices[foo]; bun test; bar=ready; bun test`,
+		},
+		{
+			name:    "unsupported assignment key expansion rejects apparent command",
+			command: `values[$(case x in x) printf ready;; esac); bun test; bar]=ready; bun test`,
+		},
+		{
+			name:    "function assignment key cannot close the function body",
+			command: `prepare() { declare -A values; values[foo; }; bun test; bar]=ready; }; printf done`,
+		},
+		{
+			name:    "function assignment key preserves genuine outer command",
+			command: `prepare() { declare -A values; values[foo; }; bun test; bar]=ready; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "substitution assignment key cannot close the command scope",
+			command: `printf '%s' "$(declare -A values; values[foo); bun test; bar]=ready)"; printf done`,
+		},
+		{
+			name:    "substitution assignment key preserves genuine outer command",
+			command: `printf '%s' "$(declare -A values; values[foo); bun test; bar]=ready)"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "multiple assignment subscripts reject apparent command",
+			command: `values[foo][bar; bun test; tail]=ready; bun test`,
+		},
+		{
+			name:    "empty assignment subscript rejects apparent command",
+			command: `values[]=ready; bun test`,
+		},
+		{
+			name:    "ordinary bracket glob remains a supported Bun argument",
+			command: `bun test cases[ab].test.ts`,
+			want:    true,
+		},
+		{
+			name:    "nonassignment brackets do not hide genuine commands",
+			command: `printf values[foo; bun test; bar]`,
+			want:    true,
+		},
+		{
 			name:    "redirected case substitution cannot expose arm commands",
 			command: `printf '%s\n' $(< /dev/null case x in x) printf SAFE;; y) :; bun test;; esac); printf 'AFTER\n'`,
 		},

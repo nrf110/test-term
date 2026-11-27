@@ -28,7 +28,11 @@ func fileIdentity(root, path string) (id string, abs string, err error) {
 		if parsed.Host != "" && !strings.EqualFold(parsed.Host, "localhost") {
 			return "", "", fmt.Errorf("non-local Bun file URL %q", path)
 		}
-		path = filepath.FromSlash(parsed.Path)
+		path = parsed.Path
+		if filepath.Separator == '\\' && len(path) >= 3 && path[0] == '/' && path[2] == ':' {
+			path = path[1:]
+		}
+		path = filepath.FromSlash(path)
 		if !filepath.IsAbs(path) {
 			return "", "", fmt.Errorf("Bun file URL has no path")
 		}

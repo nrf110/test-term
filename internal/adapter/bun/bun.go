@@ -258,7 +258,7 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 			}
 		}
 		if c := contents[i]; c == '-' || c == '.' || c >= '0' && c <= '9' {
-			number, width := normalizeBunPackageNumber(contents[i:])
+			number, width := normalizeBunPackageNumber(contents[i:], completed > 0)
 			if width == 0 {
 				return nil
 			}
@@ -401,8 +401,9 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 }
 
 // Preserve numeric values while converting native literal spellings to JSON.
+// Lookahead validates one lexer token rather than a complete JSON value.
 // Ordinary JSON numbers borrow their original bytes without an allocation.
-func normalizeBunPackageNumber(source []byte) ([]byte, int) {
+func normalizeBunPackageNumber(source []byte, lookahead bool) ([]byte, int) {
 	i := 0
 	negative := source[0] == '-'
 	if negative {
@@ -425,7 +426,7 @@ func normalizeBunPackageNumber(source []byte) ([]byte, int) {
 		if base != 0 {
 			i += 2
 			end, _ := bunPackageDigits(source, i, base)
-			if end <= i || !bunPackageNumberEnd(source, end) {
+			if end <= i || !bunPackageNumberEnd(source, end, lookahead) {
 				return nil, 0
 			}
 			return bunPackageInteger(source[i:end], base, negative), end
@@ -436,6 +437,10 @@ func normalizeBunPackageNumber(source []byte) ([]byte, int) {
 		return nil, 0
 	}
 	i = integerEnd
+	if lookahead && integerEnd-start > 1 && source[start] == '0' && source[start+1] <= '7' &&
+		i < len(source) && source[i] == '.' {
+		return normalizeBunPackageNumber(source[:i], false)
+	}
 	fractionStart, fractionEnd := -1, -1
 	if i < len(source) && source[i] == '.' {
 		i++
@@ -464,7 +469,7 @@ func normalizeBunPackageNumber(source []byte) ([]byte, int) {
 		separated = separated || separator
 		i = end
 	}
-	if !bunPackageNumberEnd(source, i) {
+	if !bunPackageNumberEnd(source, i, lookahead) {
 		return nil, 0
 	}
 	leadingZero := integerEnd-start > 1 && source[start] == '0'
@@ -597,9 +602,16 @@ func bunPackageDigits(source []byte, start, base int) (int, bool) {
 	return i, separated
 }
 
-func bunPackageNumberEnd(source []byte, end int) bool {
+func bunPackageNumberEnd(source []byte, end int, lookahead bool) bool {
 	if end == len(source) {
 		return true
+	}
+	if lookahead {
+		r, _ := utf8.DecodeRune(source[end:])
+		// The next token is not consumed, but identifiers and invalid radix
+		// digits cannot be attached to the numeric token itself.
+		return !(r >= '0' && r <= '9' || r == '$' || r == '_' ||
+			unicode.IsLetter(r) || unicode.Is(unicode.Nl, r) || unicode.Is(unicode.Other_ID_Start, r))
 	}
 	if strings.ContainsRune(",]}/ \t\r\n\v\f", rune(source[end])) {
 		return true
@@ -662,9 +674,9 @@ func readTestConfig(root string) (bunConfig, error) {
 	return config, nil
 }
 
-// Bun permits bare string values, quoted-key colon assignments, same-line
-// assignments, native string continuations and reopened tables. Normalize those
-// extensions, then let BurntSushi validate keys, duplicates and scalar syntax.
+// Bun permits native bare keys and string values, quoted-key colon assignments,
+// same-line assignments, native strings and reopened tables. Normalize those
+// extensions, then let BurntSushi validate duplicates and remaining scalar syntax.
 // Decode reopened declarations once in source order without retaining snapshots.
 func decodeBunConfig(source string) (map[string]any, error) {
 	source = strings.TrimPrefix(source, "\xef\xbb\xbf")
@@ -745,9 +757,9 @@ func decodeBunConfig(source string) (map[string]any, error) {
 	return document, nil
 }
 
-// Bare identifiers are strings in Bun's TOML dialect. Multiline basic-string
-// continuations remove the escaped newline, not the indentation that follows it.
-// Preserve everything else for the strict decoder, including malformed scalars.
+// Quote native key spellings and bare string values for strict TOML. Multiline
+// strings preserve native newline bytes unless Bun's escape pass folds them.
+// Leave malformed scalars for strict validation.
 func normalizeBunConfigValues(source string) (string, error) {
 	var out strings.Builder
 	copied := 0
@@ -762,12 +774,24 @@ func normalizeBunConfigValues(source string) (string, error) {
 	var quote byte
 	var containers []byte
 	triple, comment, value := false, false, false
-	literalBasic := false
+	literalBasic, basicEscapes := false, false
 	stringStart := 0
 	fresh, key, assigned := true, true, false
 	for i := 0; i < len(source); {
 		c := source[i]
 		if quote != 0 {
+			if triple && c == '\r' {
+				end, newline := i+1, `\r`
+				if quote == '"' && basicEscapes {
+					newline = `\n`
+					if end < len(source) && source[end] == '\n' {
+						end++
+					}
+				}
+				replace(i, end, newline)
+				i = end
+				continue
+			}
 			if literalBasic && (c == '\\' || c == '"') {
 				replace(i, i+1, "\\"+string(c))
 			}
@@ -928,20 +952,37 @@ func normalizeBunConfigValues(source string) (string, error) {
 				i += 2
 			}
 			stringStart = i + 1
-			if triple && stringStart < len(source) && (source[stringStart] == '\n' || source[stringStart] == '\r') {
-				// Bun retains the first newline; strict TOML trims it. Literal
-				// strings need basic delimiters to spell that newline explicitly,
-				// while their original backslashes and quotes stay literal.
-				if quote == '\'' {
+			basicEscapes = false
+			if triple {
+				hasCR := false
+				for next := stringStart; next < len(source); next++ {
+					if source[next] == c && next+2 < len(source) && source[next+1] == c && source[next+2] == c {
+						break
+					}
+					hasCR = hasCR || source[next] == '\r'
+					if c == '"' && source[next] == '\\' {
+						basicEscapes = true
+						next++
+					}
+				}
+				if c == '\'' && (hasCR || stringStart < len(source) && source[stringStart] == '\n') {
+					// Literal strings retain CR and CRLF bytes, unlike TOML's
+					// newline folding. Escape only after changing delimiters.
 					replace(i-2, i+1, `"""`)
 					literalBasic = true
 				}
+			}
+			if triple && stringStart < len(source) && (source[stringStart] == '\n' || source[stringStart] == '\r') {
+				// Bun retains the first newline; strict TOML trims it.
 				newline := `\n`
-				if source[stringStart] == '\r' {
+				end := stringStart + 1
+				if source[stringStart] == '\r' && !basicEscapes {
 					newline = `\r`
+				} else if source[stringStart] == '\r' && end < len(source) && source[end] == '\n' {
+					end++
 				}
-				replace(stringStart, stringStart+1, newline)
-				i++
+				replace(stringStart, end, newline)
+				i = end - 1
 			}
 		case '=':
 			value, key = true, false
@@ -952,7 +993,7 @@ func normalizeBunConfigValues(source string) (string, error) {
 			if value || len(containers) > 0 {
 				containers = append(containers, c)
 			}
-			key = c == '{'
+			key = c == '{' || c == '[' && len(containers) == 0
 			value = c == '[' && value
 		case ']', '}':
 			if len(containers) > 0 {
@@ -964,6 +1005,26 @@ func normalizeBunConfigValues(source string) (string, error) {
 			key = len(containers) > 0 && containers[len(containers)-1] == '{'
 		case ' ', '\t', '\r', '\n':
 		default:
+			if key && (c == '.' && i+1 < len(source) && source[i+1] >= '0' && source[i+1] <= '9' || c >= '0' && c <= '9') {
+				// A native numeric key is one segment, including its decimal
+				// point and original spelling, not a dotted TOML key.
+				end := i + 1
+				for end < len(source) {
+					c := source[end]
+					if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '.' || c == '_' || c == '+' || c == '-') {
+						break
+					}
+					end++
+				}
+				number := []byte(source[i:end])
+				if _, width := normalizeBunPackageNumber(number, true); width > 0 {
+					replace(i, i, `"`)
+					replace(i+width, i+width, `"`)
+					i += width
+					continue
+				}
+				return "", fmt.Errorf("Bun configuration: invalid numeric key at byte %d", i)
+			}
 			if value && (c == '.' || c == '+' || c == '-' || c >= '0' && c <= '9') {
 				operand := i
 				if c == '+' || c == '-' {
@@ -994,7 +1055,7 @@ func normalizeBunConfigValues(source string) (string, error) {
 					// Validate native integer spellings and incomplete decimal
 					// points before passing ordinary scalars to strict TOML.
 					number := []byte(strings.TrimPrefix(normalized, "+"))
-					if numberValue, width := normalizeBunPackageNumber(number); width == len(number) && width > 0 {
+					if numberValue, width := normalizeBunPackageNumber(number, false); width == len(number) && width > 0 {
 						normalized = string(numberValue)
 					}
 				}
@@ -1002,7 +1063,7 @@ func normalizeBunConfigValues(source string) (string, error) {
 				// Validate wide integers before spelling them as floats.
 				if len(normalized) >= 19 && !strings.ContainsAny(normalized, ".eE") {
 					number := []byte(strings.TrimPrefix(normalized, "+"))
-					if integer, width := normalizeBunPackageNumber(number); width == len(number) && width > 0 {
+					if integer, width := normalizeBunPackageNumber(number, false); width == len(number) && width > 0 {
 						if _, err := strconv.ParseInt(string(integer), 10, 64); errors.Is(err, strconv.ErrRange) {
 							value, err := strconv.ParseFloat(string(integer), 64)
 							if err == nil || errors.Is(err, strconv.ErrRange) {
@@ -1016,6 +1077,20 @@ func normalizeBunConfigValues(source string) (string, error) {
 						}
 					}
 				}
+				if strings.ContainsAny(normalized, ".eE") {
+					if floating, err := strconv.ParseFloat(normalized, 64); errors.Is(err, strconv.ErrRange) {
+						// ParseFloat accepts native-invalid separators. Validate
+						// the complete lexeme before translating f64 overflow.
+						number := []byte(strings.TrimPrefix(normalized, "+"))
+						if _, width := normalizeBunPackageNumber(number, false); width == len(number) && width > 0 {
+							if floating > 0 {
+								normalized = "+inf"
+							} else if floating < 0 {
+								normalized = "-inf"
+							}
+						}
+					}
+				}
 				if normalized != token {
 					replace(i, end, normalized)
 				}
@@ -1023,7 +1098,7 @@ func normalizeBunConfigValues(source string) (string, error) {
 				value = false
 				continue
 			}
-			if value && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$' || c == '@') {
+			if (value || key) && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$' || c == '@') {
 				end := i + 1
 				for end < len(source) {
 					c := source[end]
@@ -1033,12 +1108,19 @@ func normalizeBunConfigValues(source string) (string, error) {
 					end++
 				}
 				word := source[i:end]
-				switch word {
-				case "true", "false":
-					// Retain strict TOML's existing boolean validation.
-				default:
-					replace(i, i, `"`)
-					replace(end, end, `"`)
+				if key {
+					if strings.ContainsAny(word, "$@:") {
+						replace(i, i, `"`)
+						replace(end, end, `"`)
+					}
+				} else {
+					switch word {
+					case "true", "false":
+						// Retain strict TOML's existing boolean validation.
+					default:
+						replace(i, i, `"`)
+						replace(end, end, `"`)
+					}
 				}
 				i = end
 				value = false
@@ -1081,7 +1163,7 @@ func bunConfigAssignmentAt(source string, i int) bool {
 			start := i
 			for i < len(source) {
 				c := source[i]
-				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '$' || c == '@' && i == start || c == ':') {
 					break
 				}
 				i++

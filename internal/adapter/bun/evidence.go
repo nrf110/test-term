@@ -805,6 +805,7 @@ type evidenceParen struct {
 	async             bool
 	declaration       bool
 	scopeOrder        int
+	scopeIndex        int // nearest function parameter scope, or -1
 	typeSyntax        bool
 	parameterType     bool // a runtime parameter's erased annotation, before its default
 	typeParameterHead byte // n: name, m: modifier or name, b: binding, p: pattern, t: annotation; zero: grouped type
@@ -888,6 +889,7 @@ type evidenceBrace struct {
 	methodAsync     bool
 	decorator       bool
 	scopeOrder      int
+	scopeIndex      int // nearest function body scope, or -1
 	typeSyntax      bool
 }
 
@@ -1179,20 +1181,16 @@ func evidenceCurrentMode(mode evidenceMode, braces []evidenceBrace, parens []evi
 	if scope.order == 0 {
 		scope.async = true // top-level await
 	}
-	for i := len(braces) - 1; i >= 0; i-- {
-		if b := braces[i]; b.functionBody {
-			if b.scopeOrder > scope.order {
-				scope = evidenceScope{order: b.scopeOrder, async: b.async, generator: b.generator}
-			}
-			break
+	if n := len(braces); n > 0 && braces[n-1].scopeIndex >= 0 {
+		b := &braces[braces[n-1].scopeIndex]
+		if b.scopeOrder > scope.order {
+			scope = evidenceScope{order: b.scopeOrder, async: b.async, generator: b.generator}
 		}
 	}
-	for i := len(parens) - 1; i >= 0; i-- {
-		if p := parens[i]; p.scopeOrder > 0 {
-			if p.scopeOrder > scope.order {
-				scope = evidenceScope{order: p.scopeOrder, async: p.async, generator: p.generator}
-			}
-			break
+	if n := len(parens); n > 0 && parens[n-1].scopeIndex >= 0 {
+		p := &parens[parens[n-1].scopeIndex]
+		if p.scopeOrder > scope.order {
+			scope = evidenceScope{order: p.scopeOrder, async: p.async, generator: p.generator}
 		}
 	}
 	if n := len(arrows); n > 0 && arrows[n-1].scopeOrder > scope.order {
@@ -1737,8 +1735,26 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 			switch token.text {
 			case "else", "do", "try", "finally", "catch":
 				statementExpected = true
-			case "export", "default", "async":
+			case "export", "async":
 				// These may prefix a function declaration at statement level.
+			case "default":
+				declaration := false
+				if statementExpected && len(tokens) > 0 && tokens[len(tokens)-1].text == "export" {
+					next := skipJSXTrivia(source, i)
+					declaration = next < len(source) && source[next] == '@'
+					name, end, valid := evidenceIdentifier(source, next)
+					if valid {
+						declaration = name == "function" || name == "class"
+						if name == "async" || mode.typescript && name == "abstract" {
+							next = skipJSXTrivia(source, end)
+							following, _, valid := evidenceIdentifier(source, next)
+							declaration = valid && (name == "async" && following == "function" &&
+								!strings.ContainsAny(source[end:next], "\r\n\u2028\u2029") ||
+								name == "abstract" && following == "class")
+						}
+					}
+				}
+				statementExpected = declaration
 			case "declare", "abstract":
 				statementExpected = mode.typescript && statementExpected
 			default:
@@ -1991,9 +2007,14 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 				if functionParameters {
 					pendingFunction = false
 				}
+				paren.scopeIndex = -1
+				if n := len(parens); n > 0 {
+					paren.scopeIndex = parens[n-1].scopeIndex
+				}
 				if paren.functionBody {
 					scopeOrder++
 					paren.scopeOrder = scopeOrder
+					paren.scopeIndex = len(parens)
 				}
 				if len(tokens) > 0 {
 					paren.control = tokens[len(tokens)-1].control
@@ -2064,9 +2085,14 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 					brace = evidenceBrace{statement: !classes[n-1].typeSyntax, regexpAfter: classes[n-1].declaration, classBody: classes[n-1].classBody, typeSyntax: classes[n-1].typeSyntax}
 					classes = classes[:n-1]
 				}
+				brace.scopeIndex = -1
+				if n := len(braces); n > 0 {
+					brace.scopeIndex = braces[n-1].scopeIndex
+				}
 				if brace.functionBody {
 					scopeOrder++
 					brace.scopeOrder = scopeOrder
+					brace.scopeIndex = len(braces)
 				}
 				token.functionBody = functionBody
 				if functionBody {

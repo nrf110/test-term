@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/nrf110/test-term/internal/adapter"
@@ -142,6 +143,10 @@ func TestRealBunLocalhostAndMissingSourceLocations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	urlRoot := filepath.ToSlash(root)
+	if !strings.HasPrefix(urlRoot, "/") {
+		urlRoot = "/" + urlRoot
+	}
 	cases := []struct {
 		name   string
 		source string
@@ -149,17 +154,17 @@ func TestRealBunLocalhostAndMissingSourceLocations(t *testing.T) {
 	}{
 		{
 			name:   "uppercase local authority",
-			source: (&url.URL{Scheme: "file", Host: "LOCALHOST", Path: filepath.ToSlash(filepath.Join(root, "actual", "local.js"))}).String(),
+			source: (&url.URL{Scheme: "file", Host: "LOCALHOST", Path: urlRoot + "/actual/local.js"}).String(),
 			want:   filepath.Join(canonical, "actual", "local.js"),
 		},
 		{
 			name:   "uppercase file scheme",
-			source: (&url.URL{Scheme: "FILE", Host: "LOCALHOST", Path: filepath.ToSlash(filepath.Join(root, "actual", "local.js"))}).String(),
+			source: (&url.URL{Scheme: "FILE", Host: "LOCALHOST", Path: urlRoot + "/actual/local.js"}).String(),
 			want:   filepath.Join(canonical, "actual", "local.js"),
 		},
 		{
 			name:   "mixed file scheme and encoded path",
-			source: (&url.URL{Scheme: "FiLe", Path: filepath.ToSlash(filepath.Join(root, "actual", "local space%.js"))}).String(),
+			source: (&url.URL{Scheme: "FiLe", Path: urlRoot + "/actual/local space%.js"}).String(),
 			want:   filepath.Join(canonical, "actual", "local space%.js"),
 		},
 		{

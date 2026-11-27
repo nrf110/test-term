@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -202,6 +203,17 @@ func TestDetectBunPackageJSONExtensions(t *testing.T) {
 		{"lookahead object ignores unterminated nested string", `{"scripts":{"test":"bun test"}} {"unused":"`, true},
 		{"lookahead object ignores unterminated nested comment", `{"scripts":{"test":"bun test"}} { /*`, true},
 		{"lookahead array ignores unterminated nested string", `{"scripts":{"test":"bun test"}} ["`, true},
+		{"lookahead numeric token before plus", `{"scripts":{"test":"bun test"}} 1+`, true},
+		{"lookahead fraction before malformed string", `{"scripts":{"test":"bun test"}} .5"`, true},
+		{"lookahead exponent before malformed comment", `{"scripts":{"test":"bun test"}} 1e+2/*`, true},
+		{"lookahead radix before operator", `{"scripts":{"test":"bun test"}} 0x10+`, true},
+		{"lookahead octal before decimal point", `{"scripts":{"test":"bun test"}} 077.5`, true},
+		{"lookahead malformed exponent", `{"scripts":{"test":"bun test"}} 1e+`, false},
+		{"lookahead malformed radix", `{"scripts":{"test":"bun test"}} 0b102+`, false},
+		{"lookahead malformed separator", `{"scripts":{"test":"bun test"}} 1_+`, false},
+		{"lookahead adjacent identifier", `{"scripts":{"test":"bun test"}} 1name+`, false},
+		{"lookahead adjacent Unicode identifier", `{"scripts":{"test":"bun test"}} 1λ+`, false},
+		{"operator inside leading manifest is invalid", `{"unused":1+,"scripts":{"test":"bun test"}}`, false},
 		{"lookahead unterminated string is invalid", `{"scripts":{"test":"bun test"}} "`, false},
 		{"lookahead unterminated comment is invalid", `{"scripts":{"test":"bun test"}} /*`, false},
 		{"lookahead malformed escape is invalid", `{"scripts":{"test":"bun test"}} "\q"`, false},
@@ -488,7 +500,7 @@ func TestBunNonTableTestConfigurationFallsBack(t *testing.T) {
 }
 
 func TestBunNonStringConfigurationRootFallsBack(t *testing.T) {
-	for _, rootValue := range []string{"42", "true", "false", "[]", "['missing']", "{}", "{directory='missing'}", "''", "'tests'"} {
+	for _, rootValue := range []string{"42", "1e309", "+1e309", "-1e309", ".5e310", "-1.e309", "1.0e3_09", "true", "false", "[]", "['missing']", "{}", "{directory='missing'}", "''", "'tests'"} {
 		t.Run(rootValue, func(t *testing.T) {
 			root := t.TempDir()
 			writeBunFiles(t, root, map[string]string{
@@ -652,6 +664,103 @@ func TestBunConfigurationPreservesQuotedSeparators(t *testing.T) {
 	}
 }
 
+func TestBunNativeConfigurationKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		fields       map[string]any
+	}{
+		{"define key", "[define]\n$DEBUG='true'\n", map[string]any{"define": map[string]any{"$DEBUG": "true"}}},
+		{"dotted keys", "$meta.@entry:flag='native'\n", map[string]any{"$meta": map[string]any{"@entry:flag": "native"}}},
+		{"table keys", "[$meta.@entry:flag]\n$DEBUG=true\n", map[string]any{"$meta": map[string]any{"@entry:flag": map[string]any{"$DEBUG": true}}}},
+		{"inline keys", "metadata={$DEBUG=true,@entry:flag='native'}\n", map[string]any{"metadata": map[string]any{"$DEBUG": true, "@entry:flag": "native"}}},
+		{"array table key", "[[$items]]\n$DEBUG=true\n", map[string]any{"$items": []map[string]any{{"$DEBUG": true}}}},
+		{"adjacent keys", "metadata='native'$DEBUG=true @entry:flag=false\n", map[string]any{"metadata": "native", "$DEBUG": true, "@entry:flag": false}},
+		{"numeric dotted key", "metadata . 1.2='native'\n", map[string]any{"metadata": map[string]any{"1.2": "native"}}},
+		{"numeric key spelling", "01='octal'\n1e+2='exponent'\n.5='fraction'\n", map[string]any{"01": "octal", "1e+2": "exponent", ".5": "fraction"}},
+		{"numeric table key", "[metadata . 1.2]\n$DEBUG=true\n", map[string]any{"metadata": map[string]any{"1.2": map[string]any{"$DEBUG": true}}}},
+		{"numeric inline key", "metadata={1.2='native'}\n", map[string]any{"metadata": map[string]any{"1.2": "native"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := tc.config + "[test]\nroot='tests'\n"
+			document, err := decodeBunConfig(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.fields["test"] = map[string]any{"root": "tests"}
+			if !reflect.DeepEqual(document, tc.fields) {
+				t.Fatalf("native key identity changed: %#v; want %#v", document, tc.fields)
+			}
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"bunfig.toml":         config,
+				"top.test.ts":         "",
+				"tests/inner.test.ts": "",
+			})
+			a := New()
+			if detection, ok := a.Detect(root); !ok || detection.RootDir != root {
+				t.Fatalf("native keys prevented detection: %+v, %v", detection, ok)
+			}
+			var got []string
+			if err := a.Discover(context.Background(), root, func(e event.Event) { got = append(got, e.NodeID) }); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, []string{"bun:tests/inner.test.ts"}) {
+				t.Fatalf("native keys changed discovery: %v", got)
+			}
+		})
+	}
+}
+
+func TestBunConfigurationMultilineCarriageReturns(t *testing.T) {
+	for _, tc := range []struct{ name, value, want string }{
+		{"basic standalone CR", "\"\"\"a\rb\"\"\"", "a\rb"},
+		{"basic CRLF", "\"\"\"a\r\nb\"\"\"", "a\r\nb"},
+		{"literal standalone CR", "'''a\rb'''", "a\rb"},
+		{"literal CRLF", "'''a\r\nb'''", "a\r\nb"},
+		{"literal escapes and quotes", "'''a\\n\"b\rc'''", "a\\n\"b\rc"},
+		{"basic initial CR", "\"\"\"\ra\rb\"\"\"", "\ra\rb"},
+		{"basic initial CRLF", "\"\"\"\r\na\r\nb\"\"\"", "\r\na\r\nb"},
+		{"literal initial CR", "'''\ra\rb'''", "\ra\rb"},
+		{"literal initial CRLF", "'''\r\na\r\nb'''", "\r\na\r\nb"},
+		{"basic slow path folds CR", "\"\"\"a\rb\\n\"\"\"", "a\nb\n"},
+		{"basic slow path folds CRLF", "\"\"\"a\r\nb\\n\"\"\"", "a\nb\n"},
+		{"basic initial slow path CRLF", "\"\"\"\r\na\\n\"\"\"", "\na\n"},
+		{"basic slow path before CR", "\"\"\"a\\n\rb\"\"\"", "a\n\nb"},
+		{"literal slash does not fold CRLF", "'''a\\n\r\nb'''", "a\\n\r\nb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			document, err := decodeBunConfig("[test]\nroot='tests'\nunused=" + tc.value + "\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := document["test"].(map[string]any)["unused"]; got != tc.want {
+				t.Fatalf("native multiline value = %q; want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBunConfigurationOverflowFloatValues(t *testing.T) {
+	for _, token := range []string{"1e309", "+1e309", "-1e309", ".5e310", "-.5e310", "1.e309", "+ 1.0E+309", "1.0e3_09", "1_0.0e309", strings.Repeat("9", 310) + ".0"} {
+		t.Run(token, func(t *testing.T) {
+			document, err := decodeBunConfig("values=[" + token + ",{overflow=" + token + "}]\n[test]\nroot=" + token + "\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			values := document["values"].([]any)
+			sign := 1
+			if token[0] == '-' {
+				sign = -1
+			}
+			for _, value := range []any{values[0], values[1].(map[string]any)["overflow"], document["test"].(map[string]any)["root"]} {
+				if floating, ok := value.(float64); !ok || !math.IsInf(floating, sign) {
+					t.Fatalf("overflow %s = %#v; want signed infinity %d", token, value, sign)
+				}
+			}
+		})
+	}
+}
+
 func TestBunNativeConfigurationValues(t *testing.T) {
 	for _, tc := range []struct{ name, config, directory string }{
 		{"bare root", "[test]\nroot=tests\n", "tests"},
@@ -699,6 +808,8 @@ func TestBunNativeConfigurationValues(t *testing.T) {
 		{"native uppercase radix timeout", "[test]\nroot=tests\ntimeout=0X10\n", "tests"},
 		{"wide decimal metadata", "unused=9223372036854775808\n[test]\nroot='tests'\n", "tests"},
 		{"wide negative decimal metadata", "unused=-9223372036854775809\n[test]\nroot='tests'\n", "tests"},
+		{"CR in basic metadata", "[test]\nroot='tests'\nunused=\"\"\"a\rb\"\"\"\n", "tests"},
+		{"CRLF in literal metadata", "[test]\nroot='tests'\nunused='''a\r\nb'''\n", "tests"},
 		{"spaced positive metadata", "unused=+ 1\n[test]\nroot='tests'\n", "tests"},
 		{"spaced negative metadata", "unused=- \t1\n[test]\nroot='tests'\n", "tests"},
 		{"semicolon project comment", "; project config\n[test]\nroot='tests'\n", "tests"},
@@ -977,6 +1088,25 @@ func TestBunReopenedConfigurationRetainsErrors(t *testing.T) {
 		"[test]\nroot='tests'coverage=-\n",
 		"test={root='tests'coverage=false}\n",
 		"[test]\nlabels=['first'root='wrong']root='tests'\n",
+		"$bad@key=true\n[test]\nroot='tests'\n",
+		"@@bad=true\n[test]\nroot='tests'\n",
+		"@ bad=true\n[test]\nroot='tests'\n",
+		"$DEBUG: true\n[test]\nroot='tests'\n",
+		"$DEBUG=true\n'$DEBUG'=false\n[test]\nroot='tests'\n",
+		"[$bad@key]\nvalue=true\n[test]\nroot='tests'\n",
+		"metadata={$bad@key=true}\n[test]\nroot='tests'\n",
+		"123abc=true\n[test]\nroot='tests'\n",
+		"metadata.1__2=true\n[test]\nroot='tests'\n",
+		"[test]\nroot='tests'\nunused=\"a\rb\"\n",
+		"[test]\nroot='tests'\nunused='a\rb'\n",
+		"[test]\nroot='tests'\nunused=\"\"\"a\rb\n",
+		"[test]\nroot='tests'\nunused='''a\rb\n",
+		"[test]\nroot=1e309oops\n",
+		"[test]\nroot=1e3__09\n",
+		"[test]\nroot=1e309_\n",
+		"[test]\nroot=1.e+309_\n",
+		"[test]\nroot=.5_e309\n",
+		"[test]\nroot=00.5e309\n",
 	} {
 		t.Run(config, func(t *testing.T) {
 			root := t.TempDir()

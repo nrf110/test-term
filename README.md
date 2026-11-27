@@ -120,8 +120,9 @@ rather than function declarations; real function bodies inside arms stay opaque.
 operands remain opaque across their internal `&&` and `||` operators, including
 inside functions and command substitutions.
 Empty array assignments, completed function pipelines, and zsh `&|` disown operators
-preserve following command prefixes. Nested parameter-default braces and quoted
-substring-arithmetic and parameter-length subscripts remain opaque; unsupported compound function bodies
+preserve following command prefixes. Array-assignment subscripts remain opaque,
+including associative keys containing spaces or semicolons. Nested parameter-default
+braces and quoted substring-arithmetic and parameter-length subscripts remain opaque; unsupported compound function bodies
 and command substitutions, including zsh clobber-redirection-prefixed compounds and
 `repeat`/`foreach` scopes, provide no script evidence.
 Shell-dependent nested quoting in heredoc delimiters is rejected conservatively
@@ -167,9 +168,10 @@ JSX tag names remain JSX.
 Nested JSX children and executable expression containers
 share one token accumulator rather than copying descendant tokens at every enclosing
 tag or container; failed recognition shares suffix results per lexical goal.
-JSX and template expression containers preserve argument boundaries. Type-argument
-and erased-assertion lookahead is shared across call matching instead of repeatedly
-scanning comparison suffixes. Runtime calls (including computed and grouped callees),
+JSX and template expression containers preserve argument boundaries. Lexical scope
+lookups retain the active function context without scanning enclosing grouping
+parentheses. Type-argument and erased-assertion lookahead is shared across call
+matching instead of repeatedly scanning comparison suffixes. Runtime calls (including computed and grouped callees),
 tagged templates, class expressions, object spreads, yield expressions,
 bare-parameter synchronous/async arrows, runtime `import.meta` and `super`/private-member
 expressions on arbitrary receivers, method implementations, conditionals, runtime-only operators, and
@@ -189,7 +191,8 @@ the enclosing scope after concise-arrow case expressions.
 Member-decorator expressions and decorated computed-method bodies remain executable
 evidence, while decorated generator bodies retain generator context. Decorator names
 do not become async method modifiers.
-Regular expressions remain distinct from division after ASI declarations,
+Regular expressions remain distinct from division after default-exported object
+expressions, ASI declarations,
 TypeScript aliases (including after expression ASI), uninitialized JS/TS bindings,
 variable annotations, generic interface/class declarations,
 decorated or modified class declarations, typed function/method bodies (including
@@ -227,8 +230,9 @@ trivia, single-quoted strings, trailing commas, a leading UTF-8 BOM, and native
 hexadecimal/vertical-tab string escapes. Native radix, fractional, and separated
 numeric literals, including trivia after unary minus, normalize to JSON without
 changing their values or script contents. As in native Bun, the leading manifest
-value is used without requiring JSON EOF. Legacy-octal prefixes cannot continue
-into fractional or exponent forms. The first top-level `scripts` property wins; duplicate
+value is used without requiring JSON EOF; numeric lookahead stops at the first
+lexer token. Legacy-octal prefixes cannot continue into fractional or exponent
+forms. The first top-level `scripts` property wins; duplicate
 script names retain their last nonempty string value, matching native Bun. Empty
 script names provide no evidence. Empty and non-string values do not erase earlier
 commands or suppress valid native-test commands in other entries.
@@ -236,15 +240,16 @@ Bun-compatible TOML table reopenings merge distinct fields in source order witho
 reparsing or retaining growing document prefixes. A leading BOM and native CR/U+2028/
 U+2029 syntax line separators and semicolon-prefixed comment lines are accepted
 without rewriting quoted values. Same-line assignments, even without intervening
-whitespace, quoted-key colon assignments, and native bare string values (including
-`@`-prefixed names and `inf`/`nan`),
+whitespace, quoted-key colon assignments, native bare keys such as `$DEBUG`, and
+native bare string values (including `@`-prefixed names and `inf`/`nan`),
 identity escapes,
 zero-padded braced Unicode escapes, and multiline continuations retain Bun's root
 semantics, including Bun 1.3.5's swapped tab/form-feed escapes.
-Multiline strings preserve their initial newline. Legacy-octal and uppercase-radix
-integers, signed numbers with horizontal whitespace after their sign, and fractional
-values such as `.5` and `1.`, normalize without changing their native values;
-wide integers follow native floating-point rounding.
+Multiline strings preserve their initial newline and standalone carriage returns.
+Legacy-octal and uppercase-radix integers, signed numbers with horizontal whitespace
+after their sign, and fractional values such as `.5` and `1.`, normalize without
+changing their native values; wide integers follow native floating-point rounding,
+and overflowing floats retain their native infinity values.
 Duplicate values and scalar/table conflicts remain configuration errors.
 Non-string `test.root` values use the project root, matching native Bun.
 Non-table `test` settings are ignored and do not themselves enable Bun detection.
@@ -255,8 +260,9 @@ file can itself be the configured root. macOS case aliases resolve to the same
 physical identities and source locations. Existing symlink prefixes resolve before
 parent (`..`) components are collapsed, including project marker lookups, nearest
 project boundaries, mapped sources that do not exist on disk, and configured roots.
-Local file URLs accept case-insensitive schemes and `localhost` authorities;
-remote-authority URLs do not become navigation targets.
+Local file URLs accept case-insensitive schemes and `localhost` authorities,
+including drive-qualified Windows paths. Remote-authority URLs do not become
+navigation targets.
 File IDs escape `%`
 and `:` without changing displayed filenames, keeping raw paths distinct from
 generated suite/test IDs. Symlink entrypoints retain their runnable filenames for
@@ -335,8 +341,10 @@ search state is released after each query instead of retaining wide keys per tes
 Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
 duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
-Duplicates under disjoint report ancestries reconcile independently. Overlapping
-candidates use capacitated ancestry/outcome classes instead of per-case dense graphs.
+Duplicates under disjoint report ancestries reconcile independently. Groups sharing
+optional live scopes or declaration capacities are solved together; independent
+groups do not share whole-forest memo keys or repeat one another's flow queries.
+Overlapping candidates use capacitated ancestry/outcome classes instead of per-case dense graphs.
 Each shared anonymous suite keeps one include/omit decision across all its children,
 including duplicate declarations sharing a name and line. Structural, cardinality,
 and completed-outcome constraints propagate across declaration groups; genuinely

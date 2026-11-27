@@ -1957,3 +1957,104 @@ func TestDetectBunFunctionTypeAssertionScopes(t *testing.T) {
 		})
 	}
 }
+
+func TestDetectBunExportDefaultExpressionGoals(t *testing.T) {
+	cases := []struct {
+		name   string
+		source string
+		want   bool
+	}{
+		{"object division executes native test", `export default {} / require("bun:test").test("works", () => {}) / 2;`, true},
+		{"commented object division", `export /* declaration */ default /* operand */ {} / require("bun:test") / 2;`, true},
+		{"nested object division", `export default {value: {nested: 1}} / require("bun:test") / 2;`, true},
+		{"grouped function division", `export default (function(){}) / require("bun:test") / 2;`, true},
+		{"grouped class division", `export default (class {}) / require("bun:test") / 2;`, true},
+		{"object division literal stays opaque", `export default {} / "require('bun:test')" / 2;`, false},
+		{"default regexp stays opaque", `export default /require("bun:test")/.test("");`, false},
+		{"object expression ends at semicolon", `export default {}; /require("bun:test")/.test("");`, false},
+		{"function declaration permits regexp", `export default function(){} /require("bun:test")/.test("");`, false},
+		{"generator declaration permits regexp", `export default function*(){} /require("bun:test")/.test("");`, false},
+		{"async declaration permits regexp", `export default async /* function */ function(){} /require("bun:test")/.test("");`, false},
+		{"newline function declaration permits regexp", "export default\nfunction(){} /require('bun:test')/.test('');", false},
+		{"class declaration permits regexp", `export default class {} /require("bun:test")/.test("");`, false},
+		{"abstract class declaration permits regexp", `export default abstract class {} /require("bun:test")/.test("");`, false},
+		{"declaration preserves following import", `export default function(){} /ordinary/.test(""); require("bun:test");`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json": `{}`,
+				"case.test.ts": tc.source,
+			})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDetectBunDeepLexicalScopes(t *testing.T) {
+	const depth = 2048
+	open, close := strings.Repeat("(", depth), strings.Repeat(")", depth)
+	group := func(expression string) string { return open + expression + close }
+	blocks, ends := strings.Repeat("{", depth), strings.Repeat("}", depth)
+	cases := []struct {
+		name   string
+		source string
+		ext    string
+		want   bool
+	}{
+		{"async grouped regexp", `async function f(){return ` + group(strings.Repeat("await 0,", depth)+`await /require("bun:test")/.test("")`) + `;}`, ".cjs", false},
+		{"async grouped native call", `async function f(){return ` + group(strings.Repeat("await 0,", depth)+`await require("bun:test")`) + `;}`, ".cjs", true},
+		{"async nested blocks regexp", `async function f(){` + blocks + strings.Repeat("await 0;", depth) + `await /require("bun:test")/.test("");` + ends + `}`, ".cjs", false},
+		{"async nested blocks native call", `async function f(){` + blocks + strings.Repeat("await 0;", depth) + `await require("bun:test");` + ends + `}`, ".cjs", true},
+		{"ordinary parameter overrides outer async", `async function outer(){function f(await=8,value=` + group(`await / require("bun:test")`) + `){}}`, ".cjs", true},
+		{"parameter nested async overrides ordinary scope", `function f(value=` + group(`async function(){return `+group(`await /require("bun:test")/.test("")`)+`;}`) + `){}`, ".cjs", false},
+		{"generator grouped regexp", `function* f(){return ` + group(strings.Repeat("yield 0,", depth)+`yield /require("bun:test")/`) + `;}`, ".cjs", false},
+		{"ordinary nested function overrides generator", `function* f(){` + blocks + `function inner(){const yield=8;return ` + group(`yield / require("bun:test")`) + `;}` + ends + `}`, ".cjs", true},
+		{"async concise arrow overrides ordinary scope", `function f(){const g=async()=>` + group(`await /require("bun:test")/.test("")`) + `;}`, ".cjs", false},
+		{"ordinary concise arrow overrides async scope", `async function f(){const g=()=>` + group(`await /require("bun:test")/2`) + `;}`, ".cjs", true},
+		{"template inherits grouped async scope", `async function f(){return ` + group("`${await /require('bun:test')/.test('')}`") + `;}`, ".cjs", false},
+		{"template nested function overrides generator", "function* f(){return " + group("`${(()=>{const yield=8;return "+group(`yield / require("bun:test")`)+";})()}`") + ";}", ".cjs", true},
+		{"JSX inherits grouped generator scope", `function* f(){return ` + group(`<Code>{yield /require("bun:test")/}</Code>`) + `;}`, ".tsx", false},
+		{"JSX nested function overrides async scope", `async function f(){return ` + group(`<Code>{()=>{const await=8;return `+group(`await / require("bun:test")`)+`;}}</Code>`) + `;}`, ".tsx", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json":       `{}`,
+				"case.test" + tc.ext: tc.source,
+			})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func BenchmarkBunDeepLexicalScopeEvidence(b *testing.B) {
+	for _, nesting := range []string{"parens", "braces"} {
+		for _, count := range []int{1000, 10000} {
+			b.Run(nesting+"/"+strconv.Itoa(count), func(b *testing.B) {
+				source := `async function f(){` + strings.Repeat("(", count) +
+					strings.Repeat("await 0,", count) + `await require("bun:test")` +
+					strings.Repeat(")", count) + `;}`
+				if nesting == "braces" {
+					source = `async function f(){` + strings.Repeat("{", count) +
+						strings.Repeat("await 0;", count) + `await require("bun:test");` +
+						strings.Repeat("}", count) + `}`
+				}
+				b.ReportAllocs()
+				b.SetBytes(int64(len(source)))
+				b.ResetTimer()
+				for range b.N {
+					if !importsBunTests(source, "case.test.cjs") {
+						b.Fatal("native require was not detected")
+					}
+				}
+			})
+		}
+	}
+}

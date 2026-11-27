@@ -292,16 +292,52 @@ func shellContinuationEnd(source string, i int) int {
 	return i
 }
 
-func shellAssignment(word string) bool {
-	for i := range len(word) {
-		if word[i] == '=' {
-			return i > 0
+func shellNameEnd(word string) int {
+	named := false
+	for i := 0; i < len(word); {
+		i = shellContinuationEnd(word, i)
+		if i == len(word) {
+			break
 		}
-		if !(word[i] >= 'a' && word[i] <= 'z' || word[i] >= 'A' && word[i] <= 'Z' || word[i] == '_' || i > 0 && word[i] >= '0' && word[i] <= '9') {
-			return false
+		if !(word[i] >= 'a' && word[i] <= 'z' || word[i] >= 'A' && word[i] <= 'Z' || word[i] == '_' || named && word[i] >= '0' && word[i] <= '9') {
+			return i
 		}
+		named = true
+		i++
 	}
-	return false
+	if !named {
+		return 0
+	}
+	return len(word)
+}
+
+func shellAssignment(word string) bool {
+	end := shellNameEnd(word)
+	return end > 0 && end < len(word) && word[end] == '='
+}
+
+// shellAssignmentSubscript skips an array key only when followed by = or +=.
+// Ordinary bracket globs remain words; incomplete or multidimensional keys
+// are unsupported rather than sources of command evidence.
+func shellAssignmentSubscript(source string, open int) (int, bool, bool) {
+	end, ok := shellOpaqueScope(source, open+1, ']', shellArithmetic, false)
+	if !ok {
+		return end, false, false
+	}
+	assignment := shellContinuationEnd(source, end)
+	if assignment < len(source) && source[assignment] == '+' {
+		assignment = shellContinuationEnd(source, assignment+1)
+	}
+	if assignment < len(source) && source[assignment] == '=' {
+		if shellContinuationEnd(source, open+1) == end-1 {
+			return end, false, false
+		}
+		return assignment + 1, true, true
+	}
+	if assignment < len(source) && source[assignment] == '[' {
+		return assignment, false, false
+	}
+	return end, false, true
 }
 
 func shellWord(source string, i int) (string, int, bool) {
@@ -321,6 +357,19 @@ func shellWord(source string, i int) (string, int, bool) {
 			word.WriteString(source[i:end])
 			i = end
 			continue
+		}
+		if quote == 0 && c == '[' && word.Len() > 0 && shellNameEnd(word.String()) == word.Len() {
+			// Array assignment keys have their own quote and expansion scopes.
+			// Their separators are data, not boundaries between commands.
+			end, assignment, ok := shellAssignmentSubscript(source, i)
+			if !ok {
+				return "", end, false
+			}
+			if assignment {
+				word.WriteString(source[i:end])
+				i = end
+				continue
+			}
 		}
 		if quote == 0 && strings.ContainsRune(" \t\n;&|()<>", rune(c)) {
 			break
@@ -734,7 +783,11 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 	// quoted or expanded words do not turn a following hash into a comment.
 	wordBoundary := true
 	commandStart := true
+	wordStart := i
 	for i < len(source) {
+		if wordBoundary {
+			wordStart = i
+		}
 		c := source[i]
 		next := shellContinuationEnd(source, i+1)
 		if c == '\\' && quote != '\'' {
@@ -835,6 +888,19 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 			}
 			if commandStart && (c >= 'a' && c <= 'z' || c == '!') && shellCompoundStart(source, i) {
 				return i, false
+			}
+		}
+		if (scope == shellCommand || scope == shellFunction) && quote == 0 && c == '[' &&
+			wordStart < i && shellNameEnd(source[wordStart:i]) == i-wordStart {
+			end, assignment, ok := shellAssignmentSubscript(source, i)
+			if !ok {
+				return end, false
+			}
+			if assignment {
+				i = end
+				wordBoundary = false
+				commandStart = false
+				continue
 			}
 		}
 		if quote != '\'' && (c == '`' || c == '$' && next < len(source) && (source[next] == '(' || source[next] == '{' || source[next] == '[') || scope != shellParameter && quote == 0 && (c == '(' || scope == shellArithmetic && c == '[')) {

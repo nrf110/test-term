@@ -697,8 +697,7 @@ type junitCouplingGroup struct {
 func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, live map[declarationKey][]*testRecord, ancestry map[*testRecord]junitLineage, constraints map[*testRecord]int8, paths *junitPathConstraints, active map[string]*execution) error {
 	solver := &junitCoupling{
 		parser: p, ancestry: ancestry, constraints: constraints, paths: paths, active: active,
-		preserve: make(map[*testRecord]bool), failed: make(map[int]bool),
-		states: make(map[junitCouplingState]int), targets: make(map[junitLineageKey]int),
+		preserve: make(map[*testRecord]bool),
 	}
 	var relaxed []*junitAssignment
 	uses := make(map[*testRecord]int)
@@ -732,18 +731,44 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 		}
 		return nil
 	}
-	solver.buildMemoTree()
+	var witness []*junitAssignment
+	ambiguousTime := make(map[*testRecord]bool)
+	ambiguousDetail := make(map[*testRecord]bool)
+	for _, groupIDs := range solver.partition() {
+		component := &junitCoupling{
+			parser: p, ancestry: ancestry, constraints: constraints, paths: paths, active: active,
+			preserve: solver.preserve, failed: make(map[int]bool),
+			states: make(map[junitCouplingState]int), targets: make(map[junitLineageKey]int),
+			groups: make([]junitCouplingGroup, len(groupIDs)),
+		}
+		componentRelaxed := make([]*junitAssignment, len(groupIDs))
+		for i, id := range groupIDs {
+			component.groups[i] = solver.groups[id]
+			componentRelaxed[i] = relaxed[id]
+		}
+		component.buildMemoTree()
+		assignments, err := component.prove(componentRelaxed, ambiguousTime, ambiguousDetail)
+		if err != nil {
+			return err
+		}
+		witness = append(witness, assignments...)
+	}
+	for _, a := range witness {
+		a.apply(ambiguousTime, ambiguousDetail)
+	}
+	return nil
+}
+
+func (solver *junitCoupling) prove(relaxed []*junitAssignment, ambiguousTime, ambiguousDetail map[*testRecord]bool) ([]*junitAssignment, error) {
 	witness, err := solver.find(nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	solver.remember(witness)
 	chosen := make(map[*testRecord]junitOutcomeKey)
 	for _, a := range witness {
 		a.eachChosen(func(record *testRecord, row junitOutcomeKey) { chosen[record] = row })
 	}
-	ambiguousTime := make(map[*testRecord]bool)
-	ambiguousDetail := make(map[*testRecord]bool)
 	for i, a := range relaxed {
 		key := solver.groups[i].key
 		for j, class := range a.records {
@@ -780,13 +805,13 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 						continue
 					}
 					if identity {
-						return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: report cannot identify omitted declarations", key.name, key.file)
+						return nil, fmt.Errorf("unresolved Bun JUnit identity for %q in %s: report cannot identify omitted declarations", key.name, key.file)
 					}
 					if outcome {
 						if previous.status != row.key.status {
-							return fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: missing inspector terminals cannot identify the owning parent", key.name, key.file)
+							return nil, fmt.Errorf("ambiguous Bun JUnit outcomes for duplicate %q in %s: missing inspector terminals cannot identify the owning parent", key.name, key.file)
 						}
-						return fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
+						return nil, fmt.Errorf("ambiguous Bun JUnit failure detail for duplicate %q in %s", key.name, key.file)
 					}
 					if enrichment {
 						ambiguousDetail[record] = true
@@ -799,10 +824,7 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 			}
 		}
 	}
-	for _, a := range witness {
-		a.apply(ambiguousTime, ambiguousDetail)
-	}
-	return nil
+	return witness, nil
 }
 
 type junitCoupling struct {
@@ -846,6 +868,62 @@ type junitLineageTarget struct {
 	target  int
 }
 
+// A declaration key is one capacity constraint, even when its records occupy
+// disjoint suites. Keys sharing an unresolved live scope must also share a
+// proof, including siblings and overlapping native scope windows. Report paths
+// alone do not couple keys: their include/omit choices belong to live scopes.
+func (s *junitCoupling) partition() [][]int {
+	parent := make([]int, len(s.groups))
+	for i := range parent {
+		parent[i] = -1
+	}
+	var find func(int) int
+	find = func(id int) int {
+		if parent[id] < 0 {
+			return id
+		}
+		parent[id] = find(parent[id])
+		return parent[id]
+	}
+	byScope := make(map[*testRecord]int)
+	for i, group := range s.groups {
+		for _, record := range group.records {
+			for _, scope := range s.ancestry[record].scopes {
+				if scope.found.Name != "(unnamed)" || s.constraints[scope] != 0 {
+					continue
+				}
+				previous, seen := byScope[scope]
+				if !seen {
+					byScope[scope] = i
+					continue
+				}
+				a, b := find(previous), find(i)
+				if a == b {
+					continue
+				}
+				if parent[a] > parent[b] {
+					a, b = b, a
+				}
+				parent[a] += parent[b]
+				parent[b] = a
+			}
+		}
+	}
+	var components [][]int
+	byRoot := make(map[int]int)
+	for i := range s.groups {
+		root := find(i)
+		component, seen := byRoot[root]
+		if !seen {
+			component = len(components)
+			byRoot[root] = component
+			components = append(components, nil)
+		}
+		components[component] = append(components[component], i)
+	}
+	return components
+}
+
 func (s *junitCoupling) buildMemoTree() {
 	type label struct {
 		kind     event.Kind
@@ -865,7 +943,10 @@ func (s *junitCoupling) buildMemoTree() {
 	labels := make(map[label]int)
 	nodes := make(map[*testRecord]int)
 	s.nodes = append(s.nodes, junitCouplingNode{})
-	for _, record := range s.parser.declarations {
+	add := func(record *testRecord) {
+		if _, exists := nodes[record]; exists {
+			return
+		}
 		k := label{kind: record.kind, name: record.found.Name}
 		if record.kind == event.KindTest {
 			k.key, k.path = keys[record], s.ancestry[record].path
@@ -882,9 +963,26 @@ func (s *junitCoupling) buildMemoTree() {
 		nodes[record] = len(s.nodes)
 		s.nodes = append(s.nodes, junitCouplingNode{record: record, label: id})
 	}
+	// Only represented native windows affect this component. Scanning every
+	// parser declaration here would repeat unrelated work for each partition.
+	parents := make(map[*testRecord]*testRecord)
+	for _, group := range s.groups {
+		for _, record := range group.records {
+			var parent *testRecord
+			for _, scope := range s.ancestry[record].scopes {
+				add(scope)
+				if parent != nil {
+					parents[scope] = parent
+				}
+				parent = scope
+			}
+			add(record)
+			parents[record] = parent
+		}
+	}
 	for i := 1; i < len(s.nodes); i++ {
 		record := s.nodes[i].record
-		parent := nodes[s.parser.records[record.found.ParentID]]
+		parent := nodes[parents[record]]
 		s.nodes[parent].children = append(s.nodes[parent].children, i)
 	}
 }

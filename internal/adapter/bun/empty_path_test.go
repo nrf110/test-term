@@ -704,6 +704,19 @@ func TestRealBunNativeConfigurationForms(t *testing.T) {
 		{"legacy integer", "[test]\nroot='tests'\ntimeout=010\n", "tests"},
 		{"uppercase integer", "[test]\nroot='tests'\ntimeout=0X10\n", "tests"},
 		{"wide ignored integer", "unused=9223372036854775808\n[test]\nroot='tests'\n", "tests"},
+		{"native define key", "[define]\n$DEBUG=\"true\"\n[test]\nroot='tests'\n", "tests"},
+		{"native dotted keys", "$meta.@entry:flag='native'\n[test]\nroot='tests'\n", "tests"},
+		{"native table keys", "[$meta.@entry:flag]\n$DEBUG=true\n[test]\nroot='tests'\n", "tests"},
+		{"native inline keys", "metadata={$DEBUG=true,@entry:flag='native'}\n[test]\nroot='tests'\n", "tests"},
+		{"native numeric keys", "metadata . 1.2='native'\n[test]\nroot='tests'\n", "tests"},
+		{"multiline basic CR", "[test]\nunused=\"\"\"a\rb\"\"\"\nroot='tests'\n", "tests"},
+		{"multiline literal CR", "[test]\nunused='''a\rb'''\nroot='tests'\n", "tests"},
+		{"multiline basic CRLF", "[test]\nunused=\"\"\"a\r\nb\"\"\"\nroot='tests'\n", "tests"},
+		{"multiline literal CRLF", "[test]\nunused='''a\r\nb'''\nroot='tests'\n", "tests"},
+		{"multiline escaped CR", "[test]\nunused=\"\"\"a\rb\\n\"\"\"\nroot='tests'\n", "tests"},
+		{"overflow root falls back", "[test]\nroot=1e309\n", "."},
+		{"negative overflow root falls back", "[test]\nroot=-1.e309\n", "."},
+		{"fractional overflow root falls back", "[test]\nroot=.5e310\n", "."},
 		{"spaced negative test value is ignored", "test = - 1\n", "."},
 		{"spaced positive metadata", "unused = + 1\n[test]\nroot='tests'\n", "tests"},
 		{"semicolon comment", "; project config\n[test]\nroot='tests'\n", "tests"},
@@ -766,6 +779,42 @@ func TestRealBunNativeConfigurationForms(t *testing.T) {
 				t.Fatalf("native config runtime root mismatch: %+v", summary)
 			}
 		})
+	}
+}
+
+func TestRealBunManifestNumericLookahead(t *testing.T) {
+	requireBun(t)
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{
+		"package.json":   `{"scripts":{"test":"bun test"}} 1+`,
+		"helper.js":      `export {test} from "bun:test";`,
+		"native.test.js": `import {test} from "./helper.js";test("numeric lookahead",()=>{});`,
+	})
+	a := New()
+	if detection, ok := a.Detect(root); !ok || detection.RootDir != root {
+		t.Fatalf("manifest numeric lookahead prevented detection: %+v, %v", detection, ok)
+	}
+	s := engine.New()
+	ctx := runContext(t)
+	if err := a.Discover(ctx, root, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	file, err := canonicalPath(filepath.Join(root, "native.test.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nodes := s.Snapshot(); len(nodes) != 1 || nodes[0].Location == nil || nodes[0].Location.File != file {
+		t.Fatalf("manifest numeric lookahead changed discovery: %+v", nodes)
+	}
+	if err := a.Run(ctx, root, adapter.Selection{}, s.Apply); err != nil {
+		t.Fatal(err)
+	}
+	n := named(t, s, "numeric lookahead")
+	if n.Status != event.StatusPass || n.Location == nil || n.Location.File != file {
+		t.Fatalf("manifest numeric lookahead lost native test: %+v", n)
+	}
+	if summary := s.Summary(); summary.Total != 1 || summary.Passed != 1 || s.Get(runtimeID) != nil {
+		t.Fatalf("manifest numeric lookahead failed: %+v", summary)
 	}
 }
 
