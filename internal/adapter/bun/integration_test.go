@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -322,7 +323,12 @@ func TestRealBunRuntimeErrorsAndRecovery(t *testing.T) {
 func TestRealBunLargeFailureAndExactPath(t *testing.T) {
 	requireBun(t)
 	dir := t.TempDir()
-	filename := "file with :: spaces.test.ts"
+	filename := "file with spaces.test.ts"
+	id := "bun:file with spaces.test.ts"
+	if runtime.GOOS != "windows" {
+		filename = "file with :: spaces.test.ts"
+		id = "bun:file with %3A%3A spaces.test.ts"
+	}
 	source := "import {test,expect} from 'bun:test';\ntest('large :: failure',()=>expect(false, 'EXPECTED-'+ 'x'.repeat(70000)).toBe(true));\n"
 	if err := os.WriteFile(filepath.Join(dir, filename), []byte(source), 0600); err != nil {
 		t.Fatal(err)
@@ -333,7 +339,6 @@ func TestRealBunLargeFailureAndExactPath(t *testing.T) {
 	if err := a.Discover(ctx, dir, s.Apply); err != nil {
 		t.Fatal(err)
 	}
-	id := "bun:file with %3A%3A spaces.test.ts"
 	if err := a.Run(ctx, dir, adapter.Selection{NodeIDs: []string{id}}, s.Apply); err != nil {
 		t.Fatal(err)
 	}

@@ -88,6 +88,9 @@ func joinPath(root, path string) string {
 	if filepath.IsAbs(path) {
 		return path
 	}
+	if filepath.Separator == '\\' && len(path) > 0 && os.IsPathSeparator(path[0]) {
+		return filepath.VolumeName(root) + path
+	}
 	return root + string(filepath.Separator) + path
 }
 

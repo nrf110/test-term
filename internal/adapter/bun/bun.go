@@ -234,6 +234,7 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 		}
 	}
 	comma := -1
+	valueEnd := false
 	depth, completed := 0, 0
 	for i := 0; i < len(contents); {
 		if completed > 0 {
@@ -274,6 +275,7 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 			out = append(out, number...)
 			i += width
 			comma = -1
+			valueEnd = true
 			continue
 		}
 		switch contents[i] {
@@ -337,6 +339,7 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 				return out[:completed]
 			}
 			comma = -1
+			valueEnd = true
 			continue
 		case '/':
 			if i+1 < len(contents) && contents[i+1] == '/' {
@@ -368,14 +371,23 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 		case '{', '[':
 			depth++
 			comma = -1
+			valueEnd = false
+		case ':':
+			comma = -1
+			valueEnd = false
 		case ',':
+			if !valueEnd {
+				return nil
+			}
 			comma = len(out)
+			valueEnd = false
 		case '}', ']':
 			if comma >= 0 {
 				out[comma] = ' '
 			}
 			comma = -1
 			depth--
+			valueEnd = true
 			if depth == 0 {
 				completed = len(out) + 1
 			}
@@ -393,6 +405,7 @@ func normalizeBunPackageJSON(contents []byte) []byte {
 				}
 			}
 			comma = -1
+			valueEnd = true
 		}
 		out = append(out, contents[i])
 		i++

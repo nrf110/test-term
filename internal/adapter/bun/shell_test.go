@@ -2,6 +2,8 @@ package bun
 
 import (
 	"encoding/json"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -844,6 +846,127 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 		{
 			name:    "ordinary bracket glob remains a supported Bun argument",
 			command: `bun test cases[ab].test.ts`,
+			want:    true,
+		},
+		{
+			name:    "literal opening bracket glob preserves Bun command",
+			command: `bun test cases[[]foo.test.ts`,
+			want:    true,
+		},
+		{
+			name:    "literal opening bracket glob without suffix preserves Bun command",
+			command: `bun test cases[[]`,
+			want:    true,
+		},
+		{
+			name:    "negated literal opening bracket glob preserves Bun command",
+			command: `bun test cases[![]foo.test.ts`,
+			want:    true,
+		},
+		{
+			name:    "literal opening bracket in larger glob preserves Bun command",
+			command: `bun test cases[a[]foo.test.ts`,
+			want:    true,
+		},
+		{
+			name:    "literal closing bracket glob preserves Bun command",
+			command: `bun test cases[]]foo.test.ts`,
+			want:    true,
+		},
+		{
+			name:    "adjacent literal bracket and ordinary glob preserve Bun command",
+			command: `bun test cases[[][ab].test.ts`,
+			want:    true,
+		},
+		{
+			name:    "adjacent range globs preserve Bun command",
+			command: `bun test cases[a-z][0-9].test.ts`,
+			want:    true,
+		},
+		{
+			name:    "literal bracket within glob with ordinary suffix preserves Bun command",
+			command: `bun test cases[a[b].test.ts`,
+			want:    true,
+		},
+		{
+			name:    "adjacent POSIX and literal bracket classes preserve Bun command",
+			command: `bun test cases[[:alpha:]][[]foo.test.ts`,
+			want:    true,
+		},
+		{
+			name:    "nonassignment bracket groups preserve following command",
+			command: `printf values[foo][bar]; bun test`,
+			want:    true,
+		},
+		{
+			name:    "multiple assignment append subscripts reject apparent command",
+			command: `values[foo][bar]+=ready; bun test`,
+		},
+		{
+			name:    "unclosed multiple assignment subscript rejects apparent command",
+			command: `values[foo][bar; bun test`,
+		},
+		{
+			name:    "adjacent globs do not expose following multiple assignment key",
+			command: `printf cases[[][ab].test.ts; values[foo][bar; bun test; tail]=ready; bun test`,
+		},
+		{
+			name:    "adjacent globs do not expose following assignment key",
+			command: `printf cases[a-z][0-9].test.ts; values[key; bun test; tail]=ready; printf done`,
+		},
+		{
+			name:    "adjacent globs and assignment key preserve genuine following command",
+			command: `printf cases[a-z][0-9].test.ts; values[key; bun test; tail]=ready; bun test`,
+			want:    true,
+		},
+		{
+			name:    "ordinary nested bracket words preserve following command",
+			command: `printf '%s\n' a[ a[ a] a]; bun test`,
+			want:    true,
+		},
+		{
+			name:    "ordinary bracket words retain quotes and expansion scopes",
+			command: `printf '%s\n' a[ "a] ; bun test" ${key:-a]} a]; bun test`,
+			want:    true,
+		},
+		{
+			name:    "glob cannot expose following assignment key command text",
+			command: `printf cases[[]foo; values[foo; bun test; bar]=ready; printf done`,
+		},
+		{
+			name:    "glob and assignment key preserve genuine following command",
+			command: `printf cases[[]foo; values[foo; bun test; bar]=ready; bun test`,
+			want:    true,
+		},
+		{
+			name:    "glob cannot expose following malformed assignment key",
+			command: `printf cases[[]foo; values[indices[foo]; bun test; bar=ready`,
+		},
+		{
+			name:    "literal bracket assignment key remains opaque",
+			command: `values[[]foo; bun test; tail]=ready; printf done`,
+		},
+		{
+			name:    "literal bracket assignment key preserves following command",
+			command: `values[[]foo; bun test; tail]=ready; bun test`,
+			want:    true,
+		},
+		{
+			name:    "function bracket words do not expose body commands",
+			command: `prepare() { printf a[ a[ a] a] cases[[]foo; bun test; }; printf done`,
+		},
+		{
+			name:    "function bracket words preserve genuine following command",
+			command: `prepare() { printf a[ a[ a] a] cases[[]foo; }; bun test`,
+			want:    true,
+		},
+		{
+			name:    "substitution bracket words do not expose inner commands",
+			command: `printf "$(printf a[ a[ a] a] cases[[]foo; bun test)"; printf done`,
+		},
+		{
+			name:    "substitution bracket words preserve genuine following command",
+			command: `printf "$(printf a[ a[ a] a] cases[[]foo)"; bun test`,
 			want:    true,
 		},
 		{
@@ -2676,5 +2799,29 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 				t.Fatalf("Detect = %+v, %v; want detected=%v at %s", detection, ok, tc.want, root)
 			}
 		})
+	}
+}
+
+func BenchmarkRunsBunTestsBracketWords(b *testing.B) {
+	for _, size := range []int{500, 1000, 2000, 4000} {
+		words := `printf '%s\n' ` + strings.Repeat("a[ ", size) + strings.Repeat("a] ", size)
+		for _, scope := range []struct {
+			name   string
+			source string
+		}{
+			{"command", words + "; bun test"},
+			{"function", "prepare() { " + words + "; }; bun test"},
+			{"substitution", `printf "$(` + words + `)"; bun test`},
+		} {
+			b.Run(scope.name+"/"+strconv.Itoa(size), func(b *testing.B) {
+				b.SetBytes(int64(len(scope.source)))
+				b.ReportAllocs()
+				for range b.N {
+					if !runsBunTests(scope.source) {
+						b.Fatal("literal following Bun command was not detected")
+					}
+				}
+			})
+		}
 	}
 }

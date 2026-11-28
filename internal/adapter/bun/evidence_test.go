@@ -681,6 +681,47 @@ func TestDetectBunModuleEvidenceContexts(t *testing.T) {
 	}
 }
 
+func TestDetectBunErasedMemberBoundaries(t *testing.T) {
+	cases := []struct {
+		name   string
+		source string
+		want   bool
+	}{
+		{"function runtime call after assertion", "function register(){const n=1 as number;console.log(n)\nrequire('bun:test')\n.test('native',()=>{})}register();", true},
+		{"block runtime call after assertion", "{const n=1 as number;console.log(n)\nrequire('bun:test')\n.test('native',()=>{})}", true},
+		{"arrow runtime call after assertion", "const register=()=>{const n=1 as number;console.log(n)\nrequire('bun:test')\n.test('native',()=>{})};register();", true},
+		{"method runtime call after assertion", "class X{register(){const n=1 as number;console.log(n)\nrequire('bun:test')\n.test('native',()=>{})}}new X().register();", true},
+		{"runtime call after closed asserted type", "function register(){const value={} as {value?:number};console.log(value)\nrequire('bun:test')\n.test('native',()=>{})}register();", true},
+		{"runtime call after generic instantiation", "function identity<T>(value:T){return value;}function register(){identity<number>(1)\nrequire('bun:test')\n.test('native',()=>{})}register();", true},
+		{"runtime call after contextual generic callee", "function register(){const await=<T>(value:T)=>value;await<number>(1)\nrequire('bun:test')\n.test('native',()=>{})}register();", true},
+		{"runtime call in parameter default", "function register(value:unknown=(()=>{const n=1 as number;console.log(n)\nrequire('bun:test')\n.test('native',()=>{})})()){}register();", true},
+		{"runtime call in decorator argument", "function decorate(value:unknown){return ()=>{}}@decorate((()=>{const n=1 as number;console.log(n)\nrequire('bun:test')\n.test('native',()=>{});return null})())class X{}", true},
+		{"asserted call keeps newline members", "(require as {value:number\n(name:'bun:test'):unknown})('bun:test');", true},
+		{"nested generic type keeps newline members", "require<[{value:Promise<void>\nload()}]>('bun:test');", true},
+		{"mapped assertion remains erased", "(require as {[K in 'test']:(name:string,cb:()=>void)=>void})('bun:test');", true},
+		{"type query and following member remain erased", "const value=0 as {value:typeof require\nrequire(name:'bun:test'):unknown};", false},
+		{"type members do not supply runtime evidence", "const value=0 as {value:number\nrequire(name:'bun:test'):unknown};", false},
+		{"runtime regexp after assertion stays opaque", "function register(){const n=1 as number;console.log(n);\n/require('bun:test')/.test('')}register();", false},
+		{"default interface before regexp", `export default interface X {} /require("bun:test")/.test("");`, false},
+		{"commented default interface before regexp", "export/*export*/default/*default*/interface/*name*/X{}/*body*/ /require('bun:test')/.test('');", false},
+		{"generic default interface before regexp", `export default interface X<T extends {value:number}> {} /require("bun:test")/.test("");`, false},
+		{"extended default interface before regexp", `interface Base<T>{}export default interface X<T> extends Base<T> {} /require("bun:test")/.test("");`, false},
+		{"default interface preserves following runtime call", "export default interface X{} /require('ordinary')/.test('');require('bun:test').test('native',()=>{});", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBunFiles(t, root, map[string]string{
+				"package.json": `{"scripts":{"test":"vitest"}}`,
+				"case.test.ts": tc.source,
+			})
+			if _, got := New().Detect(root); got != tc.want {
+				t.Fatalf("Detect = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDetectBunLongComparisonOptions(t *testing.T) {
 	comparisons := "a" + strings.Repeat("<a", 10000)
 	assertions := "require" + strings.Repeat(" as typeof require", 10000)

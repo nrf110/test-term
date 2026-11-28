@@ -22,6 +22,7 @@ type evidenceToken struct {
 	typeArrow      bool // erased function type, not a runtime lexical scope
 	typeQuery      bool // identifier/private-name chain rooted in a typeof query
 	typeParameters bool // closing parameter list of an erased function type
+	typeLiteral    bool // erased member container, including a pending type argument
 }
 
 // importsBunTests works on lexical tokens, so comments can separate tokens but
@@ -318,8 +319,9 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 	var memberEnds []int
 	invalid, angles := 0, 0
 	for i, token := range tokens {
+		typeMember := len(stack) > 0 && stack[len(stack)-1].text == "{" && tokens[stack[len(stack)-1].index].typeLiteral
 		if token.kind != 'p' {
-			if len(stack) > 0 && stack[len(stack)-1].text == "{" {
+			if typeMember {
 				markEvidenceTypeMember(tokens, i, &memberEnds)
 			}
 			if token.kind == 'x' {
@@ -339,7 +341,7 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 				if token.text == "extends" && len(stack) > 0 {
 					stack[len(stack)-1].conditional = true
 				}
-				if assertion || token.text == "instanceof" || token.text == "delete" || token.text == "in" && !mappedKey || evidenceRuntimeTypeOperand(tokens, i, &memberEnds) {
+				if assertion || token.text == "instanceof" || token.text == "delete" || token.text == "in" && !mappedKey || evidenceRuntimeTypeOperand(tokens, i, typeMember, &memberEnds) {
 					invalid++
 				}
 			}
@@ -452,7 +454,7 @@ func cacheEvidenceTypes(tokens []evidenceToken) evidenceTypes {
 		case "*", "/", "%", "^", "~", "<=", "&&", "||", "??", "!", "++", "--", "?.":
 			invalid++
 		}
-		if len(stack) > 0 && stack[len(stack)-1].text == "{" {
+		if len(stack) > 0 && stack[len(stack)-1].text == "{" && tokens[stack[len(stack)-1].index].typeLiteral {
 			markEvidenceTypeMember(tokens, i, &memberEnds)
 		}
 	}
@@ -673,7 +675,7 @@ func evidenceRuntimeTypeTag(tokens []evidenceToken, i int) bool {
 
 // Contextual names are valid types on their own. Unary expression operands
 // cannot follow them in a type; type operators and delimiters still can.
-func evidenceRuntimeTypeOperand(tokens []evidenceToken, i int, memberEnds *[]int) bool {
+func evidenceRuntimeTypeOperand(tokens []evidenceToken, i int, typeMember bool, memberEnds *[]int) bool {
 	if i+1 >= len(tokens) || i > 0 && tokens[i-1].text == "." {
 		return false
 	}
@@ -707,7 +709,7 @@ func evidenceRuntimeTypeOperand(tokens []evidenceToken, i int, memberEnds *[]int
 			end := (*memberEnds)[i+1]
 			if end > i+1 && end+1 < len(tokens) {
 				operand := tokens[end+1]
-				if operand.lineBefore && evidenceTypeMemberStart(tokens, end+1, memberEnds) {
+				if typeMember && operand.lineBefore && evidenceTypeMemberStart(tokens, end+1, memberEnds) {
 					return false
 				}
 				return operand.kind == 's' || operand.kind == 'n' || operand.kind == 'x' || operand.kind == 't' ||
@@ -1744,7 +1746,7 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 					declaration = next < len(source) && source[next] == '@'
 					name, end, valid := evidenceIdentifier(source, next)
 					if valid {
-						declaration = name == "function" || name == "class"
+						declaration = name == "function" || name == "class" || mode.typescript && name == "interface"
 						if name == "async" || mode.typescript && name == "abstract" {
 							next = skipJSXTrivia(source, end)
 							following, _, valid := evidenceIdentifier(source, next)
@@ -2095,6 +2097,13 @@ func scanModuleEvidence(source string, mode evidenceMode, stopAtBrace bool, accu
 					brace.scopeIndex = len(braces)
 				}
 				token.functionBody = functionBody
+				// Runtime bodies share the type cache's delimiter stack, but
+				// only erased containers may acquire newline member names.
+				token.typeLiteral = brace.typeSyntax && !brace.statement
+				if !brace.statement && !brace.classBody && !token.typeLiteral && len(instantiations) > 0 {
+					top := instantiations[len(instantiations)-1]
+					token.typeLiteral = top.invalid == instantiationInvalid
+				}
 				if functionBody {
 					instantiationInvalid++
 				}

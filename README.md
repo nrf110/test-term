@@ -121,7 +121,8 @@ operands remain opaque across their internal `&&` and `||` operators, including
 inside functions and command substitutions.
 Empty array assignments, completed function pipelines, and zsh `&|` disown operators
 preserve following command prefixes. Array-assignment subscripts remain opaque,
-including associative keys containing spaces or semicolons. Nested parameter-default
+including associative keys containing spaces or semicolons. Ordinary bracket globs
+remain command arguments rather than assignment syntax. Nested parameter-default
 braces and quoted substring-arithmetic and parameter-length subscripts remain opaque; unsupported compound function bodies
 and command substitutions, including zsh clobber-redirection-prefixed compounds and
 `repeat`/`foreach` scopes, provide no script evidence.
@@ -192,7 +193,7 @@ Member-decorator expressions and decorated computed-method bodies remain executa
 evidence, while decorated generator bodies retain generator context. Decorator names
 do not become async method modifiers.
 Regular expressions remain distinct from division after default-exported object
-expressions, ASI declarations,
+expressions and interface declarations, ASI declarations,
 TypeScript aliases (including after expression ASI), uninitialized JS/TS bindings,
 variable annotations, generic interface/class declarations,
 decorated or modified class declarations, typed function/method bodies (including
@@ -207,6 +208,8 @@ template interpolations, private/computed async methods, and generic/typed arrow
 preserve function context; neighboring methods reset their async state independently.
 Erased function-type arrows in generic constraints and return annotations do not
 introduce runtime scope; constraint methods retain their enclosing function header.
+Type-member classification applies only to erased type contexts, so runtime module
+calls inside function bodies remain executable evidence.
 Class-field initializers remain executable after nested function bodies.
 Typed `using`/`await using` declarations and completed destructuring patterns,
 including empty bindings, retain their erased annotation context.
@@ -236,6 +239,8 @@ forms. The first top-level `scripts` property wins; duplicate
 script names retain their last nonempty string value, matching native Bun. Empty
 script names provide no evidence. Empty and non-string values do not erase earlier
 commands or suppress valid native-test commands in other entries.
+Commas in empty containers or after missing property values do not supply script
+evidence.
 Bun-compatible TOML table reopenings merge distinct fields in source order without
 reparsing or retaining growing document prefixes. A leading BOM and native CR/U+2028/
 U+2029 syntax line separators and semicolon-prefixed comment lines are accepted
@@ -261,8 +266,9 @@ physical identities and source locations. Existing symlink prefixes resolve befo
 parent (`..`) components are collapsed, including project marker lookups, nearest
 project boundaries, mapped sources that do not exist on disk, and configured roots.
 Local file URLs accept case-insensitive schemes and `localhost` authorities,
-including drive-qualified Windows paths. Remote-authority URLs do not become
-navigation targets.
+including drive-qualified Windows paths. Raw Windows root-relative sources resolve
+from their drive root rather than the project directory. Remote-authority URLs do
+not become navigation targets.
 File IDs escape `%`
 and `:` without changing displayed filenames, keeping raw paths distinct from
 generated suite/test IDs. Symlink entrypoints retain their runnable filenames for
@@ -349,10 +355,9 @@ Each shared anonymous suite keeps one include/omit decision across all its child
 including duplicate declarations sharing a name and line. Structural, cardinality,
 and completed-outcome constraints propagate across declaration groups; genuinely
 ambiguous identities or outcomes remain reporting errors.
-Concrete prefix-count equalities constrain overlapping 64-scope windows, including
-segments around mandatory named scopes, before ordered-name matching. Single-path
-checks avoid traversing unrelated report branches; joint report-path states coalesce
-equivalent include/omit subsets across shared prefixes and distinct concrete lineages.
+Concrete prefix-count constraints preserve complete ordered report paths across
+overlapping 64-scope windows, including segments around mandatory named scopes.
+Feasibility checks do not enumerate the include/omit histories of anonymous scopes.
 Anonymous describes and nesting beyond that native report ancestry window retain
 their full live hierarchy during reconciliation.
 Ancestry components remain distinct even when suite names contain NUL characters.

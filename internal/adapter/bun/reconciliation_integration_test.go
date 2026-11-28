@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -168,6 +169,9 @@ nest(15, 15, () => {
 
 func TestRealBunControlCharacterEntrypointReportIdentity(t *testing.T) {
 	requireBun(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("control characters are not legal Windows filename components")
+	}
 	dir := ownershipProject(t)
 	writeBunFiles(t, dir, map[string]string{
 		"control\x01.test.ts": "import {test} from 'bun:test';\ntest('control filename', () => {});\n",
@@ -420,13 +424,17 @@ func TestRealBunExternalPrefixRootAndSelectedFiles(t *testing.T) {
 			base := ownershipProject(t)
 			dir := filepath.Join(base, "project")
 			external := filepath.Join(base, externalName)
+			controlFile := "control&.test.ts"
+			if runtime.GOOS != "windows" {
+				controlFile = "control\x01&.test.ts"
+			}
 			writeBunFiles(t, dir, map[string]string{
 				"bunfig.toml":   "[test]\nroot = '../" + externalName + "'\n",
 				"local.test.ts": "import {test} from 'bun:test'; test('not in configured root', () => {});\n",
 			})
 			writeBunFiles(t, external, map[string]string{
-				"outside.test.ts":      "import {test} from 'bun:test';\ntest('outside', () => {});\n",
-				"control\x01&.test.ts": "import {test} from 'bun:test';\ntest('outside control', () => {});\n",
+				"outside.test.ts": "import {test} from 'bun:test';\ntest('outside', () => {});\n",
+				controlFile:       "import {test} from 'bun:test';\ntest('outside control', () => {});\n",
 			})
 			a := New()
 			session := engine.New()
@@ -442,7 +450,7 @@ func TestRealBunExternalPrefixRootAndSelectedFiles(t *testing.T) {
 			if summary := session.Summary(); summary.Total != 2 || summary.Passed != 2 || summary.Errored != 0 {
 				t.Fatalf("external root outcomes: %+v", summary)
 			}
-			for name, file := range map[string]string{"outside": "outside.test.ts", "outside control": "control\x01&.test.ts"} {
+			for name, file := range map[string]string{"outside": "outside.test.ts", "outside control": controlFile} {
 				node := named(t, session, name)
 				fileID := "bun:../" + externalName + "/" + file
 				wantFile := filepath.Join(external, file)

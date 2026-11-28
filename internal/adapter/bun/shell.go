@@ -5,6 +5,7 @@ import "strings"
 // runsBunTests recognizes literal command prefixes, not shell evaluation. Quoted
 // words and substitutions remain opaque; heredoc input is never command text.
 func runsBunTests(source string) bool {
+	scan := shellScanner{}
 	var words []string
 	var heredocs []shellHeredoc
 	var cases []shellCasePhase
@@ -40,7 +41,7 @@ func runsBunTests(source string) bool {
 			continue
 		}
 		if len(cases) > 0 && cases[len(cases)-1] == shellCasePattern {
-			end, closed, ok := shellCasePatternEnd(source, i)
+			end, closed, ok := scan.shellCasePatternEnd(source, i)
 			if !ok {
 				return false
 			}
@@ -101,7 +102,7 @@ func runsBunTests(source string) bool {
 			second = shellContinuationEnd(source, redirectStart+1)
 		}
 		if redirectStart < len(source) && source[redirectStart] == '<' && second < len(source) && source[second] == '<' {
-			doc, end, ok := shellHeredocHeader(source, second+1)
+			doc, end, ok := scan.shellHeredocHeader(source, second+1)
 			if !ok {
 				return false
 			}
@@ -111,7 +112,7 @@ func runsBunTests(source string) bool {
 			continue
 		}
 		if c == '<' || c == '>' || c >= '0' && c <= '9' {
-			end, redirect, ok := shellScopeRedirection(source, i)
+			end, redirect, ok := scan.shellScopeRedirection(source, i)
 			if redirect {
 				if !ok {
 					return false
@@ -124,7 +125,7 @@ func runsBunTests(source string) bool {
 			}
 		}
 		if c == '(' {
-			end, ok := shellExpansion(source, i, false)
+			end, ok := scan.shellExpansion(source, i, false)
 			if !ok {
 				return false
 			}
@@ -145,7 +146,7 @@ func runsBunTests(source string) bool {
 			i++
 			continue
 		}
-		word, end, ok := shellWord(source, i)
+		word, end, ok := scan.shellWord(source, i)
 		if !ok {
 			return false
 		}
@@ -172,7 +173,7 @@ func runsBunTests(source string) bool {
 		if word == "[[" && shellFunctionKeywordPrefix(words, word) {
 			// Conditional logical operators combine expressions, not shell
 			// commands. Keep the whole condition in its reserved-word position.
-			end, ok = shellOpaqueScope(source, end, ']', shellConditional, false)
+			end, ok = scan.shellOpaqueScope(source, end, ']', shellConditional, false)
 			if !ok {
 				return false
 			}
@@ -187,7 +188,7 @@ func runsBunTests(source string) bool {
 		keyword := word == "function" && shellFunctionKeywordPrefix(words, word)
 		if !shellAssignment(word) {
 			var definition bool
-			end, definition, ok = shellFunctionDefinition(source, end, keyword)
+			end, definition, ok = scan.shellFunctionDefinition(source, end, keyword)
 			if !ok {
 				return false
 			}
@@ -231,7 +232,7 @@ const (
 
 // shellCasePatternEnd skips an arm's pattern, including an optional opening
 // parenthesis. Its words are data, even when they spell reserved words.
-func shellCasePatternEnd(source string, i int) (int, bool, bool) {
+func (scan *shellScanner) shellCasePatternEnd(source string, i int) (int, bool, bool) {
 	start := true
 	depth := 0
 	for i < len(source) {
@@ -269,7 +270,7 @@ func shellCasePatternEnd(source string, i int) (int, bool, bool) {
 		case ';', '&', '<', '>':
 			return i, false, false
 		default:
-			word, end, ok := shellWord(source, i)
+			word, end, ok := scan.shellWord(source, i)
 			if !ok || end == i {
 				return end, false, false
 			}
@@ -316,31 +317,114 @@ func shellAssignment(word string) bool {
 	return end > 0 && end < len(word) && word[end] == '='
 }
 
-// shellAssignmentSubscript skips an array key only when followed by = or +=.
-// Ordinary bracket globs remain words; incomplete or multidimensional keys
-// are unsupported rather than sources of command evidence.
-func shellAssignmentSubscript(source string, open int) (int, bool, bool) {
-	end, ok := shellOpaqueScope(source, open+1, ']', shellArithmetic, false)
-	if !ok {
-		return end, false, false
-	}
-	assignment := shellContinuationEnd(source, end)
-	if assignment < len(source) && source[assignment] == '+' {
-		assignment = shellContinuationEnd(source, assignment+1)
-	}
-	if assignment < len(source) && source[assignment] == '=' {
-		if shellContinuationEnd(source, open+1) == end-1 {
-			return end, false, false
-		}
-		return assignment + 1, true, true
-	}
-	if assignment < len(source) && source[assignment] == '[' {
-		return assignment, false, false
-	}
-	return end, false, true
+type shellSubscript struct {
+	end int
+	ok  bool
 }
 
-func shellWord(source string, i int) (string, int, bool) {
+// A scanner belongs to one source string, including all of its nested scopes.
+// Subscript offsets are therefore sufficient cache keys.
+type shellScanner struct {
+	subscripts map[int]shellSubscript
+}
+
+// shellAssignmentSubscript skips an array key only when followed by = or +=.
+// Adjacent bracket groups are ordinary glob syntax unless they end in an
+// assignment operator; multidimensional assignments remain unsupported.
+func (scan *shellScanner) shellAssignmentSubscript(source string, open int) (int, bool, bool) {
+	end, arithmetic := scan.shellOpaqueScope(source, open+1, ']', shellArithmetic, false)
+	ambiguous := false
+	if !arithmetic {
+		var ok bool
+		end, ambiguous, ok = shellGlobClassEnd(source, open)
+		if !ok {
+			return end, false, false
+		}
+	}
+	multiple := false
+	for {
+		after := shellContinuationEnd(source, end)
+		operator := after
+		if operator < len(source) && source[operator] == '+' {
+			operator = shellContinuationEnd(source, operator+1)
+		}
+		if operator < len(source) && source[operator] == '=' {
+			if !arithmetic || multiple || shellContinuationEnd(source, open+1) == end-1 {
+				return end, false, false
+			}
+			return operator + 1, true, true
+		}
+		if after < len(source) && source[after] == '[' {
+			multiple = true
+			next, ok := scan.shellOpaqueScope(source, after+1, ']', shellArithmetic, false)
+			if !ok {
+				var nestedAmbiguous bool
+				next, nestedAmbiguous, ok = shellGlobClassEnd(source, after)
+				ambiguous = ambiguous || nestedAmbiguous
+				arithmetic = false
+			}
+			if !ok {
+				return next, false, false
+			}
+			end = next
+			continue
+		}
+		// A bare name-shaped nested key with a missing outer ] can also
+		// spell a glob class. Without an ordinary word suffix, retain the
+		// conservative malformed-assignment interpretation.
+		if ambiguous && (after == len(source) || strings.ContainsRune(" \t\n;&|()<>", rune(source[after]))) {
+			return end, false, false
+		}
+		return end, false, true
+	}
+}
+
+// shellGlobClassEnd reads a flat bracket expression, not arithmetic nesting.
+// The ambiguity result distinguishes literal bracket classes from incomplete
+// nested array keys. Quoted or expanded class contents remain conservative.
+func shellGlobClassEnd(source string, open int) (int, bool, bool) {
+	i := shellContinuationEnd(source, open+1)
+	if i < len(source) && (source[i] == '!' || source[i] == '^') {
+		i = shellContinuationEnd(source, i+1)
+	}
+	if i < len(source) && source[i] == ']' {
+		i = shellContinuationEnd(source, i+1)
+	}
+	ambiguous := false
+	for i < len(source) {
+		c := source[i]
+		next := shellContinuationEnd(source, i+1)
+		if c == ']' {
+			return i + 1, ambiguous, true
+		}
+		if strings.ContainsRune(" \t\n;&|()<>\\'\"$`", rune(c)) {
+			return i, false, false
+		}
+		if c == '[' {
+			if next < len(source) && strings.ContainsRune(":.=", rune(source[next])) {
+				delimiter := source[next]
+				i = shellContinuationEnd(source, next+1)
+				for i < len(source) {
+					next = shellContinuationEnd(source, i+1)
+					if source[i] == delimiter && next < len(source) && source[next] == ']' {
+						i = shellContinuationEnd(source, next+1)
+						break
+					}
+					if strings.ContainsRune(" \t\n;&|()<>\\'\"$`", rune(source[i])) {
+						return i, false, false
+					}
+					i = next
+				}
+				continue
+			}
+			ambiguous = ambiguous || next == len(source) || source[next] != ']'
+		}
+		i = next
+	}
+	return i, false, false
+}
+
+func (scan *shellScanner) shellWord(source string, i int) (string, int, bool) {
 	var word strings.Builder
 	var quote byte
 	for i < len(source) {
@@ -350,7 +434,7 @@ func shellWord(source string, i int) (string, int, bool) {
 			next = shellContinuationEnd(source, next)
 		}
 		if quote == 0 && (c == '<' || c == '>') && next < len(source) && source[next] == '(' {
-			end, ok := shellOpaque(source, next+1, ')')
+			end, ok := scan.shellOpaque(source, next+1, ')')
 			if !ok {
 				return "", end, false
 			}
@@ -361,7 +445,7 @@ func shellWord(source string, i int) (string, int, bool) {
 		if quote == 0 && c == '[' && word.Len() > 0 && shellNameEnd(word.String()) == word.Len() {
 			// Array assignment keys have their own quote and expansion scopes.
 			// Their separators are data, not boundaries between commands.
-			end, assignment, ok := shellAssignmentSubscript(source, i)
+			end, assignment, ok := scan.shellAssignmentSubscript(source, i)
 			if !ok {
 				return "", end, false
 			}
@@ -400,9 +484,9 @@ func shellWord(source string, i int) (string, int, bool) {
 			var end int
 			var ok bool
 			if c == '$' {
-				end, ok = shellExpansion(source, next, quote == '"')
+				end, ok = scan.shellExpansion(source, next, quote == '"')
 			} else {
-				end, ok = shellOpaque(source, i+1, '`')
+				end, ok = scan.shellOpaque(source, i+1, '`')
 			}
 			if !ok {
 				return "", i, false
@@ -545,7 +629,8 @@ func shellFunctionKeywordPrefix(words []string, next string) bool {
 			}
 		case "then", "else", "do", "always", "!", "{", "noglob", "nocorrect":
 		default:
-			end, redirect, ok := shellScopeRedirection(word, 0)
+			scan := shellScanner{}
+			end, redirect, ok := scan.shellScopeRedirection(word, 0)
 			if !redirect || !ok || end != len(word) {
 				return false
 			}
@@ -557,7 +642,7 @@ func shellFunctionKeywordPrefix(words []string, next string) bool {
 // Only empty parameter lists and brace/subshell bodies are supported. Reject
 // other compound bodies rather than treating their internal separators as
 // top-level commands.
-func shellFunctionDefinition(source string, i int, keyword bool) (int, bool, bool) {
+func (scan *shellScanner) shellFunctionDefinition(source string, i int, keyword bool) (int, bool, bool) {
 	skipSpace := func(i int) int {
 		for i < len(source) {
 			if source[i] == ' ' || source[i] == '\t' {
@@ -572,7 +657,7 @@ func shellFunctionDefinition(source string, i int, keyword bool) (int, bool, boo
 	}
 	i = skipSpace(i)
 	if keyword {
-		name, end, ok := shellWord(source, i)
+		name, end, ok := scan.shellWord(source, i)
 		if !ok || name == "" {
 			return end, true, false
 		}
@@ -600,11 +685,11 @@ func shellFunctionDefinition(source string, i int, keyword bool) (int, bool, boo
 		}
 	}
 	if i < len(source) && source[i] == '(' {
-		end, ok := shellOpaque(source, i+1, ')')
+		end, ok := scan.shellOpaque(source, i+1, ')')
 		return end, true, ok
 	}
 	if i < len(source) && source[i] == '{' && shellTokenEnd(source, i+1) {
-		end, ok := shellOpaqueScope(source, i+1, '}', shellFunction, false)
+		end, ok := scan.shellOpaqueScope(source, i+1, '}', shellFunction, false)
 		return end, true, ok
 	}
 	return i, true, false
@@ -625,23 +710,23 @@ func shellTokenEnd(source string, i int) bool {
 	return i == len(source) || strings.ContainsRune(" \t\n;&|()<>", rune(source[i]))
 }
 
-func shellExpansion(source string, open int, doubleQuoted bool) (int, bool) {
+func (scan *shellScanner) shellExpansion(source string, open int, doubleQuoted bool) (int, bool) {
 	if source[open] == '[' {
-		return shellOpaqueScope(source, open+1, ']', shellArithmetic, false)
+		return scan.shellOpaqueScope(source, open+1, ']', shellArithmetic, false)
 	}
 	if source[open] == '{' {
-		return shellOpaqueScope(source, open+1, '}', shellParameter, doubleQuoted)
+		return scan.shellOpaqueScope(source, open+1, '}', shellParameter, doubleQuoted)
 	}
 	second := shellContinuationEnd(source, open+1)
 	if second < len(source) && source[second] == '(' {
-		end, ok := shellOpaqueScope(source, second+1, ')', shellArithmetic, false)
+		end, ok := scan.shellOpaqueScope(source, second+1, ')', shellArithmetic, false)
 		end = shellContinuationEnd(source, end)
 		if !ok || end >= len(source) || source[end] != ')' {
 			return end, false
 		}
 		return end + 1, true
 	}
-	return shellOpaque(source, open+1, ')')
+	return scan.shellOpaque(source, open+1, ')')
 }
 
 func shellCompoundStart(source string, i int) bool {
@@ -666,14 +751,14 @@ func shellCompoundStart(source string, i int) bool {
 // shellOpaque keeps each substitution's quote scope separate from its caller.
 // Command scopes reject unsupported compound grammar and heredocs instead of
 // guessing where they end. Arithmetic and parameter contents are not commands.
-func shellOpaque(source string, i int, close byte) (int, bool) {
-	return shellOpaqueScope(source, i, close, shellCommand, false)
+func (scan *shellScanner) shellOpaque(source string, i int, close byte) (int, bool) {
+	return scan.shellOpaqueScope(source, i, close, shellCommand, false)
 }
 
 // Locate the operator after a parameter name and optional arithmetic subscript.
 // The subscript has its own quote scope even inside a double-quoted expansion.
 // Unknown parameter heads remain opaque to the ordinary parameter scanner.
-func shellParameterPrefix(source string, i int) (int, bool, bool) {
+func (scan *shellScanner) shellParameterPrefix(source string, i int) (int, bool, bool) {
 	i = shellContinuationEnd(source, i)
 	if i < len(source) && source[i] == '!' {
 		i = shellContinuationEnd(source, i+1)
@@ -702,7 +787,7 @@ func shellParameterPrefix(source string, i int) (int, bool, bool) {
 		return start, false, true
 	}
 	if i < len(source) && source[i] == '[' {
-		end, ok := shellOpaqueScope(source, i+1, ']', shellArithmetic, false)
+		end, ok := scan.shellOpaqueScope(source, i+1, ']', shellArithmetic, false)
 		if !ok {
 			return end, false, false
 		}
@@ -713,7 +798,7 @@ func shellParameterPrefix(source string, i int) (int, bool, bool) {
 
 // A leading redirection does not consume a compound command's keyword
 // position in zsh. Skip its target without interpreting it as a command.
-func shellScopeRedirection(source string, i int) (int, bool, bool) {
+func (scan *shellScanner) shellScopeRedirection(source string, i int) (int, bool, bool) {
 	start := i
 	for i < len(source) && source[i] >= '0' && source[i] <= '9' {
 		i = shellContinuationEnd(source, i+1)
@@ -753,16 +838,35 @@ func shellScopeRedirection(source string, i int) (int, bool, bool) {
 			break
 		}
 	}
-	word, end, ok := shellWord(source, i)
+	word, end, ok := scan.shellWord(source, i)
 	return end, true, ok && word != ""
 }
 
-func shellOpaqueScope(source string, i int, close byte, scope shellScope, doubleQuoted bool) (int, bool) {
+func (scan *shellScanner) shellOpaqueScope(source string, i int, close byte, scope shellScope, doubleQuoted bool) (int, bool) {
+	if scope != shellArithmetic || close != ']' {
+		return scan.shellScanScope(source, i, close, scope, doubleQuoted)
+	}
+	// Arithmetic subscript callers always start with doubleQuoted=false,
+	// even when the surrounding parameter or shell word is double quoted.
+	if subscript, found := scan.subscripts[i]; found {
+		return subscript.end, subscript.ok
+	}
+	end, ok := scan.shellScanScope(source, i, close, scope, doubleQuoted)
+	if scan.subscripts == nil {
+		scan.subscripts = make(map[int]shellSubscript)
+	}
+	// Keep successful nested matches too: ordinary words may revisit every
+	// opening bracket in a suffix already inspected by assignment lookahead.
+	scan.subscripts[i] = shellSubscript{end: end, ok: ok}
+	return end, ok
+}
+
+func (scan *shellScanner) shellScanScope(source string, i int, close byte, scope shellScope, doubleQuoted bool) (int, bool) {
 	var quote byte
 	parameterBraces := 0
 	patternQuotes := false
 	if scope == shellParameter {
-		end, pattern, ok := shellParameterPrefix(source, i)
+		end, pattern, ok := scan.shellParameterPrefix(source, i)
 		if !ok {
 			return end, false
 		}
@@ -774,7 +878,7 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 				if offset < len(source) && !strings.ContainsRune("-+=?", rune(source[offset])) {
 					// Substring offsets/lengths are arithmetic, including
 					// quoted array subscripts whose text can contain }.
-					return shellOpaqueScope(source, offset, close, shellArithmetic, false)
+					return scan.shellOpaqueScope(source, offset, close, shellArithmetic, false)
 				}
 			}
 		}
@@ -851,7 +955,7 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 		}
 		if (scope == shellCommand || scope == shellFunction) && quote == 0 {
 			if commandStart && wordBoundary && c == '[' && next < len(source) && source[next] == '[' && shellTokenEnd(source, next+1) {
-				end, ok := shellOpaqueScope(source, next+1, ']', shellConditional, false)
+				end, ok := scan.shellOpaqueScope(source, next+1, ']', shellConditional, false)
 				if !ok {
 					return end, false
 				}
@@ -861,7 +965,7 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 				continue
 			}
 			if (c == '<' || c == '>') && next < len(source) && source[next] == '(' {
-				_, end, ok := shellWord(source, i)
+				_, end, ok := scan.shellWord(source, i)
 				if !ok {
 					return end, false
 				}
@@ -872,7 +976,7 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 			}
 		}
 		if (scope == shellCommand || scope == shellFunction) && quote == 0 && (wordBoundary || c == '<' || c == '>') {
-			end, redirect, ok := shellScopeRedirection(source, i)
+			end, redirect, ok := scan.shellScopeRedirection(source, i)
 			if !ok {
 				return end, false
 			}
@@ -892,7 +996,7 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 		}
 		if (scope == shellCommand || scope == shellFunction) && quote == 0 && c == '[' &&
 			wordStart < i && shellNameEnd(source[wordStart:i]) == i-wordStart {
-			end, assignment, ok := shellAssignmentSubscript(source, i)
+			end, assignment, ok := scan.shellAssignmentSubscript(source, i)
 			if !ok {
 				return end, false
 			}
@@ -907,9 +1011,9 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 			var end int
 			var ok bool
 			if c == '$' {
-				end, ok = shellExpansion(source, next, doubleQuoted || quote == '"')
+				end, ok = scan.shellExpansion(source, next, doubleQuoted || quote == '"')
 			} else if c == '`' {
-				end, ok = shellOpaque(source, i+1, '`')
+				end, ok = scan.shellOpaque(source, i+1, '`')
 			} else {
 				nestedScope := shellCommand
 				if scope == shellArithmetic {
@@ -921,7 +1025,7 @@ func shellOpaqueScope(source string, i int, close byte, scope shellScope, double
 				if c == '[' {
 					nestedClose = ']'
 				}
-				end, ok = shellOpaqueScope(source, i+1, nestedClose, nestedScope, false)
+				end, ok = scan.shellOpaqueScope(source, i+1, nestedClose, nestedScope, false)
 			}
 			i = end
 			if !ok {
@@ -966,7 +1070,7 @@ type shellHeredoc struct {
 	quoted    bool
 }
 
-func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
+func (scan *shellScanner) shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 	var doc shellHeredoc
 	i = shellContinuationEnd(source, i)
 	if i < len(source) && source[i] == '-' {
@@ -995,7 +1099,7 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 				return doc, start, false
 			}
 			if start < len(source) && (source[start] == '(' || source[start] == '{' || source[start] == '[') {
-				end, ok := shellExpansion(source, start, quote == '"')
+				end, ok := scan.shellExpansion(source, start, quote == '"')
 				if !ok || strings.ContainsAny(source[start:end], "'\"`\\") {
 					return doc, end, false
 				}
@@ -1021,7 +1125,7 @@ func shellHeredocHeader(source string, i int) (shellHeredoc, int, bool) {
 			}
 		}
 		if quote != '\'' && c == '`' {
-			end, ok := shellOpaque(source, i+1, '`')
+			end, ok := scan.shellOpaque(source, i+1, '`')
 			if !ok || strings.ContainsAny(source[i+1:end-1], "'\"\\") {
 				return doc, end, false
 			}

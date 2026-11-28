@@ -1200,30 +1200,16 @@ func (s *junitCoupling) coherent(assignments []*junitAssignment) (bool, *junitLi
 	return false, nil
 }
 
-type junitRequirementPosition struct {
-	requirement int
-	incoming    int
-	terminal    bool
-}
-
 type junitRequirementNode struct {
-	scope     *testRecord
-	name      string
-	parent    int
-	children  []int
-	positions []junitRequirementPosition
-	memo      map[string]bool
+	scope  *testRecord
+	name   string
+	parent int
 }
 
-// Run the report-path automata together over the concrete scope forest. At a
-// shared scope every active requirement makes the same keep/drop transition.
-// Memoizing their consumed prefixes coalesces all equivalent choices (for
-// example, the exponentially many subsets of a long unnamed prefix).
-//
-// Requirements can start at different nodes because Bun retains only the
-// nearest 64 scopes. A new requirement starts its own automaton there, without
-// resetting requirements already traversing that scope. Disjoint branches
-// share no later choices and can be checked independently.
+// Optional scopes can contribute only "(unnamed)". Match mandatory named
+// anchors in order, then express each window and anchor position as a difference
+// between forest-prefix counts. Bounds of zero or one on each scope complete
+// the ordered-path constraints, without enumerating keep/drop histories.
 func (s *junitCoupling) matchRequirements(requirements []junitPathRequirement) bool {
 	nodes := []junitRequirementNode{{}}
 	byScope := make(map[*testRecord]int)
@@ -1239,8 +1225,8 @@ func (s *junitCoupling) matchRequirements(requirements []junitPathRequirement) b
 			}
 			continue
 		}
-		parent, incoming := 0, -1
-		for j, scope := range requirement.lineage.scopes {
+		parent := 0
+		for _, scope := range requirement.lineage.scopes {
 			id, ok := byScope[scope]
 			if !ok {
 				id = len(nodes)
@@ -1250,107 +1236,17 @@ func (s *junitCoupling) matchRequirements(requirements []junitPathRequirement) b
 			if parent != 0 {
 				nodes[id].parent = parent
 			}
-			position := len(nodes[id].positions)
-			nodes[id].positions = append(nodes[id].positions, junitRequirementPosition{
-				requirement: i,
-				incoming:    incoming,
-				terminal:    j == len(requirement.lineage.scopes)-1,
-			})
-			parent, incoming = id, position
+			parent = id
 		}
 	}
-	for i := 1; i < len(nodes); i++ {
-		parent := nodes[i].parent
-		nodes[parent].children = append(nodes[parent].children, i)
-	}
-	decisions, feasible := s.requirementCardinalities(nodes, requirements, targets, byScope)
-	if !feasible {
-		return false
-	}
-	var visit func(int, []byte) bool
-	visit = func(id int, consumed []byte) bool {
-		node := &nodes[id]
-		key := string(consumed)
-		if feasible, seen := node.memo[key]; seen {
-			return feasible
-		}
-		name := node.name
-		decision := decisions[id]
-		next := make([]byte, len(consumed))
-		for _, keep := range []bool{false, true} {
-			if (!keep && (name != "(unnamed)" || decision == 1)) || (keep && decision == -1) {
-				continue
-			}
-			feasible := true
-			for i, position := range node.positions {
-				at := int(consumed[i])
-				target := targets[position.requirement]
-				if keep {
-					if at == len(target) || target[at] != name {
-						feasible = false
-						break
-					}
-					at++
-				}
-				if position.terminal && at != len(target) {
-					feasible = false
-					break
-				}
-				next[i] = byte(at)
-			}
-			if !feasible {
-				continue
-			}
-			for _, childID := range node.children {
-				child := &nodes[childID]
-				positions := make([]byte, len(child.positions))
-				for i, position := range child.positions {
-					if position.incoming >= 0 {
-						positions[i] = next[position.incoming]
-					}
-				}
-				if !visit(childID, positions) {
-					feasible = false
-					break
-				}
-			}
-			if feasible {
-				if node.memo == nil {
-					node.memo = make(map[string]bool)
-				}
-				node.memo[key] = true
-				return true
-			}
-		}
-		if node.memo == nil {
-			node.memo = make(map[string]bool)
-		}
-		node.memo[key] = false
-		return false
-	}
-	for _, root := range nodes[0].children {
-		if !visit(root, make([]byte, len(nodes[root].positions))) {
-			return false
-		}
-	}
-	return true
+	return s.requirementCardinalities(nodes, requirements, targets, byScope)
 }
 
-// Every report path fixes the number of kept scopes on its concrete window,
-// regardless of their names. Represent those totals as differences between
-// forest-prefix counts. Equalities merge count vertices with an offset; bounds
-// on parallel edges then expose forced decisions across shifted windows. For
-// example, adjacent 64-scope windows whose totals decrease by one must keep
-// the departing scope and drop the arriving scope. Propagate those equalities
-// before running the ordered-name automata, rather than remembering all early
-// include/omit combinations in their consumed-prefix vector.
-// Mandatory named scopes also fix prefix totals: optional "(unnamed)" scopes
-// cannot consume a named report component. Pair named components in order and
-// constrain both sides of each anchor before exploring include/omit choices.
-//
-// This is only a pruning step: the automata still prove the complete ordered
-// paths, including constraints not settled by parallel-edge bounds.
-func (s *junitCoupling) requirementCardinalities(nodes []junitRequirementNode, requirements []junitPathRequirement, targets [][]string, byScope map[*testRecord]int) ([]int8, bool) {
+// Equalities merge count vertices with an offset. The remaining zero-or-one
+// scope bounds are integer difference constraints. Bellman-Ford detects every
+// inconsistent cycle; otherwise its integer distances give a complete common
+// keep/drop assignment, including branches and shifted native scope windows.
+func (s *junitCoupling) requirementCardinalities(nodes []junitRequirementNode, requirements []junitPathRequirement, targets [][]string, byScope map[*testRecord]int) bool {
 	parent := make([]int, len(nodes))
 	offset := make([]int, len(nodes))
 	size := make([]int, len(nodes))
@@ -1382,20 +1278,18 @@ func (s *junitCoupling) requirementCardinalities(nodes []junitRequirementNode, r
 		}
 		return true
 	}
-	decisions := make([]int8, len(nodes))
 	for id := 1; id < len(nodes); id++ {
 		decision := s.constraints[nodes[id].scope]
 		if nodes[id].scope.found.Name != "(unnamed)" {
 			decision = 1
 		}
-		decisions[id] = decision
 		if decision != 0 {
 			kept := 0
 			if decision == 1 {
 				kept = 1
 			}
 			if !join(nodes[id].parent, id, kept) {
-				return nil, false
+				return false
 			}
 		}
 	}
@@ -1406,7 +1300,7 @@ func (s *junitCoupling) requirementCardinalities(nodes []junitRequirementNode, r
 		}
 		first, last := byScope[scopes[0]], byScope[scopes[len(scopes)-1]]
 		if !join(nodes[first].parent, last, len(targets[i])) {
-			return nil, false
+			return false
 		}
 		// Every non-unnamed component has exactly one mandatory named scope.
 		// Even repeated names pair in order, since optional scopes can only
@@ -1423,64 +1317,56 @@ func (s *junitCoupling) requirementCardinalities(nodes []junitRequirementNode, r
 			}
 			if at == len(targets[i]) || targets[i][at] != name ||
 				!join(nodes[first].parent, id, at+1) {
-				return nil, false
+				return false
 			}
 			at++
 		}
 		for ; at < len(targets[i]); at++ {
 			if targets[i][at] != "(unnamed)" {
-				return nil, false
+				return false
 			}
 		}
 	}
-	type edge struct{ from, to int }
-	type bound struct{ lower, upper int }
-	bounds := make(map[edge]bound, len(nodes))
-	for {
-		clear(bounds)
-		for id := 1; id < len(nodes); id++ {
-			before := nodes[id].parent
-			a, b := find(before), find(id)
-			difference := offset[id] - offset[before]
-			if a == b {
-				if difference < 0 || difference > 1 {
-					return nil, false
-				}
-				decisions[id] = -1
-				if difference == 1 {
-					decisions[id] = 1
-				}
-				continue
-			}
-			lower, upper := -difference, 1-difference
-			if a > b {
-				a, b, lower, upper = b, a, -upper, -lower
-			}
-			key := edge{a, b}
-			if previous, ok := bounds[key]; ok {
-				lower, upper = max(lower, previous.lower), min(upper, previous.upper)
-			}
-			if lower > upper {
-				return nil, false
-			}
-			bounds[key] = bound{lower, upper}
+	type bound struct{ from, to, maximum int }
+	bounds := make([]bound, 0, 2*len(nodes))
+	components := 0
+	for id := range nodes {
+		if find(id) == id {
+			components++
 		}
+		if id == 0 {
+			continue
+		}
+		before := nodes[id].parent
+		a, b := find(before), find(id)
+		difference := offset[id] - offset[before]
+		if a == b {
+			if difference < 0 || difference > 1 {
+				return false
+			}
+			continue
+		}
+		bounds = append(bounds,
+			bound{a, b, 1 - difference},
+			bound{b, a, difference},
+		)
+	}
+	// Zero initialization supplies a virtual source to every component.
+	counts := make([]int, len(nodes))
+	for range components {
 		changed := false
-		for edge, bound := range bounds {
-			if bound.lower != bound.upper {
-				continue
+		for _, bound := range bounds {
+			maximum := counts[bound.from] + bound.maximum
+			if counts[bound.to] > maximum {
+				counts[bound.to] = maximum
+				changed = true
 			}
-			// Earlier joins in this pass may already have merged this pair.
-			a, b := find(edge.from), find(edge.to)
-			if !join(edge.from, edge.to, bound.lower) {
-				return nil, false
-			}
-			changed = changed || a != b
 		}
 		if !changed {
-			return decisions, true
+			return true
 		}
 	}
+	return false
 }
 
 func (a *junitAssignment) eachChosen(visit func(*testRecord, junitOutcomeKey)) {

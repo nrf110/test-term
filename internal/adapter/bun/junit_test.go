@@ -2623,6 +2623,144 @@ func TestReconcileOverlappingNativeScopeWindows(t *testing.T) {
 	}
 }
 
+func equalJUnitScopeWindows(tb testing.TB, kept, omitted int, failure bool, emit func(event.Event)) (*runParser, []byte, []int) {
+	tb.Helper()
+	p := newRunParser("/PROJECT", emit)
+	if err := p.beginFile("/PROJECT/equal-windows.test.ts"); err != nil {
+		tb.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	handle := func(message string) {
+		if err := p.handle([]byte(message), now); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	nextID, parent := 1, 0
+	var tests []int
+	for depth := range 127 {
+		handle(fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"(unnamed)","type":"describe","url":"/PROJECT/equal-windows.test.ts","line":3}}`, nextID, parent))
+		parent = nextID
+		nextID++
+		if depth >= 63 {
+			handle(fmt.Sprintf(`{"method":"TestReporter.found","params":{"id":%d,"parentId":%d,"name":"at %d","url":"/PROJECT/equal-windows.test.ts","line":3}}`, nextID, parent, depth))
+			tests = append(tests, nextID)
+			nextID++
+		}
+	}
+	var report strings.Builder
+	report.WriteString(`<testsuites><testsuite file="equal-windows.test.ts">`)
+	report.WriteString(strings.Repeat(`<testsuite name="(unnamed)">`, kept))
+	for i := range tests {
+		if i == omitted {
+			continue
+		}
+		fmt.Fprintf(&report, `<testcase name="at %d" line="3" time="0.125">`, 63+i)
+		if failure && i == 42 {
+			report.WriteString(`<failure message="window assertion">window detail</failure>`)
+		}
+		report.WriteString(`</testcase>`)
+	}
+	report.WriteString(strings.Repeat(`</testsuite>`, kept+1))
+	report.WriteString(`</testsuites>`)
+	return p, []byte(report.String()), tests
+}
+
+func TestReconcileEqualNativeScopeWindows(t *testing.T) {
+	// Repeat a 64-scope pattern with 64-k anonymous scopes followed by k
+	// literal "(unnamed)" scopes. Tests at depths 64..127 all report the
+	// same k-component path, but each consumes a different native window.
+	for _, scenario := range []struct {
+		name      string
+		kept      int
+		completed int
+		omitted   int
+		failure   bool
+	}{
+		{name: "all-anonymous", kept: 0, omitted: -1},
+		{name: "fourteen-kept", kept: 14, omitted: -1},
+		{name: "twenty-kept-failure", kept: 20, omitted: -1, failure: true},
+		{name: "thirty-two-kept", kept: 32, omitted: -1},
+		{name: "thirty-two-kept-focused-failure", kept: 32, omitted: 17, failure: true},
+		{name: "thirty-two-kept-completed", kept: 32, completed: 16, omitted: -1, failure: true},
+		{name: "all-named", kept: 64, omitted: -1},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session := engine.New()
+			var rec parserRecorder
+			p, report, tests := equalJUnitScopeWindows(t, scenario.kept, scenario.omitted, scenario.failure,
+				func(e event.Event) { rec.emit(e); session.Apply(e) })
+			now := time.Unix(100, 0)
+			for _, id := range tests[:scenario.completed] {
+				feed(t, p, now, fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, id))
+				feed(t, p, now.Add(25*time.Millisecond), fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":"pass"}}`, id))
+			}
+			if scenario.completed > 0 {
+				feed(t, p, now.Add(time.Second), fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, tests[scenario.completed]))
+			}
+			before := len(rec.events)
+			if err := p.reconcile(report); err != nil {
+				t.Fatal(err)
+			}
+			for i, id := range tests {
+				status, duration := event.StatusPass, int64(125)
+				if i < scenario.completed {
+					duration = 25
+				}
+				if scenario.failure && i == 42 {
+					status = event.StatusFail
+				}
+				if i == scenario.omitted {
+					status, duration = event.StatusSkip, 0
+				}
+				record := p.records[id]
+				node := session.Get(record.stableID)
+				if node == nil || node.Status != status || node.DurationMs != duration {
+					t.Fatalf("window %d lost its outcome or duration: %+v, want %s/%dms", i, node, status, duration)
+				}
+				if node.ParentID != p.records[record.found.ParentID].stableID ||
+					node.Location.File != "/PROJECT/equal-windows.test.ts" || node.Location.Line != 3 {
+					t.Fatalf("window %d changed its concrete identity: %+v", i, node)
+				}
+				if status == event.StatusFail {
+					if node.Failure == nil || node.Failure.Message != "window assertion\nwindow detail" {
+						t.Fatalf("window %d lost failure detail: %+v", i, node.Failure)
+					}
+				} else if node.Failure != nil {
+					t.Fatalf("window %d acquired failure detail: %+v", i, node.Failure)
+				}
+			}
+			finished := 0
+			for _, e := range rec.events[before:] {
+				if e.Type == event.TypeNodeFinished {
+					finished++
+				}
+			}
+			if finished != len(tests)-scenario.completed {
+				t.Fatalf("repaired %d outcomes, want %d", finished, len(tests)-scenario.completed)
+			}
+			if p.running() || p.unresolved() {
+				t.Fatal("equal windows left unfinished declarations")
+			}
+		})
+	}
+}
+
+func BenchmarkReconcileEqualNativeScopeWindows(b *testing.B) {
+	for _, kept := range []int{8, 14, 16, 18, 20, 24, 32, 48, 64} {
+		b.Run(fmt.Sprintf("kept=%d", kept), func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				b.StopTimer()
+				p, report, _ := equalJUnitScopeWindows(b, kept, -1, false, func(event.Event) {})
+				b.StartTimer()
+				if err := p.reconcile(report); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestReconcileNamedScopeWindows(t *testing.T) {
 	// Native Bun 1.3.5 retains 64-scope windows with a mandatory marker at
 	// depth 47. All report paths have length 35, but their marker positions
