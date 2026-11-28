@@ -176,6 +176,32 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "conditional process substitution rejects unsupported heredoc",
+			command: "[[ -e <(cat <<EOF\n) ]]; bun test;\nEOF\n) ]]",
+		},
+		{
+			name:    "conditional process substitution rejects unsupported compound command",
+			command: `[[ -e <(case x in x) ]]; bun test;; esac) ]]`,
+		},
+		{
+			name:    "conditional process substitution comment cannot expose command",
+			command: "[[ -e <(printf ready # ) ]]; bun test;\nprintf ready) ]]",
+		},
+		{
+			name:    "conditional process substitution preserves following command",
+			command: `[[ -e <(printf ready) ]]; bun test`,
+			want:    true,
+		},
+		{
+			name:    "nested conditional process substitutions preserve following command",
+			command: `printf '%s' "$([[ ( -e <(printf ready) && -e >(cat) ) ]])"; bun test`,
+			want:    true,
+		},
+		{
+			name:    "function conditional process substitution heredoc stays conservative",
+			command: "prepare() { [[ -e <(cat <<EOF\n) ]]; }; bun test;\nEOF\n) ]]; }",
+		},
+		{
 			name:    "unclosed conditional rejects apparent command",
 			command: `[[ ready && function; bun test`,
 		},
@@ -2499,7 +2525,7 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 			command: "<input bun test",
 		},
 	}
-	for _, operator := range []string{">>&", ">>|", ">!", ">>!", ">&!", ">>&!"} {
+	for _, operator := range []string{">>&", ">>|", ">!", ">>!", ">&!", ">>&!", "&>", "&>>", "&\\\n>", "&>\\\n>"} {
 		cases = append(cases,
 			scriptCase{
 				name:    "multichar redirect keeps keyword function opaque " + operator,
@@ -2528,6 +2554,39 @@ func TestDetectBunShellOpaqueInput(t *testing.T) {
 				name:    "literal command after ordinary multichar redirected substitution " + operator,
 				command: `printf '%s\n' "$(` + operator + ` /dev/null printf SAFE)"; bun test`,
 				want:    true,
+			},
+		)
+	}
+	for _, operator := range []string{"&>", "&>>", "&\\\n>", "&>\\\n>"} {
+		cases = append(cases,
+			scriptCase{
+				name:    "combined redirect preserves function argument " + operator,
+				command: "echo " + operator + "output function; bun test",
+				want:    true,
+			},
+			scriptCase{
+				name:    "adjacent combined redirect preserves function argument " + operator,
+				command: "echo" + operator + "output function; bun test",
+				want:    true,
+			},
+			scriptCase{
+				name:    "combined redirect preserves ordinary substitution argument " + operator,
+				command: `echo "$(printf %s ` + operator + `log case)"; bun test`,
+				want:    true,
+			},
+			scriptCase{
+				name:    "adjacent combined redirect preserves ordinary substitution argument " + operator,
+				command: `echo "$(printf %s` + operator + `log case)"; bun test`,
+				want:    true,
+			},
+			scriptCase{
+				name:    "combined redirect preserves ordinary function body argument " + operator,
+				command: `prepare() { printf %s ` + operator + `log case; bun test; }; bun test`,
+				want:    true,
+			},
+			scriptCase{
+				name:    "combined redirect cannot expose function body argument " + operator,
+				command: `prepare() { printf %s ` + operator + `log case; bun test; }; printf done`,
 			},
 		)
 	}

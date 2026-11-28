@@ -119,6 +119,9 @@ rather than function declarations; real function bodies inside arms stay opaque.
 `command -v`/`-V` operands remain ordinary query arguments. Conditional `[[ ... ]]`
 operands remain opaque across their internal `&&` and `||` operators, including
 inside functions and command substitutions.
+Process substitutions inside conditionals retain their own command scope, including
+heredocs. Combined Bash output redirections (`&>` and `&>>`) remain redirections,
+not command separators.
 Empty array assignments, completed function pipelines, and zsh `&|` disown operators
 preserve following command prefixes. Array-assignment subscripts remain opaque,
 including associative keys containing spaces or semicolons. Ordinary bracket globs
@@ -160,6 +163,8 @@ setters, unnamed call signatures, readonly indexes, and unannotated or generic/o
 methods, including computed method/accessor names, are recognized. Erased type queries
 with private or keyword-named members, and ordinary namespace-qualified keyword
 types, preserve callee and module-argument assertions.
+A type query followed by a standalone parenthesized expression is not a runtime
+module call.
 JSX qualified names, self-closing tags,
 and closing tags accept native trivia without exposing literal child text as code.
 Erased generic function types in parameter annotations (including constructor
@@ -189,6 +194,7 @@ ASI after a completed assertion restores `await`/`yield` regexp context without
 terminating unfinished multiline types.
 Defaulted generic async arrows retain their async scope; switch-case colons restore
 the enclosing scope after concise-arrow case expressions.
+Generic call arguments inside concise async arrows preserve the arrow's async scope.
 Member-decorator expressions and decorated computed-method bodies remain executable
 evidence, while decorated generator bodies retain generator context. Decorator names
 do not become async method modifiers.
@@ -269,6 +275,7 @@ Local file URLs accept case-insensitive schemes and `localhost` authorities,
 including drive-qualified Windows paths. Raw Windows root-relative sources resolve
 from their drive root rather than the project directory. Remote-authority URLs do
 not become navigation targets.
+Sources on a different Windows drive use escaped absolute file identities.
 File IDs escape `%`
 and `:` without changing displayed filenames, keeping raw paths distinct from
 generated suite/test IDs. Symlink entrypoints retain their runnable filenames for
@@ -282,6 +289,7 @@ paths for aliases. Their physical source and declaration IDs remain unchanged, a
 the project is not modified.
 Only regular test files and symlinks to regular files are runnable. FIFOs, sockets,
 and other special files are ignored, including when configured as the file root.
+Dangling test-file symlinks are ignored unless explicitly configured as the root.
 Project markers must also be regular files or symlinks to them. Special
 `package.json` files provide no script evidence, and discovery rejects special
 `bunfig.toml` files without opening them.
@@ -347,6 +355,8 @@ search state is released after each query instead of retaining wide keys per tes
 Completed duplicate outcomes stay unchanged. Missing declarations or ambiguous
 duplicate outcomes produce a **Bun runtime** error instead of invented nodes or
 guessed results.
+Outcome-derived ancestry cannot make a previously ambiguous completed result
+eligible for correction.
 Duplicates under disjoint report ancestries reconcile independently. Groups sharing
 optional live scopes or declaration capacities are solved together; independent
 groups do not share whole-forest memo keys or repeat one another's flow queries.
@@ -365,6 +375,7 @@ Multiline, control-character, and noncharacter titles retain their original name
 identities, and available source locations when matched against Bun's XML-encoded
 names. The native XML compatibility handling is reversible; malformed Unicode
 references and XML syntax remain reporting errors.
+Invalid literal characters in XML comments and processing instructions are rejected.
 Control-bearing entrypoint paths are matched against their native XML
 representation without changing runnable file identities or source locations.
 JUnit file attributes remain raw filesystem paths: literal `file:/` names and

@@ -44,7 +44,11 @@ func TestBunMissingSourceIdentities(t *testing.T) {
 		t.Run(tc.path, func(t *testing.T) {
 			relative := filepath.FromSlash(tc.path)
 			absolute := root + string(filepath.Separator) + relative
-			fileURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(absolute)}).String()
+			urlPath := filepath.ToSlash(absolute)
+			if !strings.HasPrefix(urlPath, "/") {
+				urlPath = "/" + urlPath
+			}
+			fileURL := (&url.URL{Scheme: "file", Path: urlPath}).String()
 			want := filepath.Join(canonical, filepath.FromSlash(tc.rel))
 			for _, source := range []string{relative, absolute, fileURL, "FILE" + fileURL[4:], "FiLe" + fileURL[4:]} {
 				id, file, err := fileIdentity(root, source)

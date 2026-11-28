@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -92,6 +93,9 @@ func TestBunFilePrefixedRawPathsAndAbsoluteURLs(t *testing.T) {
 	name := "encoded space.test.ts"
 	writeBunFiles(t, root, map[string]string{name: ""})
 	path := filepath.ToSlash(filepath.Join(root, name))
+	if runtime.GOOS == "windows" {
+		path = "/" + path
+	}
 	for _, fileURL := range []string{
 		(&url.URL{Scheme: "file", Path: path}).String(),
 		"file:" + (&url.URL{Path: path}).EscapedPath(),
@@ -140,6 +144,9 @@ func TestRealBunSuccessfulZeroCases(t *testing.T) {
 }
 
 func TestRealBunRawFilePrefixedFilename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("colons are not legal Windows filename components")
+	}
 	requireBun(t)
 	dir := t.TempDir()
 	const filename = "file:case.test.ts"
@@ -177,6 +184,9 @@ func TestRealBunRawFilePrefixedFilename(t *testing.T) {
 }
 
 func TestRealBunRuntimeDiagnosticKeepsSymlinkedFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("angle brackets are not legal Windows filename components")
+	}
 	requireBun(t)
 	dir := t.TempDir()
 	writeBunFiles(t, dir, map[string]string{
@@ -208,6 +218,9 @@ func TestRealBunRuntimeDiagnosticKeepsSymlinkedFile(t *testing.T) {
 }
 
 func TestRealBunFileCannotImpersonateTestIdentity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("colons are not legal Windows filename components")
+	}
 	requireBun(t)
 	dir := t.TempDir()
 	const collision = "a.test.ts::test:foo@2#1"

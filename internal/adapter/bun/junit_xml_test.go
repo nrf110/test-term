@@ -115,3 +115,57 @@ func TestNativeJUnitXMLRejectsMalformedUnsafeReports(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeJUnitXMLRejectsInvalidCommentAndProcessingInstructionCharacters(t *testing.T) {
+	for _, name := range []string{"ordinary", "&#1;"} {
+		head := `<testsuites><testsuite><testcase name="` + name + `">`
+		const tail = `</testcase></testsuite></testsuites>`
+		for _, bad := range []string{"\xff", "\xed\xa0\x80", "\xc0\x80", "\x00", "\x01", "\x1b", "\ufffe", "\uffff"} {
+			for _, markup := range []string{"<!--" + bad + "-->", "<?bun " + bad + "?>"} {
+				for _, data := range []string{markup + head + tail, head + markup + tail, head + tail + markup} {
+					var report struct {
+						XMLName xml.Name     `xml:"testsuites"`
+						Suites  []junitSuite `xml:"testsuite"`
+					}
+					if _, err := decodeNativeJUnit([]byte(data), &report); err == nil {
+						t.Fatalf("malformed report accepted: %q", data)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestNativeJUnitXMLTreatsCommentAndProcessingInstructionReferencesAsLiteral(t *testing.T) {
+	const literal = "&#0;&#1;&#55296;&#x110000;&#4294967296;&#xE000;&unsupported;\t\r\n\ufffd\ue000"
+	for _, tc := range []struct {
+		name    string
+		want    string
+		encoded bool
+	}{
+		{"\ue000\U00010001", "\ue000\U00010001", false},
+		{"\ue000&#1;", "\ue000\x01", true},
+	} {
+		head := `<testsuites><testsuite><testcase name="` + tc.name + `">`
+		const tail = `</testcase></testsuite></testsuites>`
+		for _, markup := range []string{"<!--" + literal + "-->", "<?bun " + literal + "?>"} {
+			data := markup + head + markup + tail + markup
+			var report struct {
+				Suites []junitSuite `xml:"testsuite"`
+			}
+			encoded, err := decodeNativeJUnit([]byte(data), &report)
+			if err != nil {
+				t.Fatalf("literal references rejected: %v", err)
+			}
+			if encoded != tc.encoded {
+				t.Fatalf("encoded = %t, want %t for %q", encoded, tc.encoded, data)
+			}
+			if encoded {
+				restoreJUnitSuite(&report.Suites[0])
+			}
+			if got := report.Suites[0].Cases[0].Name; got != tc.want {
+				t.Fatalf("case name = %q, want %q", got, tc.want)
+			}
+		}
+	}
+}

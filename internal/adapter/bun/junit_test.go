@@ -1186,6 +1186,88 @@ func TestReconcileCompletedSiblingEvidenceAcrossDeclarationKeys(t *testing.T) {
 	}
 }
 
+func TestReconcileConflictingCompletedSiblingEvidence(t *testing.T) {
+	for _, structuralMarker := range []bool{false, true} {
+		t.Run(fmt.Sprintf("structural-marker=%v", structuralMarker), func(t *testing.T) {
+			session := engine.New()
+			var rec parserRecorder
+			p := newRunParser("/PROJECT", func(e event.Event) { rec.emit(e); session.Apply(e) })
+			enterFile(t, p, "/PROJECT/shared.test.ts")
+			now := time.Unix(100, 0)
+			feed(t, p, now,
+				`{"method":"TestReporter.found","params":{"id":1,"type":"describe","name":"(unnamed)","url":"/PROJECT/shared.test.ts","line":3}}`,
+				`{"method":"TestReporter.found","params":{"id":2,"type":"describe","name":"(unnamed)","url":"/PROJECT/shared.test.ts","line":4}}`,
+				`{"method":"TestReporter.found","params":{"id":3,"parentId":1,"name":"a","url":"/PROJECT/shared.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":4,"parentId":1,"name":"b","url":"/PROJECT/shared.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":5,"parentId":2,"name":"a","url":"/PROJECT/shared.test.ts","line":2}}`,
+				`{"method":"TestReporter.found","params":{"id":6,"parentId":2,"name":"b","url":"/PROJECT/shared.test.ts","line":2}}`)
+			statuses := []event.Status{event.StatusFail, event.StatusPass, event.StatusPass, event.StatusFail}
+			for i, status := range statuses {
+				id := i + 3
+				start := now.Add(time.Duration(i) * time.Second)
+				feed(t, p, start, fmt.Sprintf(`{"method":"TestReporter.start","params":{"id":%d}}`, id))
+				if status == event.StatusFail {
+					feed(t, p, start, `{"method":"LifecycleReporter.error","params":{"message":"live failure"}}`)
+				}
+				feed(t, p, start.Add(125*time.Millisecond), fmt.Sprintf(`{"method":"TestReporter.end","params":{"id":%d,"status":%q}}`, id, status))
+			}
+			marker := ""
+			if structuralMarker {
+				feed(t, p, now.Add(4*time.Second),
+					`{"method":"TestReporter.found","params":{"id":7,"parentId":1,"name":"marker","url":"/PROJECT/shared.test.ts","line":5}}`)
+				marker = `<testcase name="marker" line="5"/>`
+			}
+			report := `<testsuites><testsuite file="shared.test.ts">
+				<testcase name="a" line="2"/><testcase name="b" line="2" time="0.375"/>
+				<testsuite name="(unnamed)"><testcase name="a" line="2"><failure/></testcase>
+				<testcase name="b" line="2" time="0.250"><failure message="report failure"/></testcase>` + marker +
+				`</testsuite></testsuite></testsuites>`
+			before := len(rec.events)
+			err := p.reconcile([]byte(report))
+			if !structuralMarker {
+				// Each completed declaration key proves opposite ancestry.
+				// Neither may authorize corrections to the other, regardless
+				// of which key the map visits first.
+				if err == nil || !strings.Contains(err.Error(), "ambiguous Bun JUnit outcomes") {
+					t.Fatalf("conflicting completed evidence was accepted: %v", err)
+				}
+				if len(rec.events) != before {
+					t.Fatalf("rejected reconciliation changed live results: %+v", rec.events[before:])
+				}
+				for i, status := range statuses {
+					node := session.Get(p.records[i+3].stableID)
+					if node == nil || node.Status != status || node.DurationMs != 125 {
+						t.Fatalf("rejected report changed completed result: %+v", node)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The marker independently proves ancestry, so the mismatched
+			// completed outcomes really are eligible for report correction.
+			for _, want := range []struct {
+				id       int
+				status   event.Status
+				duration int64
+				failure  string
+			}{
+				{3, event.StatusFail, 125, "live failure"},
+				{4, event.StatusFail, 250, "report failure"},
+				{5, event.StatusPass, 125, ""},
+				{6, event.StatusPass, 375, ""},
+			} {
+				node := session.Get(p.records[want.id].stableID)
+				if node == nil || node.Status != want.status || node.DurationMs != want.duration ||
+					want.failure == "" && node.Failure != nil || want.failure != "" && (node.Failure == nil || node.Failure.Message != want.failure) {
+					t.Fatalf("independently identified result was not reconciled: %+v, want %+v", node, want)
+				}
+			}
+		})
+	}
+}
+
 func TestReconcileNativeExternalFilePrefixes(t *testing.T) {
 	for _, scenario := range []struct {
 		name, file, attr, fileID string

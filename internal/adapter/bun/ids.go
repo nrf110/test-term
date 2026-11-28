@@ -13,8 +13,8 @@ import (
 const runtimeID = "bun:/runtime"
 
 // fileIdentity normalizes file URLs and path aliases before computing the stable
-// project-relative identity. Existing aliases resolve to the filesystem's spelling
-// so Bun's canonical runtime paths match discovery on case-insensitive volumes.
+// project-relative identity (absolute on a different Windows volume). Existing
+// aliases resolve to the filesystem's spelling so runtime paths match discovery.
 func fileIdentity(root, path string) (id string, abs string, err error) {
 	if strings.EqualFold(path, "file:") {
 		return "", "", fmt.Errorf("Bun file URL has no path")
@@ -45,7 +45,10 @@ func fileIdentity(root, path string) (id string, abs string, err error) {
 	abs = identityPath(joinPath(root, path))
 	rel, err := filepath.Rel(root, abs)
 	if err != nil {
-		return "", "", err
+		if !filepath.IsAbs(abs) {
+			return "", "", err
+		}
+		rel = abs
 	}
 	return "bun:" + fileIDEscapes.Replace(filepath.ToSlash(rel)), abs, nil
 }
@@ -54,8 +57,12 @@ func fileIdentity(root, path string) (id string, abs string, err error) {
 // their existing ancestors before cleaning any remaining parent components.
 // Strict filesystem callers continue to use canonicalPath directly.
 func identityPath(path string) string {
-	prefix := path
 	volumeLen := len(filepath.VolumeName(path))
+	// Match EvalSymlinks' drive spelling even when the volume is unavailable.
+	if volumeLen == 2 && path[1] == ':' && path[0] >= 'a' && path[0] <= 'z' {
+		path = strings.ToUpper(path[:1]) + path[1:]
+	}
+	prefix := path
 	for {
 		canonical, err := canonicalPath(prefix)
 		if err == nil {

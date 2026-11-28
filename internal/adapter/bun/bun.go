@@ -1522,10 +1522,10 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 			}
 			if link {
 				info, err := os.Stat(physicalPath)
-				if err != nil && !errors.Is(err, os.ErrNotExist) {
-					// Non-test links that cannot resolve are not discovery
-					// candidates. Keep real access errors and test-link errors.
-					if !testFile && errors.Is(err, syscall.ELOOP) {
+				if err != nil {
+					// Skip dangling links and unrelated link cycles. Keep
+					// real access errors and cyclic test-link errors.
+					if errors.Is(err, os.ErrNotExist) || !testFile && errors.Is(err, syscall.ELOOP) {
 						continue
 					}
 					// Retain the access error without hiding valid sibling
@@ -1535,8 +1535,8 @@ func walkBunTestFiles(ctx context.Context, root string, generated bool, visit fu
 					}
 					continue
 				}
-				directory = err == nil && info.IsDir()
-				if err == nil && !directory && !info.Mode().IsRegular() {
+				directory = info.IsDir()
+				if !directory && !info.Mode().IsRegular() {
 					continue
 				}
 			}

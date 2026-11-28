@@ -83,6 +83,41 @@ func TestBunCyclicTestLinkDoesNotHideNativeSibling(t *testing.T) {
 	}
 }
 
+func TestBunDanglingTestLinkDoesNotHideNativeSibling(t *testing.T) {
+	root := t.TempDir()
+	writeBunFiles(t, root, map[string]string{
+		"package.json": "{}",
+		"z.test.ts":    "import {test} from 'bun:test'; test('actual', () => {});",
+	})
+	if err := os.Symlink("missing.ts", filepath.Join(root, "a.test.ts")); err != nil {
+		t.Fatal(err)
+	}
+	a := New()
+	if detection, ok := a.Detect(root); !ok || detection.RootDir != root {
+		t.Fatalf("dangling test link hid native sibling: %+v, %v", detection, ok)
+	}
+	var nodes []event.Event
+	if err := a.Discover(context.Background(), root, func(e event.Event) { nodes = append(nodes, e) }); err != nil {
+		t.Fatal(err)
+	}
+	wantFile := identityPath(filepath.Join(root, "z.test.ts"))
+	if len(nodes) != 1 || nodes[0].NodeID != "bun:z.test.ts" || nodes[0].Location == nil || nodes[0].Location.File != wantFile {
+		t.Fatalf("dangling link changed discovered tests: %+v", nodes)
+	}
+	if loc, ok := a.Locate("bun:z.test.ts"); !ok || loc.File != wantFile {
+		t.Fatalf("valid sibling Locate = %+v, %v; want %q", loc, ok, wantFile)
+	}
+	if loc, ok := a.Locate("bun:a.test.ts"); ok {
+		t.Fatalf("dangling link was registered with Locate: %+v", loc)
+	}
+	writeBunFiles(t, root, map[string]string{"bunfig.toml": "[test]\nroot = 'a.test.ts'\n"})
+	if err := New().Discover(context.Background(), root, func(event.Event) {
+		t.Error("dangling configured test root emitted a node")
+	}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dangling configured test root error = %v; want ErrNotExist", err)
+	}
+}
+
 func TestBunSymlinkParentComponents(t *testing.T) {
 	root := t.TempDir()
 	writeBunFiles(t, root, map[string]string{

@@ -282,14 +282,18 @@ func (p *runParser) reconcile(data []byte) error {
 	// sibling can disambiguate otherwise identical helper declarations.
 	constraints := make(map[*testRecord]int8)
 	paths := &junitPathConstraints{index: index, cache: make(map[junitPathPattern][]int)}
-	// Settle structural evidence first, including uniquely identified result
-	// corrections. Then propagate feasible completed-status ancestry across
-	// declaration keys before assigning any missing outcomes.
-	for _, outcomes := range []bool{false, true} {
+	// Settle structural evidence first, then freeze which completed results
+	// constrain ownership. Ancestry inferred from those results cannot make
+	// another completed result eligible for correction.
+	outcomePolicy := &junitAssignmentPolicy{preserve: make(map[*testRecord]bool)}
+	for _, policy := range []*junitAssignmentPolicy{nil, outcomePolicy} {
 		for {
 			changed := false
+			if policy == nil {
+				clear(outcomePolicy.preserve)
+			}
 			for key, group := range reported {
-				assignment, err := newJUnitAssignment(key, group, live[key], ancestry, constraints, paths, p.terminal, activeByResult, outcomes, nil)
+				assignment, err := newJUnitAssignment(key, group, live[key], ancestry, constraints, paths, p.terminal, activeByResult, policy)
 				if err != nil {
 					return err
 				}
@@ -299,6 +303,9 @@ func (p *runParser) reconcile(data []byte) error {
 						continue
 					}
 					for _, record := range class.records {
+						if policy == nil && class.preserve {
+							outcomePolicy.preserve[record] = true
+						}
 						lineage := ancestry[record]
 						pattern := paths.pattern(lineage, constraints)
 						for position, scope := range lineage.scopes {
@@ -330,7 +337,7 @@ func (p *runParser) reconcile(data []byte) error {
 			}
 		}
 	}
-	if err := p.assignJUnitCases(reported, live, ancestry, constraints, paths, activeByResult); err != nil {
+	if err := p.assignJUnitCases(reported, live, ancestry, constraints, paths, activeByResult, outcomePolicy); err != nil {
 		return err
 	}
 
@@ -694,15 +701,15 @@ type junitCouplingGroup struct {
 // a capacity can otherwise send one child to the root and its sibling below
 // "(unnamed)". Keep the compressed flow, but prove every competing outcome
 // against a single include/omit decision for each live suite.
-func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, live map[declarationKey][]*testRecord, ancestry map[*testRecord]junitLineage, constraints map[*testRecord]int8, paths *junitPathConstraints, active map[string]*execution) error {
+func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, live map[declarationKey][]*testRecord, ancestry map[*testRecord]junitLineage, constraints map[*testRecord]int8, paths *junitPathConstraints, active map[string]*execution, policy *junitAssignmentPolicy) error {
 	solver := &junitCoupling{
 		parser: p, ancestry: ancestry, constraints: constraints, paths: paths, active: active,
-		preserve: make(map[*testRecord]bool),
+		preserve: policy.preserve,
 	}
 	var relaxed []*junitAssignment
 	uses := make(map[*testRecord]int)
 	for key, cases := range reported {
-		a, err := newJUnitAssignment(key, cases, live[key], ancestry, constraints, paths, p.terminal, active, true, nil)
+		a, err := newJUnitAssignment(key, cases, live[key], ancestry, constraints, paths, p.terminal, active, policy)
 		if err != nil {
 			return err
 		}
@@ -710,7 +717,6 @@ func (p *runParser) assignJUnitCases(reported map[declarationKey][]*reportCase, 
 		relaxed = append(relaxed, a)
 		for _, class := range a.records {
 			for _, record := range class.records {
-				solver.preserve[record] = class.preserve
 				for _, scope := range ancestry[record].scopes {
 					if scope.found.Name == "(unnamed)" && constraints[scope] == 0 {
 						uses[scope]++
@@ -1102,7 +1108,7 @@ func (s *junitCoupling) find(choice *junitRecordChoice) ([]*junitAssignment, err
 	assignments := make([]*junitAssignment, 0, len(s.groups))
 	policy := &junitAssignmentPolicy{choice: choice, preserve: s.preserve, targets: s.targets}
 	for _, group := range s.groups {
-		a, err := newJUnitAssignment(group.key, group.cases, group.records, s.ancestry, s.constraints, s.paths, s.parser.terminal, s.active, true, policy)
+		a, err := newJUnitAssignment(group.key, group.cases, group.records, s.ancestry, s.constraints, s.paths, s.parser.terminal, s.active, policy)
 		if err != nil {
 			s.failed[state] = true
 			return nil, err
@@ -1392,7 +1398,8 @@ type junitAssignmentPolicy struct {
 	targets  map[junitLineageKey]int
 }
 
-func newJUnitAssignment(key declarationKey, cases []*reportCase, records []*testRecord, ancestry map[*testRecord]junitLineage, constraints map[*testRecord]int8, paths *junitPathConstraints, terminal map[string]event.Event, active map[string]*execution, outcomes bool, policy *junitAssignmentPolicy) (*junitAssignment, error) {
+func newJUnitAssignment(key declarationKey, cases []*reportCase, records []*testRecord, ancestry map[*testRecord]junitLineage, constraints map[*testRecord]int8, paths *junitPathConstraints, terminal map[string]event.Event, active map[string]*execution, policy *junitAssignmentPolicy) (*junitAssignment, error) {
+	outcomes := policy != nil
 	unresolved := func() error {
 		return fmt.Errorf("unresolved Bun JUnit identity for %q in %s: distinct live parents cannot own the reported cases or omitted declarations", key.name, key.file)
 	}
@@ -1415,7 +1422,7 @@ func newJUnitAssignment(key declarationKey, cases []*reportCase, records []*test
 		pattern := paths.pattern(ancestry[record], constraints)
 		previous, finished := terminal[record.resultID()]
 		finished = finished && active[record.resultID()] == nil
-		k := recordKey{pattern: pattern, finished: finished}
+		k := recordKey{pattern: pattern, finished: finished, preserve: finished}
 		if outcomes && finished {
 			k.status = previous.Status
 		}
@@ -1427,9 +1434,6 @@ func newJUnitAssignment(key declarationKey, cases []*reportCase, records []*test
 			k.preserve = policy.preserve[record]
 			k.selected = policy.choice != nil && policy.choice.record == record
 			k.target, k.targeted = policy.targets[ancestry[record].key()]
-		}
-		if !outcomes {
-			k.finished = executed
 		}
 		j, ok := recordClasses[k]
 		if !ok {
@@ -1443,10 +1447,7 @@ func newJUnitAssignment(key declarationKey, cases []*reportCase, records []*test
 					classPaths = nil
 				}
 			}
-			a.records = append(a.records, junitRecordClass{paths: classPaths, status: k.status, finished: executed, preserve: outcomes && finished})
-			if policy != nil {
-				a.records[j].preserve = k.preserve
-			}
+			a.records = append(a.records, junitRecordClass{paths: classPaths, status: k.status, finished: executed, preserve: k.preserve})
 		}
 		a.records[j].records = append(a.records[j].records, record)
 	}
@@ -1483,7 +1484,10 @@ func newJUnitAssignment(key declarationKey, cases []*reportCase, records []*test
 		}
 	}
 	byPath := make(map[int][]int)
-	recordCounts := make(map[int]int)
+	var recordCounts map[int]int
+	if !outcomes {
+		recordCounts = make(map[int]int)
+	}
 	var optional []int
 	for j, class := range a.records {
 		if !class.finished {
@@ -1492,21 +1496,28 @@ func newJUnitAssignment(key declarationKey, cases []*reportCase, records []*test
 		for _, path := range class.paths {
 			if caseCounts[path] != 0 {
 				byPath[path] = append(byPath[path], j)
-				recordCounts[path] += len(class.records)
+				if !outcomes {
+					recordCounts[path] += len(class.records)
+				}
 			}
 		}
 	}
-	for j := range a.records {
-		class := &a.records[j]
-		degree, solePath := 0, 0
-		for _, path := range class.paths {
-			if caseCounts[path] > 0 {
-				degree += caseCounts[path]
-				solePath = path
+	if !outcomes {
+		for j := range a.records {
+			class := &a.records[j]
+			if !class.preserve {
+				continue
 			}
-		}
-		if policy == nil && degree == 1 && recordCounts[solePath] == 1 {
-			class.preserve = false
+			degree, solePath := 0, 0
+			for _, path := range class.paths {
+				if caseCounts[path] > 0 {
+					degree += caseCounts[path]
+					solePath = path
+				}
+			}
+			if degree == 1 && recordCounts[solePath] == 1 {
+				class.preserve = false
+			}
 		}
 	}
 	source, sink := len(a.rows)+len(a.records), len(a.rows)+len(a.records)+1

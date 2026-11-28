@@ -111,7 +111,7 @@ func runsBunTests(source string) bool {
 			i = end
 			continue
 		}
-		if c == '<' || c == '>' || c >= '0' && c <= '9' {
+		if c == '<' || c == '>' || c == '&' || c >= '0' && c <= '9' {
 			end, redirect, ok := scan.shellScopeRedirection(source, i)
 			if redirect {
 				if !ok {
@@ -800,18 +800,26 @@ func (scan *shellScanner) shellParameterPrefix(source string, i int) (int, bool,
 // position in zsh. Skip its target without interpreting it as a command.
 func (scan *shellScanner) shellScopeRedirection(source string, i int) (int, bool, bool) {
 	start := i
-	for i < len(source) && source[i] >= '0' && source[i] <= '9' {
+	combined := i < len(source) && source[i] == '&'
+	if combined {
 		i = shellContinuationEnd(source, i+1)
-	}
-	if i == len(source) || source[i] != '<' && source[i] != '>' {
-		return start, false, true
+		if i == len(source) || source[i] != '>' {
+			return start, false, true
+		}
+	} else {
+		for i < len(source) && source[i] >= '0' && source[i] <= '9' {
+			i = shellContinuationEnd(source, i+1)
+		}
+		if i == len(source) || source[i] != '<' && source[i] != '>' {
+			return start, false, true
+		}
 	}
 	operator := source[i]
 	i = shellContinuationEnd(source, i+1)
 	if i < len(source) && operator == '<' && source[i] == '<' {
 		return i, true, false // Heredocs need a command grammar.
 	}
-	if i < len(source) && source[i] == '(' {
+	if !combined && i < len(source) && source[i] == '(' {
 		// A process substitution is a word component, not a redirect.
 		// Its suffix and quotes must retain the same word boundary.
 		return start, false, true
@@ -820,13 +828,13 @@ func (scan *shellScanner) shellScopeRedirection(source string, i int) (int, bool
 		i = shellContinuationEnd(source, i+1)
 	}
 	clobber := operator == '>'
-	if i < len(source) && (source[i] == '&' || operator == '<' && source[i] == '>' || operator == '>' && source[i] == '|') {
+	if i < len(source) && (!combined && source[i] == '&' || operator == '<' && source[i] == '>' || operator == '>' && source[i] == '|') {
 		clobber = clobber && source[i] != '|'
 		i = shellContinuationEnd(source, i+1)
 	}
 	if clobber && i < len(source) && source[i] == '!' {
-		// zsh's clobber suffix belongs to >, >>, >&, and >>&, not to
-		// their target. A leading redirect must preserve commandStart.
+		// zsh's clobber suffix belongs to the redirect, not its target.
+		// A leading redirect must preserve commandStart.
 		i = shellContinuationEnd(source, i+1)
 	}
 	for i < len(source) {
@@ -953,8 +961,8 @@ func (scan *shellScanner) shellScanScope(source string, i int, close byte, scope
 				return i + 1, scope != shellFunction || commandStart
 			}
 		}
-		if (scope == shellCommand || scope == shellFunction) && quote == 0 {
-			if commandStart && wordBoundary && c == '[' && next < len(source) && source[next] == '[' && shellTokenEnd(source, next+1) {
+		if (scope == shellCommand || scope == shellFunction || scope == shellConditional) && quote == 0 {
+			if scope != shellConditional && commandStart && wordBoundary && c == '[' && next < len(source) && source[next] == '[' && shellTokenEnd(source, next+1) {
 				end, ok := scan.shellOpaqueScope(source, next+1, ']', shellConditional, false)
 				if !ok {
 					return end, false
@@ -975,7 +983,7 @@ func (scan *shellScanner) shellScanScope(source string, i int, close byte, scope
 				continue
 			}
 		}
-		if (scope == shellCommand || scope == shellFunction) && quote == 0 && (wordBoundary || c == '<' || c == '>') {
+		if (scope == shellCommand || scope == shellFunction) && quote == 0 && (wordBoundary || c == '<' || c == '>' || c == '&') {
 			end, redirect, ok := scan.shellScopeRedirection(source, i)
 			if !ok {
 				return end, false

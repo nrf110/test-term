@@ -64,20 +64,9 @@ func junitNumericReference(data []byte) (rune, int) {
 func normalizeJUnitXML(data []byte) ([]byte, bool, error) {
 	// The ordinary well-formed path keeps the original byte slice, even if it
 	// contains the legal prefix. No builder or report-sized copy is needed.
-	unsafe := false
-	for i := 0; i < len(data); {
-		r, size := utf8.DecodeRune(data[i:])
-		if r == '&' {
-			if ref, n := junitNumericReference(data[i:]); n > 0 && (ref < 0 || forbiddenJUnitRune(ref)) {
-				unsafe = true
-				break
-			}
-		}
-		if forbiddenJUnitRune(r) {
-			unsafe = true
-			break
-		}
-		i += size
+	unsafe, err := scanJUnitXML(data, nil)
+	if err != nil {
+		return nil, false, err
 	}
 	if !unsafe {
 		return data, false, nil
@@ -95,6 +84,15 @@ func normalizeJUnitXML(data []byte) ([]byte, bool, error) {
 		}
 		last = i + size
 	}
+	if _, err := scanJUnitXML(data, replace); err != nil {
+		return nil, false, err
+	}
+	out.Write(data[last:])
+	return out.Bytes(), true, nil
+}
+
+// With no replacement callback, stop when normalization becomes necessary.
+func scanJUnitXML(data []byte, replace func(i, size int, r rune)) (bool, error) {
 	inTag, quote := false, byte(0)
 	for i := 0; i < len(data); {
 		if !inTag && data[i] == '<' {
@@ -108,7 +106,10 @@ func normalizeJUnitXML(data []byte) ([]byte, bool, error) {
 				end += i + 9
 				for i += 9; i < end; {
 					r, size := utf8.DecodeRune(data[i:])
-					if forbiddenJUnitRune(r) || r == junitXMLPrefix {
+					if forbiddenJUnitRune(r) || replace != nil && r == junitXMLPrefix {
+						if replace == nil {
+							return true, nil
+						}
 						replace(i, size, r)
 					}
 					i += size
@@ -127,7 +128,14 @@ func normalizeJUnitXML(data []byte) ([]byte, bool, error) {
 				if end < 0 {
 					break
 				}
-				i += end + len(terminator)
+				end += i + len(terminator)
+				for i < end {
+					r, size := utf8.DecodeRune(data[i:end])
+					if r == utf8.RuneError && size == 1 || forbiddenJUnitRune(r) {
+						return false, fmt.Errorf("invalid XML character in Bun JUnit comment or processing instruction")
+					}
+					i += size
+				}
 				continue
 			}
 			inTag = true
@@ -150,14 +158,17 @@ func normalizeJUnitXML(data []byte) ([]byte, bool, error) {
 			if r == '&' {
 				if ref, n := junitNumericReference(data[i:]); n > 0 {
 					if ref < 0 {
-						return nil, false, fmt.Errorf("invalid Unicode scalar in Bun JUnit reference %q", data[i:i+n])
+						return false, fmt.Errorf("invalid Unicode scalar in Bun JUnit reference %q", data[i:i+n])
 					}
 					if forbiddenJUnitRune(ref) || ref == junitXMLPrefix {
 						r, size = ref, n
 					}
 				}
 			}
-			if forbiddenJUnitRune(r) || r == junitXMLPrefix {
+			if forbiddenJUnitRune(r) || replace != nil && r == junitXMLPrefix {
+				if replace == nil {
+					return true, nil
+				}
 				replace(i, size, r)
 			}
 			i += size
@@ -165,11 +176,7 @@ func normalizeJUnitXML(data []byte) ([]byte, bool, error) {
 			i++
 		}
 	}
-	if last == 0 {
-		return data, false, nil
-	}
-	out.Write(data[last:])
-	return out.Bytes(), true, nil
+	return false, nil
 }
 
 func decodeNativeJUnit(data []byte, report any) (bool, error) {
