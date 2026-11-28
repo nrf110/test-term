@@ -11,6 +11,36 @@ import (
 	"github.com/nrf110/test-term/internal/event"
 )
 
+func TestWindowsJUnitReconcilesNativePaths(t *testing.T) {
+	root, err := canonicalPath(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, attr := range []string{`nested\case.test.ts`, "nested/case.test.ts"} {
+		t.Run(attr, func(t *testing.T) {
+			writeBunFiles(t, root, map[string]string{"nested/case.test.ts": ""})
+			file := filepath.Join(root, "nested", "case.test.ts")
+			var recorder parserRecorder
+			p := newRunParser(root, recorder.emit)
+			enterFile(t, p, file)
+			source, err := json.Marshal(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			feed(t, p, time.Time{}, `{"method":"TestReporter.found","params":{"id":1,"url":`+string(source)+`,"line":2,"name":"native","type":"test"}}`)
+			report := `<testsuites><testsuite file="` + attr + `"><testcase name="native" line="2"/></testsuite></testsuites>`
+			if err := p.reconcile([]byte(report)); err != nil {
+				t.Fatal(err)
+			}
+			id := "bun:nested/case.test.ts::test:native@2#1"
+			result := recorder.last(t, event.TypeNodeFinished, id)
+			if result.Status != event.StatusPass || p.unresolved() || p.hadDiagnostic {
+				t.Fatalf("native Windows report did not reconcile: %+v", result)
+			}
+		})
+	}
+}
+
 func TestWindowsRootRelativeSourceIdentityAndNavigation(t *testing.T) {
 	base, err := canonicalPath(t.TempDir())
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"strings"
 
@@ -515,7 +516,10 @@ func (p *runParser) nativeJUnitFile(file string) (string, error) {
 	// the middle of a sibling directory's name (project-other -> -other).
 	// This is only a report comparison key; live ownership stays physical.
 	if strings.HasPrefix(file, root) {
-		file = strings.TrimPrefix(strings.TrimPrefix(file, root), "/")
+		file = strings.TrimPrefix(file, root)
+		if len(file) > 0 && os.IsPathSeparator(file[0]) {
+			file = file[1:]
+		}
 	}
 	return junitFileIdentity(p.root, nativeJUnitName(file))
 }

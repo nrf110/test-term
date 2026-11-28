@@ -383,6 +383,7 @@ percent-bearing filenames are not URL-decoded.
 Bun's working-directory string-prefix stripping, including external sibling paths,
 is reproduced only for report comparison; physical ownership and source locations
 remain unchanged.
+On Windows, report comparison accepts both slash and backslash path separators.
 A passive JSC loader observer installed by the additional native preload identifies
 the native entrypoint before evaluation. It covers cached helpers, direct `Bun.jest`
 calls, and extensionless paths that bypass Bun's plugin dispatch.
