@@ -118,7 +118,8 @@ func RunStarted(runID, scope string) Event {
 
 // NodeDiscovered announces a node in the tree. It may arrive before any run
 // (static discovery) or mid-run (runtime-created subtests / parametrized cases).
-// parentID is empty for a root node. loc may be nil.
+// parentID is empty for a root node. A nil loc preserves any existing source
+// metadata on rediscovery; an explicit zero-value Location clears it.
 func NodeDiscovered(nodeID, parentID, name string, kind Kind, loc *Location) Event {
 	return Event{
 		Type:     TypeNodeDiscovered,

@@ -131,11 +131,15 @@ func (s *Session) mutate(e event.Event) {
 // under its parent (or as a root). Re-discovery is idempotent: it refreshes
 // metadata without duplicating the node or losing children.
 func (s *Session) upsertNode(e event.Event) {
+	loc := e.Location
+	if loc != nil && *loc == (event.Location{}) {
+		loc = nil // Explicit empty metadata clears an earlier source location.
+	}
 	if n, ok := s.index[e.NodeID]; ok {
 		n.Name = e.Name
 		n.Kind = e.NodeKind
 		if e.Location != nil {
-			n.Location = e.Location
+			n.Location = loc
 		}
 		return
 	}
@@ -146,7 +150,7 @@ func (s *Session) upsertNode(e event.Event) {
 		Name:     e.Name,
 		Kind:     e.NodeKind,
 		Status:   event.StatusPending,
-		Location: e.Location,
+		Location: loc,
 	}
 	s.index[e.NodeID] = n
 
