@@ -13,9 +13,9 @@ func canonicalPath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer unix.Close(fd)
+	defer func() { _ = unix.Close(fd) }() // O_EVTONLY has no pending writes to report.
 	var buf [unix.PathMax]byte
-	_, _, errno := unix.Syscall(unix.SYS_FCNTL, uintptr(fd), unix.F_GETPATH, uintptr(unsafe.Pointer(&buf[0])))
+	_, _, errno := unix.Syscall(unix.SYS_FCNTL, uintptr(fd), unix.F_GETPATH, uintptr(unsafe.Pointer(&buf[0]))) //nolint:staticcheck // x/sys has no pointer-safe F_GETPATH wrapper.
 	if errno != 0 {
 		return "", errno
 	}

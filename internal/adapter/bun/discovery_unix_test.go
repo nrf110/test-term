@@ -53,7 +53,11 @@ func TestBunNonRegularTestCandidates(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { os.RemoveAll(parent) })
+			t.Cleanup(func() {
+				if err := os.RemoveAll(parent); err != nil {
+					t.Error(err)
+				}
+			})
 			root := filepath.Join(parent, name)
 			writeBunFiles(t, root, map[string]string{"package.json": "{}"})
 			if err := syscall.Mkfifo(filepath.Join(root, "a.test.ts"), 0600); err != nil {
@@ -63,7 +67,11 @@ func TestBunNonRegularTestCandidates(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer listener.Close()
+			defer func() {
+				if err := listener.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			for alias, target := range map[string]string{"b.test.ts": "a.test.ts", "d.test.ts": "c.test.ts"} {
 				if err := os.Symlink(target, filepath.Join(root, alias)); err != nil {
 					t.Fatal(err)
@@ -161,7 +169,11 @@ func TestBunUnreadableChildKeepsAccessibleSiblings(t *testing.T) {
 	if err := os.Chmod(child, 0); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.Chmod(child, 0755) })
+	t.Cleanup(func() {
+		if err := os.Chmod(child, 0755); err != nil {
+			t.Error(err)
+		}
+	})
 	if _, err := os.ReadDir(child); !errors.Is(err, fs.ErrPermission) {
 		if err == nil {
 			t.Skip("filesystem permissions do not deny directory access")

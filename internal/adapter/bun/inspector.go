@@ -118,7 +118,7 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 	if err != nil {
 		return report(fmt.Errorf("creating Bun report directory: %w", err))
 	}
-	defer os.RemoveAll(reportDir)
+	defer func() { _ = os.RemoveAll(reportDir) }()
 	args := []string{"test", "--inspect-wait=127.0.0.1:0"}
 	if len(sel.NodeIDs) > 0 {
 		seen := map[string]bool{}
@@ -136,7 +136,7 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 		}
 		a.mu.RUnlock()
 		if !diagnosticOnly && len(args) == 2 {
-			return report(errors.New("Bun selection contains no known test files"))
+			return report(errors.New("bun selection contains no known test files"))
 		}
 		if err := a.resolveEntrypoints(ctx, dir, args[2:], reportDir); err != nil {
 			return report(fmt.Errorf("resolving Bun selection entrypoints: %w", err))
@@ -160,7 +160,7 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 		cancel()
 		stopIO()
 		if errors.Is(err, exec.ErrNotFound) {
-			return report(fmt.Errorf("Bun is not available on PATH; install Bun to run native tests. %w", err))
+			return report(fmt.Errorf("bun is not available on PATH; install Bun to run native tests. %w", err))
 		}
 		return report(fmt.Errorf("starting Bun: %w", err))
 	}
@@ -202,13 +202,13 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 				incomplete = append(incomplete, fmt.Sprintf("unfinished %s", record.stableID))
 			}
 		}
-		return report(fmt.Errorf("Bun inspector left unresolved or unfinished tests (%s)%s", strings.Join(incomplete, ", "), r.stderrDetail()))
+		return report(fmt.Errorf("bun inspector left unresolved or unfinished tests (%s)%s", strings.Join(incomplete, ", "), r.stderrDetail()))
 	}
 	if p.hadDiagnostic {
 		return errors.New(strings.Join(p.diagnostics, "\n\n"))
 	}
 	if r.waitErr != nil && !p.failed {
-		return report(fmt.Errorf("Bun exited without a reported test failure: %w%s", r.waitErr, r.stderrDetail()))
+		return report(fmt.Errorf("bun exited without a reported test failure: %w%s", r.waitErr, r.stderrDetail()))
 	}
 	return nil
 }
@@ -359,7 +359,7 @@ func (r *inspectorRun) initialize(ctx context.Context) error {
 				return err
 			}
 			if r.waitSeen {
-				return fmt.Errorf("Bun exited before advertising its inspector: %v", r.waitErr)
+				return fmt.Errorf("bun exited before advertising its inspector: %v", r.waitErr)
 			}
 		}
 	}
@@ -466,7 +466,7 @@ func (r *inspectorRun) initializeRequest(ctx context.Context, method string, par
 				return "", err
 			}
 			if r.waitSeen && method != "Inspector.initialized" {
-				return "", fmt.Errorf("Bun exited during inspector initialization: %v", r.waitErr)
+				return "", fmt.Errorf("bun exited during inspector initialization: %v", r.waitErr)
 			}
 		}
 	}
@@ -498,7 +498,7 @@ func (r *inspectorRun) run(ctx context.Context) error {
 			// final frame. XML can repair those shutdown losses, not protocol
 			// failures or messages rejected by our read limit.
 			if transportErr != nil && !errors.Is(transportErr, io.EOF) && !errors.Is(transportErr, io.ErrUnexpectedEOF) {
-				return fmt.Errorf("Bun inspector connection lost: %w%s", transportErr, r.stderrDetail())
+				return fmt.Errorf("bun inspector connection lost: %w%s", transportErr, r.stderrDetail())
 			}
 			return nil
 		}
@@ -511,7 +511,7 @@ func (r *inspectorRun) run(ctx context.Context) error {
 				if transportErr == nil {
 					transportErr = errors.New("inspector closed while Bun was still running")
 				}
-				return fmt.Errorf("Bun inspector connection lost: %w%s", transportErr, r.stderrDetail())
+				return fmt.Errorf("bun inspector connection lost: %w%s", transportErr, r.stderrDetail())
 			}
 			// The native process has exited. Bound only its remaining output
 			// and inspector drain; inherited writers are not a process failure.
@@ -524,7 +524,7 @@ func (r *inspectorRun) run(ctx context.Context) error {
 		case e := <-r.events:
 			err := r.consume(e)
 			if err != nil && e.kind != "socket" {
-				return fmt.Errorf("Bun inspector: %w", err)
+				return fmt.Errorf("bun inspector: %w", err)
 			}
 			// Retain reader failures in either Wait/socket order. Only normal
 			// closure or EOF paired with process exit is expected shutdown.

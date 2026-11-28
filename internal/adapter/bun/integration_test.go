@@ -308,7 +308,7 @@ func TestRealBunRuntimeErrorsAndRecovery(t *testing.T) {
 		t.Fatal("missing executable accepted")
 	}
 	n = s.Get(runtimeID)
-	if n == nil || n.Failure == nil || !strings.Contains(n.Failure.Message, "Bun is not available on PATH") {
+	if n == nil || n.Failure == nil || !strings.Contains(n.Failure.Message, "bun is not available on PATH") {
 		t.Fatalf("missing runtime diagnostic: %+v", n)
 	}
 	t.Setenv("PATH", filepath.Dir(bunPath))

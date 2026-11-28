@@ -477,9 +477,7 @@ func writeJUnitLiteral(decoded *strings.Builder, literal string) {
 		decoded.WriteString(literal[:i])
 		decoded.WriteByte('\n')
 		literal = literal[i+1:]
-		if strings.HasPrefix(literal, "\n") {
-			literal = literal[1:]
-		}
+		literal = strings.TrimPrefix(literal, "\n")
 	}
 }
 
@@ -1145,7 +1143,6 @@ func (s *junitCoupling) find(choice *junitRecordChoice) ([]*junitAssignment, err
 				delete(s.targets, key)
 				return result, nil
 			}
-			unresolved = err
 		}
 		// A focused run can omit every declaration on this lineage. Merely
 		// trying its report paths cannot force the relaxed flow to replace

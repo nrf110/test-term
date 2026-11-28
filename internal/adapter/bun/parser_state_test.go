@@ -263,11 +263,11 @@ func TestRealBunSourcelessDiagnosticRetryClearsSource(t *testing.T) {
 		t.Fatalf("diagnostic did not establish its real navigation target: %+v", n)
 	}
 	t.Setenv("PATH", t.TempDir())
-	if err := a.Run(runContext(t), dir, adapter.Selection{}, s.Apply); err == nil || !strings.HasPrefix(err.Error(), "Bun is not available on PATH;") {
+	if err := a.Run(runContext(t), dir, adapter.Selection{}, s.Apply); err == nil || !strings.HasPrefix(err.Error(), "bun is not available on PATH;") {
 		t.Fatalf("missing executable error = %v", err)
 	}
 	n := s.Get(runtimeID)
-	if n == nil || n.Location != nil || n.Failure == nil || len(n.Failure.Frames) != 0 || !strings.HasPrefix(n.Failure.Message, "Bun is not available on PATH;") {
+	if n == nil || n.Location != nil || n.Failure == nil || len(n.Failure.Frames) != 0 || !strings.HasPrefix(n.Failure.Message, "bun is not available on PATH;") {
 		t.Fatalf("missing executable retained previous source navigation: %+v", n)
 	}
 	if loc, ok := a.Locate(runtimeID); ok {

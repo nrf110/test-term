@@ -230,7 +230,7 @@ test("waits for transport loss", () => Promise.withResolvers().promise, 30000);
 	}
 	err = awaitRun(t, done)
 	returned = true
-	if err == nil || !strings.Contains(err.Error(), "Bun inspector connection lost") {
+	if err == nil || !strings.Contains(err.Error(), "bun inspector connection lost") {
 		t.Fatalf("live Bun socket loss was not reported: %v", err)
 	}
 	if !r.waitSeen || r.outputOpen != 0 || cmd.ProcessState == nil {

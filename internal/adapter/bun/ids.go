@@ -17,7 +17,7 @@ const runtimeID = "bun:/runtime"
 // aliases resolve to the filesystem's spelling so runtime paths match discovery.
 func fileIdentity(root, path string) (id string, abs string, err error) {
 	if strings.EqualFold(path, "file:") {
-		return "", "", fmt.Errorf("Bun file URL has no path")
+		return "", "", fmt.Errorf("bun file URL has no path")
 	}
 	// Opaque file:relative names are valid raw paths, not absolute file URLs.
 	if len(path) > len("file:") && strings.EqualFold(path[:len("file:")], "file:") && path[len("file:")] == '/' {
@@ -34,7 +34,7 @@ func fileIdentity(root, path string) (id string, abs string, err error) {
 		}
 		path = filepath.FromSlash(path)
 		if !filepath.IsAbs(path) {
-			return "", "", fmt.Errorf("Bun file URL has no path")
+			return "", "", fmt.Errorf("bun file URL has no path")
 		}
 	}
 	root, err = absolutePath(root)

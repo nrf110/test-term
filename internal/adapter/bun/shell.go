@@ -300,7 +300,8 @@ func shellNameEnd(word string) int {
 		if i == len(word) {
 			break
 		}
-		if !(word[i] >= 'a' && word[i] <= 'z' || word[i] >= 'A' && word[i] <= 'Z' || word[i] == '_' || named && word[i] >= '0' && word[i] <= '9') {
+		nameChar := word[i] >= 'a' && word[i] <= 'z' || word[i] >= 'A' && word[i] <= 'Z' || word[i] == '_' || named && word[i] >= '0' && word[i] <= '9'
+		if !nameChar {
 			return i
 		}
 		named = true
@@ -496,9 +497,10 @@ func (scan *shellScanner) shellWord(source string, i int) (string, int, bool) {
 			continue
 		}
 		if c == '\'' || c == '"' {
-			if quote == 0 {
+			switch quote {
+			case 0:
 				quote = c
-			} else if quote == c {
+			case c:
 				quote = 0
 			}
 		}
@@ -775,7 +777,8 @@ func (scan *shellScanner) shellParameterPrefix(source string, i int) (int, bool,
 	start := i
 	for i < len(source) {
 		c := source[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+		nameChar := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+		if !nameChar {
 			break
 		}
 		i = shellContinuationEnd(source, i+1)
@@ -1018,15 +1021,17 @@ func (scan *shellScanner) shellScanScope(source string, i int, close byte, scope
 		if quote != '\'' && (c == '`' || c == '$' && next < len(source) && (source[next] == '(' || source[next] == '{' || source[next] == '[') || scope != shellParameter && quote == 0 && (c == '(' || scope == shellArithmetic && c == '[')) {
 			var end int
 			var ok bool
-			if c == '$' {
+			switch c {
+			case '$':
 				end, ok = scan.shellExpansion(source, next, doubleQuoted || quote == '"')
-			} else if c == '`' {
+			case '`':
 				end, ok = scan.shellOpaque(source, i+1, '`')
-			} else {
+			default:
 				nestedScope := shellCommand
-				if scope == shellArithmetic {
+				switch scope {
+				case shellArithmetic:
 					nestedScope = shellArithmetic
-				} else if scope == shellConditional {
+				case shellConditional:
 					nestedScope = shellConditional
 				}
 				nestedClose := byte(')')
@@ -1061,9 +1066,10 @@ func (scan *shellScanner) shellScanScope(source string, i int, close byte, scope
 		// quoting; Bash patterns have their own single-quote scope. Nested
 		// commands still start fresh rather than inheriting either.
 		if c == '"' || c == '\'' && (!doubleQuoted || patternQuotes) {
-			if quote == 0 {
+			switch quote {
+			case 0:
 				quote = c
-			} else if quote == c {
+			case c:
 				quote = 0
 			}
 		}

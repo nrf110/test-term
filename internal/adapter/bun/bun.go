@@ -158,7 +158,7 @@ func (pkg *bunPackageManifest) UnmarshalJSON(contents []byte) error {
 		return err
 	}
 	if token != json.Delim('{') {
-		return errors.New("Bun package manifest must be an object")
+		return errors.New("bun package manifest must be an object")
 	}
 	properties := make(bunPackageManifest)
 	for decoder.More() {
@@ -193,7 +193,7 @@ func (scripts *bunPackageScripts) UnmarshalJSON(contents []byte) error {
 		return err
 	}
 	if token != json.Delim('{') {
-		return errors.New("Bun package scripts must be an object")
+		return errors.New("bun package scripts must be an object")
 	}
 	commands := make(bunPackageScripts)
 	for decoder.More() {
@@ -623,8 +623,8 @@ func bunPackageNumberEnd(source []byte, end int, lookahead bool) bool {
 		r, _ := utf8.DecodeRune(source[end:])
 		// The next token is not consumed, but identifiers and invalid radix
 		// digits cannot be attached to the numeric token itself.
-		return !(r >= '0' && r <= '9' || r == '$' || r == '_' ||
-			unicode.IsLetter(r) || unicode.Is(unicode.Nl, r) || unicode.Is(unicode.Other_ID_Start, r))
+		return (r < '0' || r > '9') && r != '$' && r != '_' &&
+			!unicode.IsLetter(r) && !unicode.Is(unicode.Nl, r) && !unicode.Is(unicode.Other_ID_Start, r)
 	}
 	if strings.ContainsRune(",]}/ \t\r\n\v\f", rune(source[end])) {
 		return true
@@ -737,7 +737,7 @@ func decodeBunConfig(source string) (map[string]any, error) {
 		if err != nil {
 			// Keep the decoder's original input and positions paired for its
 			// detailed diagnostics; identify the section's document offset.
-			return nil, fmt.Errorf("Bun configuration section starting at line %d: %w", line, err)
+			return nil, fmt.Errorf("bun configuration section starting at line %d: %w", line, err)
 		}
 		if section == 0 {
 			document = fields
@@ -849,7 +849,7 @@ func normalizeBunConfigValues(source string) (string, error) {
 					}
 				}
 				if triple && end < len(source) && source[end] == 'x' {
-					return "", fmt.Errorf("Bun configuration: hex escape is not allowed in a multiline basic string at byte %d", i)
+					return "", fmt.Errorf("bun configuration: hex escape is not allowed in a multiline basic string at byte %d", i)
 				}
 				if text, next := normalizeBunConfigEscape(source, i, triple); next > i {
 					replace(i, next, text)
@@ -1024,7 +1024,7 @@ func normalizeBunConfigValues(source string) (string, error) {
 				end := i + 1
 				for end < len(source) {
 					c := source[end]
-					if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '.' || c == '_' || c == '+' || c == '-') {
+					if (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '.' && c != '_' && c != '+' && c != '-' {
 						break
 					}
 					end++
@@ -1036,7 +1036,7 @@ func normalizeBunConfigValues(source string) (string, error) {
 					i += width
 					continue
 				}
-				return "", fmt.Errorf("Bun configuration: invalid numeric key at byte %d", i)
+				return "", fmt.Errorf("bun configuration: invalid numeric key at byte %d", i)
 			}
 			if value && (c == '.' || c == '+' || c == '-' || c >= '0' && c <= '9') {
 				operand := i
@@ -1081,9 +1081,10 @@ func normalizeBunConfigValues(source string) (string, error) {
 							value, err := strconv.ParseFloat(string(integer), 64)
 							if err == nil || errors.Is(err, strconv.ErrRange) {
 								normalized = strconv.FormatFloat(value, 'e', -1, 64)
-								if normalized == "+Inf" {
+								switch normalized {
+								case "+Inf":
 									normalized = "+inf"
-								} else if normalized == "-Inf" {
+								case "-Inf":
 									normalized = "-inf"
 								}
 							}
@@ -1115,7 +1116,7 @@ func normalizeBunConfigValues(source string) (string, error) {
 				end := i + 1
 				for end < len(source) {
 					c := source[end]
-					if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c == '-' || c == ':') {
+					if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' && c != '$' && c != '-' && c != ':' {
 						break
 					}
 					end++
@@ -1176,7 +1177,7 @@ func bunConfigAssignmentAt(source string, i int) bool {
 			start := i
 			for i < len(source) {
 				c := source[i]
-				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '$' || c == '@' && i == start || c == ':') {
+				if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' && c != '-' && c != '$' && (c != '@' || i != start) && c != ':' {
 					break
 				}
 				i++
@@ -1404,7 +1405,7 @@ func mergeBunConfigTable(target, fields map[string]any, key toml.Key, metadata *
 		left, leftTable := existing.(map[string]any)
 		right, rightTable := value.(map[string]any)
 		if !leftTable || !rightTable {
-			return fmt.Errorf("Bun configuration key %s has already been defined", path)
+			return fmt.Errorf("bun configuration key %s has already been defined", path)
 		}
 		var sourcePath toml.Key
 		if metadata != nil {
@@ -1413,7 +1414,7 @@ func mergeBunConfigTable(target, fields map[string]any, key toml.Key, metadata *
 			// a Hash type here is an assigned inline table, not an implicit
 			// container created by a dotted key.
 			if metadata.Type(sourcePath...) == "Hash" {
-				return fmt.Errorf("Bun configuration key %s has already been defined", path)
+				return fmt.Errorf("bun configuration key %s has already been defined", path)
 			}
 		}
 		if err := mergeBunConfigTable(left, right, path, metadata, sourcePath); err != nil {

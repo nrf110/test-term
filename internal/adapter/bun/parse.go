@@ -128,7 +128,7 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 		return fmt.Errorf("decode Bun inspector message: %w", err)
 	}
 	if len(envelope.Error) > 0 && !bytes.Equal(bytes.TrimSpace(envelope.Error), []byte("null")) {
-		return fmt.Errorf("Bun inspector error: %s", envelope.Error)
+		return fmt.Errorf("bun inspector error: %s", envelope.Error)
 	}
 	switch envelope.Method {
 	case "Debugger.didSampleProbe":
@@ -153,7 +153,7 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 		}
 		var file string
 		if err := json.Unmarshal([]byte(strings.TrimPrefix(text, p.ownerPrefix)), &file); err != nil {
-			return fmt.Errorf("Bun entrypoint metadata: %w", err)
+			return fmt.Errorf("bun entrypoint metadata: %w", err)
 		}
 		// NUL cannot begin a file path; these nonce-prefixed control records
 		// acknowledge native hook barriers on the same ordered inspector socket.
@@ -171,7 +171,7 @@ func (p *runParser) handle(data []byte, now time.Time) error {
 			}
 			state, known := p.entrypoints[source.path]
 			if !known {
-				return fmt.Errorf("Bun completed an unknown entrypoint: %q", file[1:])
+				return fmt.Errorf("bun completed an unknown entrypoint: %q", file[1:])
 			}
 			state.complete = true
 			p.entrypoints[source.path] = state
@@ -355,7 +355,7 @@ func (p *runParser) source(path string) (sourceIdentity, error) {
 // entrypoint. Capture ownership at found-time, even if its script/parent is late.
 func (p *runParser) beginFile(file string) error {
 	if !filepath.IsAbs(file) {
-		return fmt.Errorf("Bun entrypoint is not an absolute path: %q", file)
+		return fmt.Errorf("bun entrypoint is not an absolute path: %q", file)
 	}
 	source, err := p.source(file)
 	if err != nil {
