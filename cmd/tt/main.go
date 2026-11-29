@@ -24,6 +24,7 @@ import (
 	"github.com/nrf110/test-term/internal/adapter/bun"
 	"github.com/nrf110/test-term/internal/adapter/cargo"
 	"github.com/nrf110/test-term/internal/adapter/gotest"
+	"github.com/nrf110/test-term/internal/adapter/jest"
 	"github.com/nrf110/test-term/internal/adapter/pytest"
 	"github.com/nrf110/test-term/internal/adapter/vitest"
 	"github.com/nrf110/test-term/internal/client"
@@ -106,7 +107,7 @@ func dirArg(args []string) string {
 
 // registry returns the adapters available in this build.
 func registry() *adapter.Registry {
-	return adapter.NewRegistry(gotest.New(), vitest.New(), pytest.New(), bun.New(), cargo.New())
+	return adapter.NewRegistry(gotest.New(), vitest.New(), jest.New(), pytest.New(), bun.New(), cargo.New())
 }
 
 // setupEngine detects frameworks under dir, discovers tests, and returns a ready
