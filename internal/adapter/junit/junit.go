@@ -1,4 +1,4 @@
-// Package junit integrates Gradle's JUnit Platform test tasks.
+// Package junit integrates JUnit Platform test tasks in Gradle and Maven.
 package junit
 
 import (
@@ -38,6 +38,12 @@ func (*Adapter) Detect(dir string) (adapter.Detection, bool) {
 	}
 	var build string
 	for {
+		if build == "" && exists(dir, "pom.xml") {
+			root := mavenRoot(dir)
+			if hasMavenPlatform(root) {
+				return adapter.Detection{RootDir: root}, true
+			}
+		}
 		if exists(dir, "settings.gradle") || exists(dir, "settings.gradle.kts") {
 			build = dir
 			break
@@ -168,6 +174,9 @@ func (*Adapter) execute(ctx context.Context, dir string, ids []string, discovery
 	tasks, err := selection(ids)
 	if err != nil {
 		return err
+	}
+	if exists(dir, "pom.xml") && hasMavenPlatform(dir) {
+		return executeMaven(ctx, dir, tasks, discovery, emit)
 	}
 	data, err := json.Marshal(tasks)
 	if err != nil {
