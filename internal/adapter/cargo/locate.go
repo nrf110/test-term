@@ -96,16 +96,18 @@ func nativeSourcePath(t target, path string) string {
 	if filepath.IsAbs(path) {
 		return filepath.Clean(path)
 	}
-	// Rustdoc reports workspace-relative paths, while libtest panics and
-	// older rustdoc versions can report package-relative paths.
-	if t.kind == "doc" && t.workspaceRoot != "" {
+	// Cargo compiles workspace-relative source paths. Older tools can report
+	// package-relative paths.
+	if t.workspaceRoot != "" {
 		workspacePath := filepath.Join(t.workspaceRoot, path)
-		if info, err := os.Stat(workspacePath); err == nil && info.Mode().IsRegular() {
+		if regularSourceFile(workspacePath) {
 			return workspacePath
 		}
-		packagePath := filepath.Join(t.packageDir, path)
-		if info, err := os.Stat(packagePath); err == nil && info.Mode().IsRegular() {
-			return packagePath
+		if t.packageDir != "" {
+			packagePath := filepath.Join(t.packageDir, path)
+			if regularSourceFile(packagePath) {
+				return packagePath
+			}
 		}
 		return workspacePath
 	}
@@ -113,6 +115,11 @@ func nativeSourcePath(t target, path string) string {
 		return ""
 	}
 	return filepath.Join(t.packageDir, path)
+}
+
+func regularSourceFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // Follow ordinary module declarations from this target's crate root, rather

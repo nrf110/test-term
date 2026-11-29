@@ -40,6 +40,7 @@ var version = "0.0.0-dev"
 const defaultServeAddr = "127.0.0.1:7878"
 
 func main() {
+	cargo.MaybeRunHelper()
 	if err := newRootCmd().Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

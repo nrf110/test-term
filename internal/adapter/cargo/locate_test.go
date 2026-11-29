@@ -51,6 +51,41 @@ func TestListedDoctestLocations(t *testing.T) {
 	}
 }
 
+func writeRustSource(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("#[test] fn example() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativeSourcePath(t *testing.T) {
+	root := t.TempDir()
+	member := filepath.Join(root, "member")
+	rootSource := filepath.Join(root, "src", "lib.rs")
+	memberSource := filepath.Join(member, "src", "lib.rs")
+	packageSource := filepath.Join(member, "src", "other.rs")
+	for _, path := range []string{rootSource, memberSource, packageSource} {
+		writeRustSource(t, path)
+	}
+	tgt := target{kind: "lib", workspaceRoot: root, packageDir: member}
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"member/src/lib.rs", memberSource},
+		{"src/lib.rs", rootSource},
+		{"src/other.rs", packageSource},
+		{memberSource, memberSource},
+	} {
+		if got := nativeSourcePath(tgt, tc.path); got != tc.want {
+			t.Errorf("nativeSourcePath(%q) = %q; want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
 func TestListedRustLocations(t *testing.T) {
 	dir := t.TempDir()
 	rootSource := `#[cfg(test)] mod tests {

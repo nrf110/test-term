@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -16,7 +18,7 @@ import (
 
 type target struct {
 	packageID, packageName, packageDir, kind, name, source string
-	features, workspaceRoot                                string
+	workspaceRoot, executable, runnerTarget                string
 }
 
 func (t target) packageNodeID() string { return "cargo:package:" + url.QueryEscape(t.packageID) }
@@ -27,24 +29,11 @@ func (t target) id() string {
 
 func (t target) displayName() string { return t.kind + " " + t.name }
 
-func (t target) args() []string {
-	// Cargo workspace members have distinct package names. Selecting by name
-	// also works with older Cargo releases whose metadata IDs are opaque.
-	args := make([]string, 0, 6)
-	args = append(args, "-p", t.packageName, "--"+t.kind)
-	if t.kind != "lib" && t.kind != "doc" {
-		args = append(args, t.name)
-	}
-	if t.features != "" {
-		args = append(args, "--features", t.features)
-	}
-	return args
-}
-
 type cargoMetadata struct {
 	Packages         []metadataPackage `json:"packages"`
 	WorkspaceMembers []string          `json:"workspace_members"`
 	WorkspaceRoot    string            `json:"workspace_root"`
+	TargetDirectory  string            `json:"target_directory"`
 }
 
 type metadataPackage struct {
@@ -150,7 +139,7 @@ func discoverTargets(ctx context.Context, dir string) ([]target, error) {
 		}
 	}
 
-	out, err = cargoDiscoveryOutput(ctx, dir, "test", "--workspace", "--no-run", "--message-format=json")
+	out, err = cargoDiscoveryOutput(ctx, dir, "test", "--workspace", "--tests", "--no-run", "--message-format=json")
 	if err != nil {
 		return nil, err
 	}
@@ -158,11 +147,61 @@ func discoverTargets(ctx context.Context, dir string) ([]target, error) {
 	if err != nil {
 		return nil, err
 	}
-	targets := collectTargets(packages, messages)
-	for i := range targets {
-		targets[i].workspaceRoot = metadata.WorkspaceRoot
+	var host string
+	for _, msg := range messages {
+		if msg.isTestExecutable() {
+			host, err = rustcHost(ctx, dir)
+			if err != nil {
+				return nil, err
+			}
+			break
+		}
 	}
-	return targets, nil
+	return collectTargets(metadata, packages, messages, host)
+}
+
+func (msg compilerMessage) isTestExecutable() bool {
+	return msg.Reason == "compiler-artifact" && msg.Profile.Test && msg.Executable != nil && *msg.Executable != ""
+}
+
+func rustcHost(ctx context.Context, dir string) (string, error) {
+	rustc := os.Getenv("RUSTC")
+	if rustc == "" {
+		rustc = "rustc"
+	}
+	cmd := exec.CommandContext(ctx, rustc, "-vV")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("%s -vV: %w", rustc, err)
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if host, ok := strings.CutPrefix(line, "host: "); ok && strings.TrimSpace(host) != "" {
+			return strings.TrimSpace(host), nil
+		}
+	}
+	return "", fmt.Errorf("%s -vV did not report a host target", rustc)
+}
+
+func executableRunnerTarget(targetDirectory, executable, host string) (string, error) {
+	if filepath.IsAbs(targetDirectory) && filepath.IsAbs(executable) {
+		rel, err := filepath.Rel(targetDirectory, executable)
+		if err == nil && filepath.IsLocal(rel) {
+			parts := strings.Split(rel, string(filepath.Separator))
+			// Cargo puts test executables under the profile's deps or examples
+			// directory, with a triple prefix when build.target is configured.
+			if n := len(parts); (n == 3 || n == 4) && (parts[n-2] == "deps" || parts[n-2] == "examples") {
+				if n == 4 && parts[0] != host {
+					return "", fmt.Errorf("cargo test target %q is not the host target %q; cross-target testing is unsupported", parts[0], host)
+				}
+				return host, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("unsupported Cargo test executable path %q under target directory %q", executable, targetDirectory)
 }
 
 func cargoDiscoveryOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {
@@ -238,24 +277,32 @@ func workspacePackages(metadata cargoMetadata) map[string]*metadataPackage {
 	return packages
 }
 
-func collectTargets(packages map[string]*metadataPackage, messages []compilerMessage) []target {
-	seen := make(map[string]bool)
+func collectTargets(metadata cargoMetadata, packages map[string]*metadataPackage, messages []compilerMessage, host string) ([]target, error) {
+	seen := make(map[string]string)
+	executableOwners := make(map[string]string)
 	var targets []target
-	add := func(pkg *metadataPackage, mt metadataTarget, kind string, features []string) {
+	add := func(pkg *metadataPackage, mt metadataTarget, kind, executable, runnerTarget string) error {
 		t := target{
-			packageID:   pkg.ID,
-			packageName: pkg.Name,
-			packageDir:  filepath.Dir(pkg.ManifestPath),
-			kind:        kind,
-			name:        mt.Name,
-			source:      mt.SrcPath,
-			features:    strings.Join(features, ","),
+			packageID:     pkg.ID,
+			packageName:   pkg.Name,
+			packageDir:    filepath.Dir(pkg.ManifestPath),
+			kind:          kind,
+			name:          mt.Name,
+			source:        mt.SrcPath,
+			workspaceRoot: metadata.WorkspaceRoot,
+			executable:    executable,
+			runnerTarget:  runnerTarget,
 		}
 		id := t.id()
-		if !seen[id] {
-			seen[id] = true
-			targets = append(targets, t)
+		if prior, ok := seen[id]; ok {
+			if prior != executable {
+				return fmt.Errorf("cargo target %s has multiple test executables %q and %q", t.id(), prior, executable)
+			}
+			return nil
 		}
+		seen[id] = executable
+		targets = append(targets, t)
+		return nil
 	}
 
 	// A package can have several feature sets when Cargo resolves host and
@@ -267,6 +314,20 @@ func collectTargets(packages map[string]*metadataPackage, messages []compilerMes
 	}
 	features := make(map[string]observation)
 	for _, msg := range messages {
+		var runnerTarget string
+		if msg.isTestExecutable() {
+			executable := *msg.Executable
+			var err error
+			runnerTarget, err = executableRunnerTarget(metadata.TargetDirectory, executable, host)
+			if err != nil {
+				return nil, err
+			}
+			owner := (target{packageID: msg.PackageID, kind: targetKind(msg.Target.Kind), name: msg.Target.Name}).id()
+			if prior, ok := executableOwners[executable]; ok && prior != owner {
+				return nil, fmt.Errorf("cargo test executable %q belongs to both %s and %s", executable, prior, owner)
+			}
+			executableOwners[executable] = owner
+		}
 		pkg, ok := packages[msg.PackageID]
 		if msg.Reason != "compiler-artifact" || !ok {
 			continue
@@ -288,8 +349,10 @@ func collectTargets(packages map[string]*metadataPackage, messages []compilerMes
 		if kind != "" && (priority > prior.priority || (priority == prior.priority && slices.Compare(names, prior.names) > 0)) {
 			features[pkg.ID] = observation{priority: priority, names: names}
 		}
-		if kind != "" && msg.Profile.Test && msg.Executable != nil && *msg.Executable != "" && !pkg.customHarness(kind, msg.Target) {
-			add(pkg, msg.Target, kind, names)
+		if kind != "" && msg.isTestExecutable() && !pkg.customHarness(kind, msg.Target) {
+			if err := add(pkg, msg.Target, kind, *msg.Executable, runnerTarget); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -308,7 +371,9 @@ func collectTargets(packages map[string]*metadataPackage, messages []compilerMes
 				}
 			}
 			if enabled {
-				add(pkg, mt, "doc", names)
+				if err := add(pkg, mt, "doc", "", ""); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -326,5 +391,5 @@ func collectTargets(packages map[string]*metadataPackage, messages []compilerMes
 		}
 		return a.packageID < b.packageID
 	})
-	return targets
+	return targets, nil
 }

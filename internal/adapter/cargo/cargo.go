@@ -93,9 +93,10 @@ func listTargets(ctx context.Context, dir string) ([]listedTarget, error) {
 }
 
 func listTarget(ctx context.Context, dir string, t target, filters []string) (map[string]event.Location, error) {
-	args := append([]string{"test"}, t.args()...)
-	args = append(args, "--", "--list")
-	cmd := cargoCommand(ctx, dir, append(args, filters...)...)
+	cmd, err := targetCommand(ctx, dir, t, append([]string{"--list"}, filters...)...)
+	if err != nil {
+		return nil, err
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
@@ -172,15 +173,22 @@ func planRuns(targets []listedTarget, sel adapter.Selection) ([]invocation, erro
 	for _, t := range targets {
 		whole := all || wanted[t.packageNodeID()] || wanted[t.id()]
 		delete(wanted, t.id())
+		var selected []string
 		for _, name := range sortedNames(t.tests) {
 			id := testID(t.target, name)
-			if wanted[id] && !whole {
-				runs = append(runs, invocation{listedTarget: t, name: name})
+			if wanted[id] {
+				selected = append(selected, name)
 			}
 			delete(wanted, id)
 		}
-		if whole && len(t.tests) > 0 {
+		// The engine expands selected containers into leaf IDs. A complete
+		// set of leaves is equivalent to selecting the target itself.
+		if len(t.tests) > 0 && (whole || len(selected) == len(t.tests)) {
 			runs = append(runs, invocation{listedTarget: t})
+		} else {
+			for _, name := range selected {
+				runs = append(runs, invocation{listedTarget: t, name: name})
+			}
 		}
 	}
 	for _, t := range targets {
@@ -225,8 +233,7 @@ func reportRuntime(ctx context.Context, emit adapter.Emit, err error) error {
 }
 
 func (a *Adapter) runTarget(ctx context.Context, dir string, run invocation, emit adapter.Emit) error {
-	args := append([]string{"test"}, run.args()...)
-	args = append(args, "--", "--format", "pretty", "--test-threads=1")
+	args := []string{"--format", "pretty", "--test-threads=1"}
 	known := run.tests
 	if run.name != "" {
 		if run.kind == "doc" {
@@ -244,7 +251,10 @@ func (a *Adapter) runTarget(ctx context.Context, dir string, run invocation, emi
 	p.strictNames = run.name != ""
 	stdout := &lineOutput{line: p.line, partial: p.partial}
 	var stderr bytes.Buffer
-	cmd := cargoCommand(ctx, dir, args...)
+	cmd, err := targetCommand(ctx, dir, run.target, args...)
+	if err != nil {
+		return err
+	}
 	cmd.Stdout = stdout
 	cmd.Stderr = &stderr
 	waitErr := cmd.Run()

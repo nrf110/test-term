@@ -55,6 +55,18 @@ func parseTarget() target {
 	return target{packageID: "pkg", packageName: "example", kind: "lib", name: "example", packageDir: filepath.Join(string(filepath.Separator), "work", "example")}
 }
 
+func parseWorkspaceTarget(t *testing.T) target {
+	t.Helper()
+	tgt := parseTarget()
+	tgt.workspaceRoot = t.TempDir()
+	tgt.packageDir = filepath.Join(tgt.workspaceRoot, "example")
+	tgt.source = filepath.Join(tgt.packageDir, "src", "lib.rs")
+	writeRustSource(t, tgt.source)
+	writeRustSource(t, filepath.Join(tgt.workspaceRoot, "src", "lib.rs"))
+	writeRustSource(t, filepath.Join(tgt.packageDir, "src", "other.rs"))
+	return tgt
+}
+
 func parseLines(p *runParser, text string) {
 	for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
 		p.line(line)
@@ -62,7 +74,7 @@ func parseLines(p *runParser, text string) {
 }
 
 func TestLibtestFailureEnrichmentAndOutput(t *testing.T) {
-	tgt := parseTarget()
+	tgt := parseWorkspaceTarget(t)
 	var rec parseRecorder
 	p := newRunParser(tgt, rec.emit, rec.locate, map[string]event.Location{"suite::pass": {}, "suite::fail": {}})
 	p.line("running 3 tests")
@@ -89,7 +101,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 failures:
     unexpected_name
 
-thread 'suite::fail' (1234) panicked at src/lib.rs:17:9:
+thread 'suite::fail' (1234) panicked at example/src/lib.rs:17:9:
 assertion failed: expected true
 note: run with RUST_BACKTRACE=1
 
@@ -121,7 +133,7 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
 }
 
 func TestLibtestFailureBlocksWithEmptyOutput(t *testing.T) {
-	tgt := parseTarget()
+	tgt := parseWorkspaceTarget(t)
 	var rec parseRecorder
 	p := newRunParser(tgt, rec.emit, rec.locate, nil)
 	parseLines(p, `running 3 tests
@@ -132,7 +144,7 @@ test c ... FAILED
 failures:
 
 ---- a stdout ----
-thread 'a' panicked at 'assertion failed', src/lib.rs:12:18
+thread 'a' panicked at 'assertion failed', src/other.rs:12:18
 context for a
 
 ---- c stdout ----
@@ -148,11 +160,50 @@ test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out`)
 		t.Fatalf("finish = %v, %v", failed, err)
 	}
 	a, b, c := rec.finished(testID(tgt, "a")), rec.finished(testID(tgt, "b")), rec.finished(testID(tgt, "c"))
-	if a.Failure == nil || len(a.Failure.Frames) != 1 || a.Failure.Frames[0].File != filepath.Join(tgt.packageDir, "src", "lib.rs") || a.Failure.Frames[0].Line != 12 || a.Failure.Frames[0].Col != 18 {
+	if a.Failure == nil || len(a.Failure.Frames) != 1 || a.Failure.Frames[0].File != filepath.Join(tgt.packageDir, "src", "other.rs") || a.Failure.Frames[0].Line != 12 || a.Failure.Frames[0].Col != 18 {
 		t.Fatalf("old panic location not resolved: %+v", a.Failure)
 	}
 	if strings.Contains(a.Failure.Message, "context for c") || b.Failure == nil || b.Failure.Message != "test failed" || c.Failure == nil || c.Failure.Message != "context for c" {
 		t.Fatalf("failure blocks not separated: %+v, %+v, %+v", a.Failure, b.Failure, c.Failure)
+	}
+}
+
+func TestLibtestUnresolvedPanicPathPreservesLocation(t *testing.T) {
+	tgt := parseWorkspaceTarget(t)
+	loc := event.Location{File: tgt.source, Line: 1}
+	id := testID(tgt, "example")
+	for _, path := range []string{"unknown.rs", "example/src", filepath.Join(tgt.workspaceRoot, "missing.rs")} {
+		t.Run(path, func(t *testing.T) {
+			rec := parseRecorder{locations: map[string]event.Location{id: loc}}
+			p := newRunParser(tgt, rec.emit, rec.locate, map[string]event.Location{"example": loc})
+			panicLine := "thread 'example' panicked at " + path + ":12:3:"
+			parseLines(p, `running 1 test
+test example ... FAILED
+
+failures:
+
+---- example stdout ----
+`+panicLine+`
+assertion failed
+
+failures:
+    example
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out`)
+			if failed, err := p.finish(); !failed || err != nil {
+				t.Fatalf("finish = %v, %v", failed, err)
+			}
+			failure := rec.finished(id).Failure
+			if failure == nil || len(failure.Frames) != 0 || !strings.Contains(failure.Message, panicLine) {
+				t.Fatalf("unresolved panic detail = %+v", failure)
+			}
+			if got := rec.locations[id]; got != loc {
+				t.Fatalf("discovered location overwritten: %+v", got)
+			}
+			if count := rec.count(event.TypeNodeDiscovered, id); count != 1 {
+				t.Fatalf("discovery emitted %d times; want 1", count)
+			}
+		})
 	}
 }
 

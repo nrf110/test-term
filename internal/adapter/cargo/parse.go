@@ -451,7 +451,7 @@ func (p *runParser) frame(text string) (event.Frame, bool) {
 		return event.Frame{}, false
 	}
 	file = nativeSourcePath(p.target, file)
-	if file == "" {
+	if !regularSourceFile(file) {
 		return event.Frame{}, false
 	}
 	return event.Frame{File: file, Line: line, Col: col}, true

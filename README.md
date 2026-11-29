@@ -120,7 +120,8 @@ Install [Rust and Cargo](https://rustup.rs/) on your PATH, then run `tt` in a
 Cargo project or workspace. No nightly compiler or third-party reporter is
 required.
 
-- Discovery compiles test targets and lists tests without running their bodies.
+- Discovery compiles workspace test targets and lists tests without running
+  their bodies. Listing and execution retain Cargo's workspace feature resolution.
 - Tests are grouped by workspace package and target. Results stream as each
   test completes, including ignored tests and captured failure details.
 - Individual test selection and failed-test reruns target the selected test.
@@ -128,7 +129,8 @@ required.
   declarations, and panic locations.
 
 Tests run serially within each target so results can be attributed accurately
-using stable libtest output. Custom test harnesses are not supported.
+using stable libtest output. Testing requires native host targets; custom test
+harnesses and configured Cargo runners are not supported.
 If stable rustdoc cannot uniquely filter a documentation test, select the whole
 documentation test target instead.
 
