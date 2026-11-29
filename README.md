@@ -13,8 +13,8 @@ and AI agents over MCP all watch and drive the **same** test session.
 
 ## Features
 
-- **Multiple frameworks** in one view: Go (`go test`), **Vitest**, **pytest**,
-  **Bun** (`bun test`), and **Rust** (`cargo test`).
+- **Multiple frameworks** in one view: Go (`go test`), **Vitest**, **Jest**,
+  **pytest**, **Bun** (`bun test`), and **Rust** (`cargo test`).
 - **Tree view** suited to hierarchical BDD/spec suites (describe/it, classes,
   parametrized cases), with live pass/fail/skip status and roll-ups.
 - **Headless engine**: run tests on a remote/sandboxed devbox and observe them
@@ -75,9 +75,22 @@ path used for remote engines.
 |-----------|-----------|-------|
 | **Go** | `go.mod` | Uses `go test -json`; discovery via `go list` + AST. |
 | **Vitest** | vitest config or `vitest` in `package.json` | Uses the JSON reporter; files discovered by glob, test cases populate on run. |
+| **Jest** | Jest config or Jest in `package.json` | Discovery via `--listTests`; live results with a bundled reporter. |
 | **pytest** | `pytest.ini`/`conftest.py`/test files | Discovery via `--collect-only`; runs via the **`pytest-reportlog`** plugin. |
 | **Bun** | `bun test` script, `[test]` in `bunfig.toml`, or `bun:test` imports in test files | Live native inspector events; native JUnit reconciles results lost at process exit. Requires Bun 1.3.5+. Selected/rerun-failed tests run their containing files. |
 | **Rust** | `Cargo.toml` | Uses stable Cargo and libtest; discovers unit, integration, and documentation tests across workspace packages. |
+
+### Jest tests
+
+Install Jest locally in your project and have Node.js on your PATH. No separate
+reporter package is required. `tt` uses Jest's project configuration and lists
+test files without running them. Suites and tests populate during execution,
+with failure details and source locations where Jest provides them.
+Selected tests and failed-test reruns use Jest's file and test-name filters.
+Jest matches flattened test names case-insensitively. Tests with identical
+titles in the same named hierarchy retain separate results, but Jest cannot
+select them individually. The adapter rejects ambiguous filtered runs,
+including names that differ only in case. Tested with Jest 30.
 
 ### pytest requires `pytest-reportlog`
 

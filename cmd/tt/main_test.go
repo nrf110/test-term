@@ -43,7 +43,7 @@ func TestRootHelpFlag(t *testing.T) {
 }
 
 func TestRegistryDetectsMultipleFrameworks(t *testing.T) {
-	// Native Bun and Vitest may coexist alongside Go, Python, and Rust.
+	// JS test runners may coexist alongside Go, Python, and Rust.
 	dir := t.TempDir()
 	write := func(name, content string) {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
@@ -51,7 +51,7 @@ func TestRegistryDetectsMultipleFrameworks(t *testing.T) {
 		}
 	}
 	write("go.mod", "module example.com/m\n\ngo 1.23\n")
-	write("package.json", `{"scripts":{"test:bun":"bun test"},"devDependencies":{"vitest":"^2.0.0"}}`)
+	write("package.json", `{"scripts":{"test:bun":"bun test"},"devDependencies":{"vitest":"^2.0.0","jest":"^30.0.0"}}`)
 	write("test_thing.py", "def test_ok():\n    assert True\n")
 	write("Cargo.toml", "[package]\nname = \"mixed\"\nversion = \"0.1.0\"\n")
 
@@ -60,7 +60,7 @@ func TestRegistryDetectsMultipleFrameworks(t *testing.T) {
 	for _, d := range detected {
 		got[d.Adapter.Name()] = true
 	}
-	for _, name := range []string{"go", "vitest", "pytest", "bun", "cargo"} {
+	for _, name := range []string{"go", "vitest", "jest", "pytest", "bun", "cargo"} {
 		if !got[name] {
 			t.Errorf("framework %q not detected in mixed project", name)
 		}
