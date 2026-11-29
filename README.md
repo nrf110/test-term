@@ -14,7 +14,7 @@ and AI agents over MCP all watch and drive the **same** test session.
 ## Features
 
 - **Multiple frameworks** in one view: Go (`go test`), **Vitest**, **Jest**,
-  **pytest**, **Bun** (`bun test`), and **Rust** (`cargo test`).
+  **pytest**, **Bun** (`bun test`), **Rust** (`cargo test`), and **JUnit 5** (Gradle).
 - **Tree view** suited to hierarchical BDD/spec suites (describe/it, classes,
   parametrized cases), with live pass/fail/skip status and roll-ups.
 - **Headless engine**: run tests on a remote/sandboxed devbox and observe them
@@ -79,6 +79,7 @@ path used for remote engines.
 | **pytest** | `pytest.ini`/`conftest.py`/test files | Discovery via `--collect-only`; runs via the **`pytest-reportlog`** plugin. |
 | **Bun** | `bun test` script, `[test]` in `bunfig.toml`, or `bun:test` imports in test files | Live native inspector events; native JUnit reconciles results lost at process exit. Requires Bun 1.3.5+. Selected/rerun-failed tests run their containing files. |
 | **Rust** | `Cargo.toml` | Uses stable Cargo and libtest; discovers unit, integration, and documentation tests across workspace packages. |
+| **JUnit 5** | Gradle build scripts with JUnit Platform configuration | Uses Gradle 8.3+ test tasks configured for JUnit Platform, including JVM Kotest engines. |
 
 ### Jest tests
 
@@ -146,6 +147,19 @@ using stable libtest output. Testing requires native host targets; custom test
 harnesses and configured Cargo runners are not supported.
 If stable rustdoc cannot uniquely filter a documentation test, select the whole
 documentation test target instead.
+
+### JUnit Platform tests
+
+Use Gradle 8.3 or later with `useJUnitPlatform()` on your test tasks. `tt`
+prefers the project's Gradle wrapper and does not modify build files.
+Discovery uses Gradle's test dry run; tests registered dynamically by an engine
+may only appear during execution. Results stream from Gradle's test listener.
+Selected tests and failed-test reruns execute their containing class or spec.
+Source navigation and Maven projects are not supported by this adapter.
+
+Kotest on the JVM uses a JUnit Platform test engine, so the same adapter can
+receive its test events when the Gradle test task uses JUnit Platform.
+Kotest targets outside the JVM do not use this runner.
 
 ## Configuration
 

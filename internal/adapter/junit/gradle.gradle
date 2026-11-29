@@ -1,0 +1,47 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
+
+// Keep the project's test tasks and their engine configuration intact.
+gradle.projectsEvaluated {
+    def selection = new JsonSlurper().parseText(System.getenv('TT_JUNIT_SELECTION') ?: '{}')
+    def discovery = System.getenv('TT_JUNIT_DISCOVERY') == 'true'
+    def aggregate = gradle.rootProject.tasks.register('ttJUnitPlatform')
+    gradle.rootProject.allprojects.each { project ->
+        project.tasks.withType(Test).each { task ->
+            if (!(task.options instanceof JUnitPlatformOptions)) return
+            if (selection && !selection.containsKey(task.path)) return
+            aggregate.configure { dependsOn(task) }
+            task.dryRun.set(discovery)
+            task.outputs.upToDateWhen { false }
+            task.outputs.doNotCacheIf('tt requires live results') { true }
+            selection[task.path]?.each { task.filter.includeTestsMatching(it) }
+            def publish = { descriptor, suite, phase, result ->
+                def chain = []
+                for (def node = descriptor; node != null; node = node.parent) {
+                    chain.add(0, node)
+                }
+                def first = chain.findIndexOf { it.className != null }
+                if (first < 0) return
+                chain = chain.drop(first)
+                def payload = [task: task.path, className: chain.first().className,
+                    path: chain.collect { it.displayName }, suite: suite, phase: phase]
+                if (result != null) {
+                    payload.status = result.resultType.name()
+                    payload.duration = result.endTime - result.startTime
+                    payload.failure = result.exceptions.collect { exception ->
+                        def writer = new StringWriter()
+                        exception.printStackTrace(new PrintWriter(writer))
+                        writer.toString()
+                    }.join('\n')
+                }
+                println('TT_JUNIT ' + JsonOutput.toJson(payload))
+            }
+            task.beforeSuite { publish(it, true, 'start', null) }
+            task.afterSuite { d, r -> publish(d, true, 'finish', r) }
+            task.beforeTest { publish(it, false, 'start', null) }
+            task.afterTest { d, r -> publish(d, false, 'finish', r) }
+        }
+    }
+}
