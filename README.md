@@ -13,8 +13,8 @@ and AI agents over MCP all watch and drive the **same** test session.
 
 ## Features
 
-- **Multiple frameworks** in one view: Go (`go test`), **Vitest**, **pytest**, and
-  **Bun native tests** (`bun test`).
+- **Multiple frameworks** in one view: Go (`go test`), **Vitest**, **pytest**,
+  **Bun** (`bun test`), and **Rust** (`cargo test`).
 - **Tree view** suited to hierarchical BDD/spec suites (describe/it, classes,
   parametrized cases), with live pass/fail/skip status and roll-ups.
 - **Headless engine**: run tests on a remote/sandboxed devbox and observe them
@@ -77,6 +77,7 @@ path used for remote engines.
 | **Vitest** | vitest config or `vitest` in `package.json` | Uses the JSON reporter; files discovered by glob, test cases populate on run. |
 | **pytest** | `pytest.ini`/`conftest.py`/test files | Discovery via `--collect-only`; runs via the **`pytest-reportlog`** plugin. |
 | **Bun** | `bun test` script, `[test]` in `bunfig.toml`, or `bun:test` imports in test files | Live native inspector events; native JUnit reconciles results lost at process exit. Requires Bun 1.3.5+. Selected/rerun-failed tests run their containing files. |
+| **Rust** | `Cargo.toml` | Uses stable Cargo and libtest; discovers unit, integration, and documentation tests across workspace packages. |
 
 ### pytest requires `pytest-reportlog`
 
@@ -112,6 +113,24 @@ a package manager or to launch Vitest does not enable the Bun adapter.
 executes its entire owning test file rather than filtering by test name.
 Inspector incompatibilities and ambiguous or incomplete reporting appear as a
 **Bun runtime** error instead of guessed results.
+
+### Rust / Cargo tests
+
+Install [Rust and Cargo](https://rustup.rs/) on your PATH, then run `tt` in a
+Cargo project or workspace. No nightly compiler or third-party reporter is
+required.
+
+- Discovery compiles test targets and lists tests without running their bodies.
+- Tests are grouped by workspace package and target. Results stream as each
+  test completes, including ignored tests and captured failure details.
+- Individual test selection and failed-test reruns target the selected test.
+- Source navigation is available for documentation tests, identifiable test
+  declarations, and panic locations.
+
+Tests run serially within each target so results can be attributed accurately
+using stable libtest output. Custom test harnesses are not supported.
+If stable rustdoc cannot uniquely filter a documentation test, select the whole
+documentation test target instead.
 
 ## Configuration
 
