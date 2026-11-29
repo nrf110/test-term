@@ -64,7 +64,7 @@ func compileMavenPatterns(patterns []string) ([]*regexp.Regexp, error) {
 			}
 			re, err := mavenPattern(part)
 			if err != nil {
-				return nil, fmt.Errorf("Maven test pattern %q: %w", part, err)
+				return nil, fmt.Errorf("invalid Maven test pattern %q: %w", part, err)
 			}
 			result = append(result, re)
 		}

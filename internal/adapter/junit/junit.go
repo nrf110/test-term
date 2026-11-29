@@ -72,7 +72,7 @@ func hasPlatform(root string) bool {
 		if d.IsDir() && path != root && (strings.HasPrefix(d.Name(), ".") || d.Name() == "build" || d.Name() == "node_modules") {
 			return filepath.SkipDir
 		}
-		if d.IsDir() || !(strings.HasSuffix(path, ".gradle") || strings.HasSuffix(path, ".gradle.kts")) {
+		if d.IsDir() || !strings.HasSuffix(path, ".gradle") && !strings.HasSuffix(path, ".gradle.kts") {
 			return nil
 		}
 		data, err := os.ReadFile(path)
@@ -122,7 +122,7 @@ type message struct {
 }
 
 func (m message) emit(discovery bool, emit adapter.Emit) bool {
-	id := m.node.id()
+	id := m.id()
 	if m.Phase == "start" {
 		parent := ""
 		if len(m.Path) > 1 {
@@ -186,7 +186,7 @@ func (*Adapter) execute(ctx context.Context, dir string, ids []string, discovery
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(temp)
+	defer func() { _ = os.RemoveAll(temp) }()
 	script := filepath.Join(temp, "init.gradle")
 	if err := os.WriteFile(script, initScript, 0600); err != nil {
 		return err
@@ -230,7 +230,7 @@ func (*Adapter) execute(ctx context.Context, dir string, ids []string, discovery
 		return err
 	}
 	if err := cmd.Wait(); err != nil && !failed {
-		return fmt.Errorf("Gradle: %w: %s", err, diagnostic)
+		return fmt.Errorf("running Gradle: %w: %s", err, diagnostic)
 	}
 	return ctx.Err()
 }

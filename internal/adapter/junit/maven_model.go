@@ -245,7 +245,7 @@ func targetFor(project mavenProject, base, phase, execution string, config maven
 		return mavenTarget{}, err
 	}
 	if config.DisableXMLReport == "true" {
-		return mavenTarget{}, fmt.Errorf("Maven XML reports are disabled for %s %s", group, phase)
+		return mavenTarget{}, fmt.Errorf("disabled Maven XML reports for %s %s", group, phase)
 	}
 	return mavenTarget{Task: "maven:" + group + ":" + phase + ":" + execution, Project: group, Phase: phase, ClassesDir: mavenPath(base, classes), ReportsDir: mavenPath(base, reports), ReportNameSuffix: config.ReportNameSuffix, Includes: includes, Excludes: excludes}, nil
 }
@@ -291,7 +291,7 @@ func effectiveMavenTargets(root string, data []byte) ([]mavenTarget, error) {
 			return nil, err
 		}
 		if project.ArtifactID == "" {
-			return nil, fmt.Errorf("Maven effective POM contains no projects")
+			return nil, fmt.Errorf("no projects in Maven effective POM")
 		}
 		reactor.Projects = []mavenProject{project}
 	}
