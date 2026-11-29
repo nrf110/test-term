@@ -102,9 +102,10 @@ appear in the tree with source locations. Test output and results stream during
 execution; retries and expected failures follow Playwright's final outcomes.
 
 Selected tests and failed-test reruns use Playwright's `--test-list` option,
-which requires a recent Playwright version. Playwright may also run project
-dependencies or repeated instances of the selected tests. Tested with Playwright
-1.65.1.
+which requires a recent Playwright version. `tt` rejects stale selections and
+ambiguous title paths rather than silently running the wrong tests. Playwright
+may also run project dependencies or repeated instances of the selected tests.
+Tested with Playwright 1.65.1, including headless Chromium.
 
 ### pytest requires `pytest-reportlog`
 

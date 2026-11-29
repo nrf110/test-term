@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -33,6 +34,12 @@ type node struct {
 	parent   string
 	location event.Location
 	path     []string
+}
+
+type selectionPlan struct {
+	lines []string
+	ids   map[string]string
+	paths map[string]bool
 }
 
 func New() *Adapter             { return &Adapter{nodes: make(map[string]node)} }
@@ -73,9 +80,14 @@ func (a *Adapter) Discover(ctx context.Context, dir string, emit adapter.Emit) e
 }
 
 func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, emit adapter.Emit) error {
-	lines, err := a.selection(sel)
+	plan, err := a.selection(sel)
+	if err == nil && plan != nil {
+		// The native test list matches title prefixes. Check the actual collected
+		// tests without dependencies before running them.
+		err = a.execute(ctx, dir, plan, true, func(event.Event) {})
+	}
 	if err == nil {
-		err = a.execute(ctx, dir, lines, false, emit)
+		err = a.execute(ctx, dir, plan, false, emit)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -97,7 +109,7 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 	return err
 }
 
-func (a *Adapter) selection(sel adapter.Selection) ([]string, error) {
+func (a *Adapter) selection(sel adapter.Selection) (*selectionPlan, error) {
 	if len(sel.NodeIDs) == 0 {
 		return nil, nil
 	}
@@ -113,8 +125,7 @@ func (a *Adapter) selection(sel adapter.Selection) ([]string, error) {
 		}
 		selected[id] = true
 	}
-	seen := make(map[string]bool)
-	var lines []string
+	plan := &selectionPlan{ids: make(map[string]string), paths: make(map[string]bool)}
 	for id, n := range a.nodes {
 		if len(n.path) == 0 {
 			continue
@@ -127,17 +138,20 @@ func (a *Adapter) selection(sel adapter.Selection) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			if !seen[line] {
-				lines = append(lines, line)
-				seen[line] = true
+			path := containerID(n.path)
+			if !plan.paths[path] {
+				plan.lines = append(plan.lines, line)
+				plan.paths[path] = true
 			}
+			plan.ids[id] = line
 			break
 		}
 	}
-	if len(lines) == 0 {
+	if len(plan.lines) == 0 {
 		return nil, errors.New("no Playwright tests selected")
 	}
-	return lines, nil
+	sort.Strings(plan.lines)
+	return plan, nil
 }
 
 func testListLine(path []string) (string, error) {
@@ -146,13 +160,10 @@ func testListLine(path []string) (string, error) {
 			return "", fmt.Errorf("Playwright test list cannot represent %q", part)
 		}
 	}
-	parts := path[1:]
-	if path[0] != "" {
-		if strings.ContainsAny(path[0], "[]") {
-			return "", fmt.Errorf("Playwright test list cannot represent project %q", path[0])
-		}
-		parts = append([]string{"[" + path[0] + "]"}, parts...)
+	if strings.ContainsAny(path[0], "[]") {
+		return "", fmt.Errorf("Playwright test list cannot represent project %q", path[0])
 	}
+	parts := append([]string{"[" + path[0] + "]"}, path[1:]...)
 	return strings.Join(parts, " › "), nil
 }
 
@@ -169,7 +180,7 @@ func command(ctx context.Context, dir string, args []string) *exec.Cmd {
 	return exec.CommandContext(ctx, "npx", append([]string{"--no-install", "playwright"}, args...)...)
 }
 
-func (a *Adapter) execute(ctx context.Context, dir string, lines []string, discover bool, emit adapter.Emit) error {
+func (a *Adapter) execute(ctx context.Context, dir string, plan *selectionPlan, discover bool, emit adapter.Emit) error {
 	tmp, err := os.MkdirTemp("", "tt-playwright-")
 	if err != nil {
 		return err
@@ -187,9 +198,12 @@ func (a *Adapter) execute(ctx context.Context, dir string, lines []string, disco
 	if discover {
 		args = append(args, "--list")
 	}
-	if len(lines) > 0 {
+	if plan != nil {
+		if discover {
+			args = append(args, "--no-deps")
+		}
 		list := filepath.Join(tmp, "tests.txt")
-		if err := os.WriteFile(list, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		if err := os.WriteFile(list, []byte(strings.Join(plan.lines, "\n")+"\n"), 0600); err != nil {
 			return err
 		}
 		args = append(args, "--test-list="+list)
@@ -200,11 +214,15 @@ func (a *Adapter) execute(ctx context.Context, dir string, lines []string, disco
 	}
 	cmd := command(ctx, abs, args)
 	cmd.Dir = abs
-	configureCancellation(cmd)
-	p := parser{adapter: a, emit: emit, discover: discover, seen: make(map[string]bool), active: make(map[string]bool)}
+	stopCancellation := configureCancellation(cmd)
+	p := parser{adapter: a, emit: emit, discover: discover, seen: make(map[string]bool), active: make(map[string]bool), selection: plan}
+	if plan != nil {
+		p.matched = make(map[string]bool, len(plan.ids))
+	}
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &p, &stderr
 	waitErr := cmd.Run()
+	stopCancellation()
 	if len(p.pending) > 0 {
 		p.line(string(p.pending))
 	}
@@ -226,5 +244,5 @@ func (a *Adapter) execute(ctx context.Context, dir string, lines []string, disco
 	if waitErr != nil && !(len(p.failed) > 0 && p.status == "failed") {
 		return waitErr
 	}
-	return nil
+	return p.validateSelection()
 }

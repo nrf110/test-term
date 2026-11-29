@@ -62,9 +62,9 @@ func TestDiscoverySelectionAndResults(t *testing.T) {
 	if loc, ok := a.Locate(leaf.NodeID); !ok || loc != chromium.Location {
 		t.Fatalf("Locate = %+v, %v", loc, ok)
 	}
-	lines, err := a.selection(adapter.Selection{NodeIDs: []string{events[2].NodeID, leaf.NodeID}})
-	if err != nil || !reflect.DeepEqual(lines, []string{"[chromium] › tests/a.spec.ts › group › works"}) {
-		t.Fatalf("selection = %v, %v", lines, err)
+	plan, err := a.selection(adapter.Selection{NodeIDs: []string{events[2].NodeID, leaf.NodeID}})
+	if err != nil || !reflect.DeepEqual(plan.lines, []string{"[chromium] › tests/a.spec.ts › group › works"}) {
+		t.Fatalf("selection = %v, %v", plan, err)
 	}
 	if _, err := a.selection(adapter.Selection{NodeIDs: []string{"unknown"}}); err == nil {
 		t.Fatal("unknown selection should not run everything")

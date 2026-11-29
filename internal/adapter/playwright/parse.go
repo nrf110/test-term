@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/nrf110/test-term/internal/adapter"
@@ -32,6 +33,8 @@ type parser struct {
 	adapter      *Adapter
 	emit         adapter.Emit
 	discover     bool
+	selection    *selectionPlan
+	matched      map[string]bool
 	seen, active map[string]bool
 	began, ended bool
 	failed       map[string]bool
@@ -85,6 +88,17 @@ func (p *parser) handle(r report) {
 		if len(r.Path) < 3 || r.ID == "" {
 			p.err = errors.Join(p.err, errors.New("invalid Playwright test identity"))
 			return
+		}
+		if p.selection != nil {
+			if _, ok := p.selection.ids[id]; ok {
+				p.matched[id] = true
+			}
+			if p.discover {
+				if !p.selection.paths[containerID(r.Path)] {
+					p.err = errors.Join(p.err, fmt.Errorf("ambiguous Playwright selection also matches %q", r.Path))
+				}
+				return
+			}
 		}
 		parent := ""
 		for i, name := range r.Path[:len(r.Path)-1] {
@@ -154,6 +168,23 @@ func (p *parser) handle(r report) {
 	case "end":
 		p.ended, p.status = true, r.Status
 	}
+}
+
+func (p *parser) validateSelection() error {
+	if p.selection == nil {
+		return nil
+	}
+	var missing []string
+	for id, line := range p.selection.ids {
+		if !p.matched[id] {
+			missing = append(missing, fmt.Sprintf("%s (%s)", line, id))
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	sort.Strings(missing)
+	return fmt.Errorf("selected Playwright tests not found: %s", strings.Join(missing, ", "))
 }
 
 func (p *parser) ensure(id, parent, name string, kind event.Kind, loc *event.Location, path []string) {

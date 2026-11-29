@@ -30,6 +30,14 @@ jobs:
           node-version: "22"
       - name: Install Jest integration fixture
         run: npm install --no-audit --no-fund --no-package-lock --prefix internal/adapter/jest/testdata/project
+      - name: Install Playwright integration fixture
+        run: npm install --no-audit --no-fund --no-package-lock --prefix internal/adapter/playwright/testdata/project
+      - name: Install headless Chromium (Linux)
+        if: runner.os == 'Linux'
+        run: internal/adapter/playwright/testdata/project/node_modules/.bin/playwright install --with-deps chromium --only-shell
+      - name: Install headless Chromium (macOS)
+        if: runner.os == 'macOS'
+        run: internal/adapter/playwright/testdata/project/node_modules/.bin/playwright install chromium --only-shell
       - name: Set up stable Rust
         run: rustup default stable
       - name: Build
@@ -37,6 +45,8 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
+        env:
+          TT_PLAYWRIGHT_BROWSER_TEST: "1"
         run: go test -race ./...
 
   lint:
