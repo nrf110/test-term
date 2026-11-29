@@ -26,6 +26,7 @@ gradle.projectsEvaluated {
                 if (first < 0) return
                 chain = chain.drop(first)
                 def payload = [task: task.path, className: chain.first().className,
+                    projectDir: project.projectDir.absolutePath, method: descriptor.name,
                     path: chain.collect { it.displayName }, suite: suite, phase: phase]
                 if (result != null) {
                     payload.status = result.resultType.name()

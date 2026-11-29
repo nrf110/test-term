@@ -169,6 +169,7 @@ func (c mavenConfig) merged(override mavenConfig) mavenConfig {
 type mavenTarget struct {
 	Task             string
 	Project          string
+	BaseDir          string
 	Phase            string
 	ClassesDir       string
 	ReportsDir       string
@@ -247,7 +248,7 @@ func targetFor(project mavenProject, base, phase, execution string, config maven
 	if config.DisableXMLReport == "true" {
 		return mavenTarget{}, fmt.Errorf("Maven XML reports are disabled for %s %s", group, phase)
 	}
-	return mavenTarget{Task: "maven:" + group + ":" + phase + ":" + execution, Project: group, Phase: phase, ClassesDir: mavenPath(base, classes), ReportsDir: mavenPath(base, reports), ReportNameSuffix: config.ReportNameSuffix, Includes: includes, Excludes: excludes}, nil
+	return mavenTarget{Task: "maven:" + group + ":" + phase + ":" + execution, Project: group, BaseDir: base, Phase: phase, ClassesDir: mavenPath(base, classes), ReportsDir: mavenPath(base, reports), ReportNameSuffix: config.ReportNameSuffix, Includes: includes, Excludes: excludes}, nil
 }
 
 func (p mavenProject) targets(base string) ([]mavenTarget, error) {

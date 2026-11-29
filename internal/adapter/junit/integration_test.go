@@ -36,7 +36,12 @@ public class Example {
 }`,
 		"src/test/kotlin/demo/ExampleSpec.kt": `package demo
 import io.kotest.core.spec.style.FunSpec
-class ExampleSpec : FunSpec({ test("kotest works") { check(true) } })`,
+class ExampleSpec : FunSpec({
+ test("kotest works") { check(true) }
+ test("kotest fails") {
+   error("expected Kotlin failure")
+ }
+})`,
 	}
 	for name, data := range files {
 		path := filepath.Join(dir, name)
@@ -64,6 +69,7 @@ class ExampleSpec : FunSpec({ test("kotest works") { check(true) } })`,
 	for _, e := range events {
 		if e.NodeKind == event.KindTest && e.Name == "works()" {
 			javaID = e.NodeID
+			requireSource(t, e.Location, filepath.Join(dir, "src/test/java/demo/Example.java"), 5)
 		}
 		if e.Type == event.TypeNodeFinished {
 			t.Fatal("discovery ran tests")
@@ -76,23 +82,42 @@ class ExampleSpec : FunSpec({ test("kotest works") { check(true) } })`,
 	if err := a.Run(ctx, dir, adapter.Selection{}, emit); err != nil {
 		t.Fatal(err)
 	}
-	var pass, fail, kotest bool
+	var pass, fail, kotest, kotestFail bool
 	names := map[string]string{}
 	for _, e := range events {
 		if e.Type == event.TypeNodeDiscovered {
 			names[e.NodeID] = e.Name
+			if e.Name == "kotest works" {
+				requireSource(t, e.Location, filepath.Join(dir, "src/test/kotlin/demo/ExampleSpec.kt"), 4)
+				loc, ok := a.Locate(e.NodeID)
+				if !ok {
+					t.Fatal("Kotest source not cached")
+				}
+				requireSource(t, &loc, filepath.Join(dir, "src/test/kotlin/demo/ExampleSpec.kt"), 4)
+			}
 		}
 		if e.NodeID == javaID && e.Status == event.StatusPass {
 			pass = true
 		}
-		if e.Status == event.StatusFail && e.Failure != nil {
+		if names[e.NodeID] == "fails()" && e.Status == event.StatusFail && e.Failure != nil {
 			fail = true
+			if len(e.Failure.Frames) == 0 || e.Failure.Frames[0].Line != 6 || filepath.Base(e.Failure.Frames[0].File) != "Example.java" {
+				t.Fatalf("missing Java failure frame: %+v", e.Failure)
+			}
+		}
+		if names[e.NodeID] == "kotest fails" && e.Status == event.StatusFail && e.Failure != nil {
+			kotestFail = true
+			if len(e.Failure.Frames) == 0 {
+				t.Fatalf("missing Kotest failure frames: %+v", e.Failure)
+			}
+			frame := e.Failure.Frames[0]
+			requireSource(t, &event.Location{File: frame.File, Line: frame.Line}, filepath.Join(dir, "src/test/kotlin/demo/ExampleSpec.kt"), 6)
 		}
 		if names[e.NodeID] == "kotest works" && e.Status == event.StatusPass {
 			kotest = true
 		}
 	}
-	if !pass || !fail || !kotest {
-		t.Fatalf("Jupiter pass=%v fail=%v Kotest pass=%v; events=%+v", pass, fail, kotest, events)
+	if !pass || !fail || !kotest || !kotestFail {
+		t.Fatalf("Jupiter pass=%v fail=%v Kotest pass=%v fail=%v; events=%+v", pass, fail, kotest, kotestFail, events)
 	}
 }
