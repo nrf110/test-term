@@ -14,7 +14,8 @@ and AI agents over MCP all watch and drive the **same** test session.
 ## Features
 
 - **Multiple frameworks** in one view: Go (`go test`), **Vitest**, **Jest**,
-  **Playwright**, **pytest**, **Bun** (`bun test`), and **Rust** (`cargo test`).
+  **Playwright**, **pytest**, **Bun** (`bun test`), **Rust** (`cargo test`),
+  and **JUnit 5** (Gradle and Maven).
 - **Tree view** suited to hierarchical BDD/spec suites (describe/it, classes,
   parametrized cases), with live pass/fail/skip status and roll-ups.
 - **Headless engine**: run tests on a remote/sandboxed devbox and observe them
@@ -80,6 +81,7 @@ path used for remote engines.
 | **pytest** | `pytest.ini`/`conftest.py`/test files | Discovery via `--collect-only`; runs via the **`pytest-reportlog`** plugin. |
 | **Bun** | `bun test` script, `[test]` in `bunfig.toml`, or `bun:test` imports in test files | Live native inspector events; native JUnit reconciles results lost at process exit. Requires Bun 1.3.5+. Selected/rerun-failed tests run their containing files. |
 | **Rust** | `Cargo.toml` | Uses stable Cargo and libtest; discovers unit, integration, and documentation tests across workspace packages. |
+| **JUnit 5** | Gradle build scripts or `pom.xml` with JUnit Platform dependencies or configuration | Gradle 8.3+ JUnit Platform tasks; Maven Surefire and Failsafe XML reports. Supports JVM Kotest engines. |
 
 ### Jest tests
 
@@ -161,6 +163,33 @@ using stable libtest output. Testing requires native host targets; custom test
 harnesses and configured Cargo runners are not supported.
 If stable rustdoc cannot uniquely filter a documentation test, select the whole
 documentation test target instead.
+
+### JUnit Platform tests
+
+`tt` prefers the project's Gradle or Maven wrapper and does not modify build
+files.
+
+- **Gradle:** Use Gradle 8.3 or later with `useJUnitPlatform()` on your test
+  tasks. Discovery uses Gradle's test dry run and results stream from its test
+  listener.
+- **Maven:** `tt` compiles test classes without running them and discovers
+  class candidates using the effective Surefire/Failsafe configuration. Test
+  cases appear as each class completes and Maven writes its XML report. The
+  Maven `test` lifecycle runs unit tests; `verify` also runs configured Failsafe
+  integration tests. Use a JUnit Platform-capable Surefire/Failsafe version
+  (2.22.2 or later) with XML reporting enabled.
+
+Selected tests and failed-test reruns execute their containing class or spec.
+Maven class filters apply across selected reactor projects and test executions;
+ambiguous selections are rejected. Source navigation is not supported.
+
+Kotest on the JVM uses a JUnit Platform test engine. The same adapter can
+receive its test results when Gradle uses JUnit Platform or Maven uses its
+JUnit Platform provider. Maven projects need Surefire/Failsafe include patterns
+that match their spec class names, for example `**/*Spec.java`.
+If Jupiter and Kotest share a Maven project, align their JUnit Platform
+dependencies using the JUnit BOM to avoid conflicting engine versions.
+Kotest targets outside the JVM do not use this runner.
 
 ## Configuration
 
