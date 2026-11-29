@@ -46,6 +46,10 @@ func TestListedDoctestLocations(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(locs, want) {
 		t.Fatalf("listedTests = %v, %v; want %v", locs, err, want)
 	}
+	locs, err = listedTests(target{kind: "doc", packageDir: dir}, first+": test\n1 test, 0 benchmarks\n"+second+": test\n1 test, 0 benchmarks\nall doctests ran in 0.25s; merged doctests compilation took 0.20s\n")
+	if err != nil || !reflect.DeepEqual(locs, want) {
+		t.Fatalf("listed doctest groups with timing = %v, %v; want %v", locs, err, want)
+	}
 	if loc := doctestLocation(target{packageDir: dir}, "unrecognized (line 5)"); loc != (event.Location{}) {
 		t.Errorf("unrecognized doctest location = %v", loc)
 	}

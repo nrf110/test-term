@@ -15,6 +15,7 @@ import (
 
 var (
 	listSummary = regexp.MustCompile(`^([0-9]+) tests?, ([0-9]+) benchmarks?$`)
+	docTiming   = regexp.MustCompile(`^all doctests ran in [0-9]+(?:\.[0-9]+)?s; merged doctests compilation took [0-9]+(?:\.[0-9]+)?s$`)
 	docName     = regexp.MustCompile(`^(.+) - .*\(line ([0-9]+)\)$`)
 	rustChar    = regexp.MustCompile(`^'(?:[^'\\\r\n]|\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.))'`)
 )
@@ -26,6 +27,9 @@ func listedTests(t target, output string) (map[string]event.Location, error) {
 	for _, line := range strings.Split(output, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
+			continue
+		}
+		if summary && t.kind == "doc" && docTiming.MatchString(line) {
 			continue
 		}
 		if summary && t.kind != "doc" {

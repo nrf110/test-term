@@ -191,10 +191,18 @@ func executableRunnerTarget(targetDirectory, executable, host string) (string, e
 		rel, err := filepath.Rel(targetDirectory, executable)
 		if err == nil && filepath.IsLocal(rel) {
 			parts := strings.Split(rel, string(filepath.Separator))
-			// Cargo puts test executables under the profile's deps or examples
-			// directory, with a triple prefix when build.target is configured.
-			if n := len(parts); (n == 3 || n == 4) && (parts[n-2] == "deps" || parts[n-2] == "examples") {
-				if n == 4 && parts[0] != host {
+			// Cargo's old layout uses deps/examples; newer versions place
+			// executable artifacts in build/<package>/<hash>/out.
+			n := len(parts)
+			prefix := -1
+			switch {
+			case (n == 3 || n == 4) && (parts[n-2] == "deps" || parts[n-2] == "examples"):
+				prefix = n - 3
+			case (n == 6 || n == 7) && parts[n-5] == "build" && parts[n-2] == "out":
+				prefix = n - 6
+			}
+			if prefix >= 0 {
+				if prefix == 1 && parts[0] != host {
 					return "", fmt.Errorf("cargo test target %q is not the host target %q; cross-target testing is unsupported", parts[0], host)
 				}
 				return host, nil
