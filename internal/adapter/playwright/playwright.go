@@ -157,11 +157,11 @@ func (a *Adapter) selection(sel adapter.Selection) (*selectionPlan, error) {
 func testListLine(path []string) (string, error) {
 	for _, part := range path {
 		if strings.ContainsAny(part, "\r\n›>") || strings.TrimSpace(part) != part {
-			return "", fmt.Errorf("Playwright test list cannot represent %q", part)
+			return "", fmt.Errorf("test list cannot represent Playwright title %q", part)
 		}
 	}
 	if strings.ContainsAny(path[0], "[]") {
-		return "", fmt.Errorf("Playwright test list cannot represent project %q", path[0])
+		return "", fmt.Errorf("test list cannot represent Playwright project %q", path[0])
 	}
 	parts := append([]string{"[" + path[0] + "]"}, path[1:]...)
 	return strings.Join(parts, " › "), nil
@@ -185,7 +185,7 @@ func (a *Adapter) execute(ctx context.Context, dir string, plan *selectionPlan, 
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmp)
+	defer func() { _ = os.RemoveAll(tmp) }()
 	reporter := filepath.Join(tmp, "reporter.cjs")
 	source, err := reporterFS.ReadFile("reporter.cjs")
 	if err != nil {
@@ -239,9 +239,9 @@ func (a *Adapter) execute(ctx context.Context, dir string, plan *selectionPlan, 
 		return p.err
 	}
 	if !p.began || !p.ended || p.status != "passed" && (discover || len(p.failed) == 0 || p.status != "failed") {
-		return fmt.Errorf("Playwright did not complete successfully (status %q): %v\n%s\n%s", p.status, waitErr, stderr.String(), p.noise.String())
+		return fmt.Errorf("incomplete Playwright run (status %q): %v\n%s\n%s", p.status, waitErr, stderr.String(), p.noise.String())
 	}
-	if waitErr != nil && !(len(p.failed) > 0 && p.status == "failed") {
+	if waitErr != nil && (len(p.failed) == 0 || p.status != "failed") {
 		return waitErr
 	}
 	return p.validateSelection()
