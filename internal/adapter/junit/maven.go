@@ -57,7 +57,7 @@ func runMaven(ctx context.Context, dir string, args []string, emit adapter.Emit,
 					}
 				}
 				if err != nil {
-					return fmt.Errorf("Maven: %w: %s", err, strings.TrimSpace(diagnostic))
+					return fmt.Errorf("running Maven: %w: %s", err, strings.TrimSpace(diagnostic))
 				}
 				return nil
 			}
@@ -77,7 +77,7 @@ func mavenTargets(ctx context.Context, dir string, discovery bool, emit adapter.
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(temp)
+	defer func() { _ = os.RemoveAll(temp) }()
 	pom := filepath.Join(temp, "effective.xml")
 	args := []string{"org.apache.maven.plugins:maven-help-plugin:3.4.0:effective-pom", "-Doutput=" + pom}
 	if discovery {
@@ -117,7 +117,7 @@ func mavenRunArgs(targets []mavenTarget, selected map[string][]string) ([]string
 	}
 	for task := range selected {
 		if !slices.ContainsFunc(targets, func(t mavenTarget) bool { return t.Task == task }) {
-			return nil, fmt.Errorf("Maven test execution %s no longer exists", task)
+			return nil, fmt.Errorf("selected Maven test execution %s no longer exists", task)
 		}
 	}
 	if len(phases) == 0 {
@@ -134,7 +134,7 @@ func mavenRunArgs(targets []mavenTarget, selected map[string][]string) ([]string
 	for _, target := range targets {
 		for _, class := range phases[target.Phase] {
 			if !slices.Contains(selected[target.Task], class) && mavenHasClass(target, class) {
-				return nil, fmt.Errorf("Maven cannot select %s independently of %s: class filters apply to all selected reactor projects and executions", class, target.Task)
+				return nil, fmt.Errorf("cannot select %s independently of %s: Maven class filters apply to all selected reactor projects and executions", class, target.Task)
 			}
 		}
 	}
@@ -192,7 +192,7 @@ func executeMaven(ctx context.Context, dir string, selected map[string][]string,
 	for task, classes := range selected {
 		for _, class := range classes {
 			if !reports.Reported[mavenClassNode(task, class).id()] {
-				return fmt.Errorf("Maven did not report selected class %s in %s", class, task)
+				return fmt.Errorf("missing Maven report for selected class %s in %s", class, task)
 			}
 		}
 	}

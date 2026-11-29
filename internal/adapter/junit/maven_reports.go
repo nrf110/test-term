@@ -64,7 +64,7 @@ func (c mavenCase) duration() int64 {
 
 func (r mavenReport) emit(target mavenTarget, reported map[string]bool, emit adapter.Emit) error {
 	if len(r.Cases) == 0 && r.Failures+r.Errors > 0 {
-		return fmt.Errorf("Maven report %q has failures but no test cases", r.Name)
+		return fmt.Errorf("failures without test cases in Maven report %q", r.Name)
 	}
 	counts := map[string]int{}
 	for _, c := range r.Cases {
@@ -75,7 +75,7 @@ func (r mavenReport) emit(target mavenTarget, reported map[string]bool, emit ada
 		className = strings.TrimSuffix(className, " ("+target.ReportNameSuffix+")")
 		class, nested, _ := strings.Cut(className, "$")
 		if class == "" {
-			return fmt.Errorf("Maven report %q has a test without a class", r.Name)
+			return fmt.Errorf("test without a class in Maven report %q", r.Name)
 		}
 		root := mavenClassNode(target.Task, class)
 		rootID := root.id()
@@ -147,7 +147,7 @@ func snapshotMavenReports(targets []mavenTarget) (*mavenReports, error) {
 	dirs := map[string]string{}
 	for _, target := range targets {
 		if other := dirs[target.ReportsDir]; other != "" {
-			return nil, fmt.Errorf("Maven test executions %s and %s share report directory %s", other, target.Task, target.ReportsDir)
+			return nil, fmt.Errorf("shared Maven report directory %s for test executions %s and %s", target.ReportsDir, other, target.Task)
 		}
 		dirs[target.ReportsDir] = target.Task
 		files, err := mavenReportFiles(target)

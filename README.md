@@ -14,7 +14,8 @@ and AI agents over MCP all watch and drive the **same** test session.
 ## Features
 
 - **Multiple frameworks** in one view: Go (`go test`), **Vitest**, **Jest**,
-  **pytest**, **Bun** (`bun test`), **Rust** (`cargo test`), and **JUnit 5** (Gradle and Maven).
+  **Playwright**, **pytest**, **Bun** (`bun test`), **Rust** (`cargo test`),
+  and **JUnit 5** (Gradle and Maven).
 - **Tree view** suited to hierarchical BDD/spec suites (describe/it, classes,
   parametrized cases), with live pass/fail/skip status and roll-ups.
 - **Headless engine**: run tests on a remote/sandboxed devbox and observe them
@@ -76,6 +77,7 @@ path used for remote engines.
 | **Go** | `go.mod` | Uses `go test -json`; discovery via `go list` + AST. |
 | **Vitest** | vitest config or `vitest` in `package.json` | Uses the JSON reporter; files discovered by glob, test cases populate on run. |
 | **Jest** | Jest config or Jest in `package.json` | Discovery via `--listTests`; live results with a bundled reporter. |
+| **Playwright** | Playwright config or `@playwright/test` in `package.json` | Discovery via `--list`; live results with a bundled reporter, grouped by project. |
 | **pytest** | `pytest.ini`/`conftest.py`/test files | Discovery via `--collect-only`; runs via the **`pytest-reportlog`** plugin. |
 | **Bun** | `bun test` script, `[test]` in `bunfig.toml`, or `bun:test` imports in test files | Live native inspector events; native JUnit reconciles results lost at process exit. Requires Bun 1.3.5+. Selected/rerun-failed tests run their containing files. |
 | **Rust** | `Cargo.toml` | Uses stable Cargo and libtest; discovers unit, integration, and documentation tests across workspace packages. |
@@ -92,6 +94,20 @@ Jest matches flattened test names case-insensitively. Tests with identical
 titles in the same named hierarchy retain separate results, but Jest cannot
 select them individually. The adapter rejects ambiguous filtered runs,
 including names that differ only in case. Tested with Jest 30.
+
+### Playwright tests
+
+Install `@playwright/test` locally, have Node.js on your PATH, and install any
+browsers the project needs. `tt` uses your Playwright configuration and discovers
+tests without launching browsers. Projects, files, suites, and individual tests
+appear in the tree with source locations. Test output and results stream during
+execution; retries and expected failures follow Playwright's final outcomes.
+
+Selected tests and failed-test reruns use Playwright's `--test-list` option,
+which requires a recent Playwright version. `tt` rejects stale selections and
+ambiguous title paths rather than silently running the wrong tests. Playwright
+may also run project dependencies or repeated instances of the selected tests.
+Tested with Playwright 1.65.1, including headless Chromium.
 
 ### pytest requires `pytest-reportlog`
 
