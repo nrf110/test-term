@@ -181,7 +181,12 @@ files.
 
 Selected tests and failed-test reruns execute their containing class or spec.
 Maven class filters apply across selected reactor projects and test executions;
-ambiguous selections are rejected. Source navigation is not supported.
+ambiguous selections are rejected.
+
+Source navigation works for Java and Kotlin test classes, uniquely identifiable
+test methods and literal Kotest titles. When a declaration cannot be identified
+uniquely, `tt` opens the containing class instead. Failure navigation prefers
+project source locations from JVM stack traces.
 
 Kotest on the JVM uses a JUnit Platform test engine. The same adapter can
 receive its test results when Gradle uses JUnit Platform or Maven uses its

@@ -159,13 +159,16 @@ func mavenFilter(classes []string) string {
 	return strings.Join(classes, ",")
 }
 
-func executeMaven(ctx context.Context, dir string, selected map[string][]string, discovery bool, emit adapter.Emit) error {
+func executeMaven(ctx context.Context, dir string, selected map[string][]string, discovery bool, sources *sourceResolver, emit adapter.Emit) error {
 	targets, err := mavenTargets(ctx, dir, discovery, emit)
 	if err != nil {
 		return err
 	}
 	if len(targets) == 0 {
 		return fmt.Errorf("no enabled Maven Surefire or Failsafe test executions")
+	}
+	for _, target := range targets {
+		sources.scopes[target.Task] = target.BaseDir
 	}
 	if discovery {
 		for _, target := range targets {

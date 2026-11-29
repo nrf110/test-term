@@ -103,12 +103,14 @@ class KotlinSpec : FunSpec({ test("kotest works") { check(true) } })`)
 	for _, e := range events {
 		if e.Name == "demo.ExampleSpec" {
 			spec = e.NodeID
+			requireSource(t, e.Location, filepath.Join(module, "src/test/java/demo/ExampleSpec.java"), 4)
 		}
 		if e.Name == "demo.ExampleIT" {
 			integration = e.NodeID
 		}
 		if e.Name == "demo.KotlinSpec" {
 			kotest = e.NodeID
+			requireSource(t, e.Location, filepath.Join(module, "src/test/kotlin/demo/KotlinSpec.kt"), 3)
 		}
 		if e.Type == event.TypeNodeFinished {
 			t.Fatal("discovery emitted result")
@@ -130,6 +132,12 @@ class KotlinSpec : FunSpec({ test("kotest works") { check(true) } })`)
 	for _, e := range events {
 		if e.Type == event.TypeNodeDiscovered {
 			parents[e.NodeID] = e.ParentID
+			if e.ParentID == spec && e.Name == "passes" {
+				requireSource(t, e.Location, filepath.Join(module, "src/test/java/demo/ExampleSpec.java"), 5)
+			}
+			if e.ParentID == kotest {
+				requireSource(t, e.Location, filepath.Join(module, "src/test/kotlin/demo/KotlinSpec.kt"), 3)
+			}
 		}
 		if e.Status == event.StatusPass && parents[e.NodeID] == spec {
 			pass = true
@@ -137,6 +145,11 @@ class KotlinSpec : FunSpec({ test("kotest works") { check(true) } })`)
 		if e.Status == event.StatusFail && parents[e.NodeID] == spec && e.Failure != nil {
 			fail = true
 			failedID = e.NodeID
+			if len(e.Failure.Frames) == 0 {
+				t.Fatalf("missing Maven failure frames: %+v", e.Failure)
+			}
+			frame := e.Failure.Frames[0]
+			requireSource(t, &event.Location{File: frame.File, Line: frame.Line}, filepath.Join(module, "src/test/java/demo/ExampleSpec.java"), 6)
 		}
 		if e.Status == event.StatusPass && parents[e.NodeID] == integration {
 			it = true

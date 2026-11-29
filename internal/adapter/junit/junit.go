@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/nrf110/test-term/internal/adapter"
 	"github.com/nrf110/test-term/internal/event"
@@ -23,11 +24,19 @@ var initScript []byte
 
 const prefix = "junit:"
 
-type Adapter struct{}
+type Adapter struct {
+	mu   sync.Mutex
+	locs map[string]event.Location
+}
 
-func New() *Adapter                                   { return &Adapter{} }
-func (*Adapter) Name() string                         { return "junit" }
-func (*Adapter) Locate(string) (event.Location, bool) { return event.Location{}, false }
+func New() *Adapter           { return &Adapter{locs: map[string]event.Location{}} }
+func (*Adapter) Name() string { return "junit" }
+func (a *Adapter) Locate(id string) (event.Location, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	loc, ok := a.locs[id]
+	return loc, ok
+}
 
 func exists(dir, name string) bool { _, err := os.Stat(filepath.Join(dir, name)); return err == nil }
 
@@ -114,11 +123,13 @@ func selection(ids []string) (map[string][]string, error) {
 
 type message struct {
 	node
-	Suite    bool   `json:"suite"`
-	Phase    string `json:"phase"`
-	Status   string `json:"status"`
-	Duration int64  `json:"duration"`
-	Failure  string `json:"failure"`
+	ProjectDir string `json:"projectDir"`
+	Method     string `json:"method"`
+	Suite      bool   `json:"suite"`
+	Phase      string `json:"phase"`
+	Status     string `json:"status"`
+	Duration   int64  `json:"duration"`
+	Failure    string `json:"failure"`
 }
 
 func (m message) emit(discovery bool, emit adapter.Emit) bool {
@@ -170,13 +181,15 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 	return err
 }
 
-func (*Adapter) execute(ctx context.Context, dir string, ids []string, discovery bool, emit adapter.Emit) error {
+func (a *Adapter) execute(ctx context.Context, dir string, ids []string, discovery bool, emit adapter.Emit) error {
 	tasks, err := selection(ids)
 	if err != nil {
 		return err
 	}
+	sources := newSourceResolver(dir, a)
+	emit = sources.emit(emit)
 	if exists(dir, "pom.xml") && hasMavenPlatform(dir) {
-		return executeMaven(ctx, dir, tasks, discovery, emit)
+		return executeMaven(ctx, dir, tasks, discovery, sources, emit)
 	}
 	data, err := json.Marshal(tasks)
 	if err != nil {
@@ -217,6 +230,12 @@ func (*Adapter) execute(ctx context.Context, dir string, ids []string, discovery
 			if err := json.Unmarshal([]byte(payload), &m); err != nil || len(m.Path) == 0 || m.Task == "" || m.ClassName == "" {
 				diagnostic = "invalid JUnit event: " + line
 				continue
+			}
+			if m.ProjectDir != "" {
+				sources.scopes[m.Task] = m.ProjectDir
+			}
+			if m.Method != "" && m.Phase == "start" {
+				sources.methods[m.id()] = m.Method
 			}
 			failed = m.emit(discovery, emit) || failed
 		} else {
