@@ -109,6 +109,8 @@ func TestProjectIsolationPreservesConfig(t *testing.T) {
 		GlobalConfig: map[string]json.RawMessage{
 			"rootDir":     mustJestJSON(t, root),
 			"testTimeout": json.RawMessage(`1234`),
+			"filter":      mustJestJSON(t, filepath.Join(root, "filter.cjs")),
+			"skipFilter":  json.RawMessage(`true`),
 			"projects":    mustJestJSON(t, []any{map[string]any{"displayName": "named"}, map[string]any{"testMatch": []string{"**/b.test.js"}, "transform": map[string]any{"^.+\\.ts$": "ts-jest"}}, root}),
 		},
 	}
@@ -130,11 +132,13 @@ func TestProjectIsolationPreservesConfig(t *testing.T) {
 		var wrapper struct {
 			Projects    []json.RawMessage `json:"projects"`
 			TestTimeout int               `json:"testTimeout"`
+			Filter      string            `json:"filter"`
+			SkipFilter  bool              `json:"skipFilter"`
 		}
 		if err := json.Unmarshal([]byte(p.Args[1]), &wrapper); err != nil {
 			t.Fatal(err)
 		}
-		if len(wrapper.Projects) != 1 || wrapper.TestTimeout != 1234 {
+		if len(wrapper.Projects) != 1 || wrapper.TestTimeout != 1234 || wrapper.Filter != filepath.Join(root, "filter.cjs") || !wrapper.SkipFilter {
 			t.Fatalf("wrapper did not preserve settings or isolate project: %+v", wrapper)
 		}
 		return wrapper.Projects
@@ -153,6 +157,27 @@ func TestProjectIsolationPreservesConfig(t *testing.T) {
 	var path string
 	if err := json.Unmarshal(decode(projects[2])[0], &path); err != nil || path != filepath.Join(root, "jest.config.cjs") {
 		t.Fatalf("cwd project config = %q, %v", path, err)
+	}
+}
+
+func TestMaterializeJestConfig(t *testing.T) {
+	const wrapper = `{"rootDir":"/project","projects":["/project/child"]}`
+	args := []string{"--listTests", "--config", wrapper}
+	actual, cleanup, err := materializeJestConfig(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if args[2] != wrapper || actual[0] != args[0] || actual[1] != args[1] || actual[2] == wrapper {
+		t.Fatalf("materialized args = %v, original args = %v", actual, args)
+	}
+	data, err := os.ReadFile(actual[2])
+	if err != nil || string(data) != wrapper {
+		t.Fatalf("materialized config = %q, %v", data, err)
+	}
+	cleanup()
+	if _, err := os.Stat(actual[2]); !os.IsNotExist(err) {
+		t.Fatalf("config still exists after cleanup: %v", err)
 	}
 }
 
@@ -175,9 +200,9 @@ func TestDiscoverUsesProjectTestListings(t *testing.T) {
 	}})
 	bin := filepath.Join("node_modules", ".bin", "jest")
 	script := "#!/bin/sh\ncase \"$*\" in\n" +
-		"  *--showConfig*) printf '%s\\n' '" + string(config) + "';;\n" +
-		"  *'--selectProjects alpha'*) printf '%s\\n' '" + string(mustJestJSON(t, []string{shared, onlyA, shared})) + "';;\n" +
-		"  *'--selectProjects beta'*) printf '%s\\n' '" + string(mustJestJSON(t, []string{shared})) + "';;\n" +
+		"  *--showConfig*) printf '%s\\n' 'config log {\"configs\":[]}' '" + string(config) + "';;\n" +
+		"  *'--selectProjects alpha'*) printf '%s' 'filter log [\"unrelated\"]' '" + string(mustJestJSON(t, []string{shared, onlyA, shared})) + "';;\n" +
+		"  *'--selectProjects beta'*) printf '%s\\n' 'config log' '" + string(mustJestJSON(t, []string{shared})) + "';;\n" +
 		"  *) echo 'unexpected invocation' >&2; exit 1;;\nesac\n"
 	writeJestTestFile(t, root, bin, script)
 	if err := os.Chmod(filepath.Join(root, bin), 0755); err != nil {

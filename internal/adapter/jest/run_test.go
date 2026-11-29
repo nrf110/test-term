@@ -99,7 +99,7 @@ func TestRunParserLiveResultsAndFailure(t *testing.T) {
 	if n := s.Get(id); n == nil || n.Status != event.StatusFail || n.DurationMs != 42 || n.Failure == nil || n.Failure.Diff == "" || len(n.Failure.Frames) != 1 || n.Failure.Frames[0].File != file || n.Failure.Frames[0].Line != 9 {
 		t.Fatalf("live failed result = %+v", n)
 	}
-	if loc, ok := a.Locate(id); !ok || loc.File != file || loc.Line != 8 || loc.Col != 4 {
+	if loc, ok := a.Locate(id); !ok || loc.File != file || loc.Line != 8 || loc.Col != 3 {
 		t.Errorf("Locate(%s) = %v, %v", id, loc, ok)
 	}
 	send(report{Type: "fileResult", File: file, Assertions: []assertion{caseA, {Title: "todo", Status: "todo"}, {Title: "skipped", Status: "pending"}}})
@@ -132,6 +132,13 @@ func TestRunParserFilteredPreservesUnselectedResults(t *testing.T) {
 	var events []event.Event
 	p := newRunParser(New(), run, func(e event.Event) { events = append(events, e) })
 	p.handle(report{Type: "fileStart", File: file})
+	p.handle(report{Type: "caseStart", File: file, Assertion: assertion{Title: title}})
+	p.handle(report{Type: "caseResult", File: file, Assertion: assertion{Title: title, Status: "passed"}})
+	for _, e := range events {
+		if e.NodeID == selected && e.Type == event.TypeNodeFinished {
+			t.Errorf("filtered case finished before file enumeration: %+v", e)
+		}
+	}
 	p.handle(report{Type: "fileResult", File: file, Assertions: []assertion{{Title: title, Status: "passed"}, {Title: "case suffix", Status: "pending"}}})
 	p.handle(report{Type: "runComplete"})
 	if err := p.finish(nil); err != nil {
@@ -197,5 +204,121 @@ func TestRunParserDiagnosticAndCancellation(t *testing.T) {
 	}
 	if n := s.Get(diagnostic); n.Status != event.StatusSkip || n.Failure != nil {
 		t.Errorf("old file diagnostic was not cleared: %+v", n)
+	}
+}
+
+func TestRunParserDuplicateOccurrences(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "duplicates.test.js")
+	a := New()
+	s := engine.New()
+	run := invocation{project: project{ID: "p"}, file: file}
+	first := assertion{Title: "same", Ancestors: []string{"suite"}, Status: "pending", Location: &struct{ Line, Column int }{2, 5}}
+	second := assertion{Title: "same", Ancestors: []string{"suite"}, Status: "failed", Location: &struct{ Line, Column int }{3, 5}, Messages: []string{"failure"}}
+	third := assertion{Title: "same", Ancestors: []string{"suite"}, Status: "passed", Location: &struct{ Line, Column int }{4, 5}}
+	ids := []string{
+		testNodeID("p", file, first.Ancestors, first.Title),
+		testOccurrenceNodeID("p", file, second.Ancestors, second.Title, 1),
+		testOccurrenceNodeID("p", file, third.Ancestors, third.Title, 2),
+	}
+	checkResults := func() {
+		t.Helper()
+		for i, want := range []event.Status{event.StatusSkip, event.StatusFail, event.StatusPass} {
+			if n := s.Get(ids[i]); n == nil || n.Status != want {
+				t.Errorf("occurrence %d = %+v, want %s", i, n, want)
+			}
+			if loc, ok := a.Locate(ids[i]); !ok || loc.Line != i+2 || loc.Col != 5 {
+				t.Errorf("occurrence %d location = %+v, %v", i, loc, ok)
+			}
+		}
+	}
+	p := newRunParser(a, run, s.Apply)
+	p.handle(report{Type: "caseStart", File: file, Assertion: second})
+	p.handle(report{Type: "caseResult", File: file, Assertion: second})
+	p.handle(report{Type: "caseStart", File: file, Assertion: third})
+	p.handle(report{Type: "caseResult", File: file, Assertion: third})
+	p.handle(report{Type: "fileResult", File: file, Assertions: []assertion{third, first, second}})
+	p.handle(report{Type: "runComplete", Failed: true})
+	if err := p.finish(&exec.ExitError{}); err != nil {
+		t.Fatal(err)
+	}
+	checkResults()
+
+	p = newRunParser(a, run, s.Apply)
+	p.handle(report{Type: "fileResult", File: file, Assertions: []assertion{first, second, third}})
+	p.handle(report{Type: "runComplete", Failed: true})
+	if err := p.finish(&exec.ExitError{}); err != nil {
+		t.Fatal(err)
+	}
+	checkResults()
+
+	selected, _ := splitNodeID(ids[1])
+	run.selectors = []nodeID{selected}
+	var events []event.Event
+	p = newRunParser(a, run, func(e event.Event) { events = append(events, e) })
+	p.handle(report{Type: "caseResult", File: file, Assertion: second})
+	p.handle(report{Type: "fileResult", File: file, Assertions: []assertion{first, second, third}})
+	p.handle(report{Type: "runComplete", Failed: true})
+	if err := p.finish(&exec.ExitError{}); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Errorf("duplicate rerun error = %v", err)
+	}
+	for _, e := range events {
+		if e.Type == event.TypeNodeFinished {
+			t.Errorf("ambiguous selection emitted a result: %+v", e)
+		}
+	}
+
+	for _, index := range []int{0, 2} {
+		id, _ := splitNodeID(ids[index])
+		run.selectors = append(run.selectors, id)
+	}
+	p = newRunParser(a, run, s.Apply)
+	p.handle(report{Type: "fileResult", File: file, Assertions: []assertion{first, second, third}})
+	p.handle(report{Type: "runComplete", Failed: true})
+	if err := p.finish(&exec.ExitError{}); err != nil {
+		t.Errorf("selection of all duplicates rejected: %v", err)
+	}
+	checkResults()
+}
+
+func TestRunParserUnmatchedSelectionWithFailure(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "test.js")
+	failure, _ := splitNodeID(testNodeID("p", file, nil, "fails"))
+	missing, _ := splitNodeID(testNodeID("p", file, nil, "removed"))
+	run := invocation{project: project{ID: "p"}, file: file, selectors: []nodeID{failure, missing}}
+	failedAssertion := assertion{Title: "fails", Status: "failed"}
+	tests := []struct {
+		name       string
+		assertions []assertion
+		messages   []string
+		want       string
+	}{
+		{name: "failed assertion", assertions: []assertion{failedAssertion}, want: "did not find selected"},
+		{name: "file error after enumeration", assertions: []assertion{failedAssertion}, messages: []string{"late error"}, want: "did not find selected"},
+		{name: "file cannot load", messages: []string{"load error"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newRunParser(New(), run, func(event.Event) {})
+			p.handle(report{Type: "fileResult", File: file, Assertions: tt.assertions, Messages: tt.messages})
+			p.handle(report{Type: "runComplete", Failed: true})
+			err := p.finish(&exec.ExitError{})
+			if (tt.want == "" && err != nil) || (tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want))) {
+				t.Errorf("finish = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunParserIndependentSnapshotFailure(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "test.js")
+	s := engine.New()
+	p := newRunParser(New(), invocation{project: project{ID: "p"}, file: file}, s.Apply)
+	p.handle(report{Type: "fileResult", File: file, Assertions: []assertion{{Title: "fails", Status: "failed"}}})
+	p.handle(report{Type: "runComplete", Failed: true, SnapshotError: "Jest reported 1 obsolete snapshot(s)"})
+	if err := p.finish(&exec.ExitError{}); err == nil || !strings.Contains(err.Error(), "obsolete snapshot") {
+		t.Errorf("snapshot error alongside failed test = %v", err)
+	}
+	if n := s.Get(testNodeID("p", file, nil, "fails")); n == nil || n.Status != event.StatusFail {
+		t.Errorf("assertion failure = %+v", n)
 	}
 }

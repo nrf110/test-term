@@ -87,10 +87,10 @@ reporter package is required. `tt` uses Jest's project configuration and lists
 test files without running them. Suites and tests populate during execution,
 with failure details and source locations where Jest provides them.
 Selected tests and failed-test reruns use Jest's file and test-name filters.
-Jest matches flattened test names case-insensitively, so names that differ only
-in case or have identical full names cannot be selected individually.
-The adapter reports ambiguous filtered runs rather than attributing extra
-results to the selected test. Tested with Jest 30.
+Jest matches flattened test names case-insensitively. Tests with identical
+titles in the same named hierarchy retain separate results, but Jest cannot
+select them individually. The adapter rejects ambiguous filtered runs,
+including names that differ only in case. Tested with Jest 30.
 
 ### pytest requires `pytest-reportlog`
 

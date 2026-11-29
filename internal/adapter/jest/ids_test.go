@@ -21,6 +21,7 @@ func TestJestIDsRoundTrip(t *testing.T) {
 		{fileNodeID(p, f), nodeID{Project: p, File: f, Kind: event.KindFile}},
 		{suiteNodeID(p, f, suites), nodeID{Project: p, File: f, Kind: event.KindSuite, Suites: suites}},
 		{testNodeID(p, f, suites, title), nodeID{Project: p, File: f, Kind: event.KindTest, Suites: suites, Test: title}},
+		{testOccurrenceNodeID(p, f, suites, title, 2), nodeID{Project: p, File: f, Kind: event.KindTest, Suites: suites, Test: title, Occurrence: 2}},
 		{testNodeID(p, f, nil, ""), nodeID{Project: p, File: f, Kind: event.KindTest}},
 	}
 	for _, tt := range tests {
@@ -39,6 +40,7 @@ func TestJestIDsKeepHierarchyAndProjectsDistinct(t *testing.T) {
 		suiteNodeID("project-a", file, []string{"a::b"}),
 		suiteNodeID("project-a", file, []string{"a", "b"}),
 		testNodeID("project-a", file, []string{"a"}, "b"),
+		testOccurrenceNodeID("project-a", file, []string{"a"}, "b", 1),
 		testNodeID("project-a", file, nil, "a::b"),
 		testNodeID("project-a", file, []string{"a::b"}, ""),
 	}
@@ -57,6 +59,9 @@ func TestSplitJestIDRejectsMalformedIDs(t *testing.T) {
 		encodeNodeID(nodeID{Kind: event.KindFile}),
 		encodeNodeID(nodeID{Project: "p", Kind: event.KindTest}),
 		encodeNodeID(nodeID{Project: "p", Kind: event.KindSuite, Suites: []string{"s"}}),
+		encodeNodeID(nodeID{Project: "p", File: "test.js", Kind: event.KindFile, Occurrence: 1}),
+		encodeNodeID(nodeID{Project: "p", File: "test.js", Kind: event.KindSuite, Suites: []string{"s"}, Occurrence: 1}),
+		encodeNodeID(nodeID{Project: "p", File: "test.js", Kind: event.KindTest, Occurrence: -1}),
 	} {
 		if _, ok := splitNodeID(id); ok {
 			t.Errorf("accepted malformed ID %q", id)

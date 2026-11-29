@@ -2,6 +2,7 @@
 package jest
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -156,7 +157,7 @@ func resolveProjects(ctx context.Context, dir string) ([]project, error) {
 		return nil, err
 	}
 	var config showConfig
-	if err := json.Unmarshal(out, &config); err != nil {
+	if err := decodeJestJSON(out, '{', &config); err != nil {
 		return nil, fmt.Errorf("decode Jest --showConfig: %w", err)
 	}
 	return config.projects(dir)
@@ -306,7 +307,7 @@ func (c showConfig) isolateProject(dir string, p project, entry json.RawMessage)
 		"bail", "collectCoverage", "collectCoverageFrom", "coverageDirectory", "coverageProvider", "coverageReporters", "coverageThreshold",
 		"detectLeaks", "detectOpenHandles", "errorOnDeprecated", "expand", "filter", "forceExit", "globalSetup", "globalTeardown", "logHeapUsage",
 		"maxConcurrency", "maxWorkers", "noStackTrace", "notify", "notifyMode", "openHandlesTimeout", "randomize", "reporters", "rootDir",
-		"snapshotFormat", "testFailureExitCode", "testResultsProcessor", "testSequencer", "testTimeout", "verbose", "waitForUnhandledRejections",
+		"skipFilter", "snapshotFormat", "testFailureExitCode", "testResultsProcessor", "testSequencer", "testTimeout", "verbose", "waitForUnhandledRejections",
 		"watchman", "workerIdleMemoryLimit", "workerThreads",
 	} {
 		if value := c.GlobalConfig[key]; len(value) != 0 && string(value) != "null" {
@@ -321,8 +322,62 @@ func (c showConfig) isolateProject(dir string, p project, entry json.RawMessage)
 	return string(data), err
 }
 
+// Jest reuses a JSON --config argument even for file-backed child projects.
+// Passing the wrapper as a config file instead lets Jest load each child.
+func materializeJestConfig(args []string) ([]string, func(), error) {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] != "--config" || !strings.HasPrefix(args[i+1], "{") {
+			continue
+		}
+		file, err := os.CreateTemp("", "test-term-jest-config-*.json")
+		if err != nil {
+			return nil, nil, err
+		}
+		cleanup := func() { _ = os.Remove(file.Name()) }
+		_, writeErr := file.WriteString(args[i+1])
+		closeErr := file.Close()
+		if writeErr != nil {
+			cleanup()
+			return nil, nil, writeErr
+		}
+		if closeErr != nil {
+			cleanup()
+			return nil, nil, closeErr
+		}
+		actual := append([]string(nil), args...)
+		actual[i+1] = file.Name()
+		return actual, cleanup, nil
+	}
+	return args, func() {}, nil
+}
+
+// Jest's config modules may write to stdout before Jest prints its JSON.
+// Decode the complete final document, including when a log has no newline.
+func decodeJestJSON(out []byte, start byte, target any) error {
+	err := json.Unmarshal(out, target)
+	if err == nil {
+		return nil
+	}
+	for candidate := bytes.TrimSpace(out); ; {
+		i := bytes.IndexByte(candidate, start)
+		if i < 0 {
+			return err
+		}
+		candidate = candidate[i:]
+		if json.Valid(candidate) {
+			return json.Unmarshal(candidate, target)
+		}
+		candidate = candidate[1:]
+	}
+}
+
 func jestOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := jestCommand(ctx, dir, args...)
+	actual, cleanup, err := materializeJestConfig(args)
+	if err != nil {
+		return nil, fmt.Errorf("materialize Jest config: %w", err)
+	}
+	defer cleanup()
+	cmd := jestCommand(ctx, dir, actual...)
 	out, err := cmd.Output()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -348,7 +403,7 @@ func (a *Adapter) Discover(ctx context.Context, dir string, emit adapter.Emit) e
 			return fmt.Errorf("list Jest project %q: %w", p.Name, err)
 		}
 		var files []string
-		if err := json.Unmarshal(out, &files); err != nil {
+		if err := decodeJestJSON(out, '[', &files); err != nil {
 			return fmt.Errorf("decode Jest --listTests for %q: %w", p.Name, err)
 		}
 		sort.Strings(files)

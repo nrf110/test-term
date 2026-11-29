@@ -42,9 +42,24 @@ module.exports = class TestTermReporter {
     });
   }
   onRunComplete(_contexts, result) {
+    const snapshot = result.snapshot;
+    const errors = [];
+    if (snapshot.failure) {
+      if (snapshot.unchecked) {
+        errors.push(`Jest reported ${snapshot.unchecked} obsolete snapshot(s)`);
+        for (const {filePath, keys} of snapshot.uncheckedKeysByFile || []) {
+          errors.push(`${filePath}: ${keys.join(', ')}`);
+        }
+      }
+      if (snapshot.filesRemoved) {
+        errors.push(`Jest reported ${snapshot.filesRemoved} obsolete snapshot file(s)`);
+        errors.push(...(snapshot.filesRemovedList || []));
+      }
+    }
     send('runComplete', {
       failed: result.numFailedTests > 0 || result.numFailedTestSuites > 0 || result.snapshot.failure,
       interrupted: result.wasInterrupted,
+      snapshotError: errors.join('\n'),
     });
   }
 };

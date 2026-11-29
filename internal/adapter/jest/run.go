@@ -2,6 +2,7 @@ package jest
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -139,12 +140,18 @@ func (a *Adapter) Run(ctx context.Context, dir string, sel adapter.Selection, em
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		args, cleanup, err := materializeJestConfig(run.args(reporter))
+		if err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("run Jest project %s: %w", run.project.Name, err))
+			continue
+		}
 		p := newRunParser(a, run, emit)
-		cmd := jestCommand(ctx, dir, run.args(reporter)...)
 		stdout := newLineWriter(p.line)
+		cmd := jestCommand(ctx, dir, args...)
 		var stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = stdout, &stderr
 		waitErr := cmd.Run()
+		cleanup()
 		stdout.flush()
 		p.clearStarted()
 		if stderr.Len() > 0 {
@@ -213,40 +220,44 @@ func (w *lineWriter) flush() {
 }
 
 type assertion struct {
-	Title     string                      `json:"title"`
-	Ancestors []string                    `json:"ancestors"`
-	Location  *struct{ Line, Column int } `json:"location"`
-	Status    string                      `json:"status"`
-	Duration  int64                       `json:"duration"`
-	Messages  []string                    `json:"messages"`
+	Title      string                      `json:"title"`
+	Ancestors  []string                    `json:"ancestors"`
+	Location   *struct{ Line, Column int } `json:"location"`
+	Status     string                      `json:"status"`
+	Duration   int64                       `json:"duration"`
+	Messages   []string                    `json:"messages"`
+	Occurrence int                         `json:"-"`
 }
 
 type report struct {
-	Type        string                           `json:"type"`
-	File        string                           `json:"file"`
-	Assertion   assertion                        `json:"assertion"`
-	Assertions  []assertion                      `json:"assertions"`
-	Messages    []string                         `json:"messages"`
-	Console     []struct{ Type, Message string } `json:"console"`
-	Duration    int64                            `json:"duration"`
-	Failed      bool                             `json:"failed"`
-	Interrupted bool                             `json:"interrupted"`
+	Type          string                           `json:"type"`
+	File          string                           `json:"file"`
+	Assertion     assertion                        `json:"assertion"`
+	Assertions    []assertion                      `json:"assertions"`
+	Messages      []string                         `json:"messages"`
+	Console       []struct{ Type, Message string } `json:"console"`
+	Duration      int64                            `json:"duration"`
+	Failed        bool                             `json:"failed"`
+	Interrupted   bool                             `json:"interrupted"`
+	SnapshotError string                           `json:"snapshotError"`
 }
 
 type runParser struct {
-	a            *Adapter
-	run          invocation
-	emit         adapter.Emit
-	seen         map[string]bool
-	active       map[string]bool
-	results      map[string]assertion
-	failures     map[string]bool
-	matched      []bool
-	fileFinished bool
-	complete     bool
-	failed       bool
-	interrupted  bool
-	err          error
+	a                 *Adapter
+	run               invocation
+	emit              adapter.Emit
+	seen              map[string]bool
+	active            map[string]bool
+	results           map[string]assertion
+	failures          map[string]bool
+	matched           []bool
+	fileFinished      bool
+	enumerationFailed bool
+	complete          bool
+	failed            bool
+	snapshotFailed    bool
+	interrupted       bool
+	err               error
 }
 
 func newRunParser(a *Adapter, run invocation, emit adapter.Emit) *runParser {
@@ -276,6 +287,10 @@ func (p *runParser) handle(r report) {
 		p.ensureProject()
 	case "runComplete":
 		p.complete, p.failed, p.interrupted = true, r.Failed, r.Interrupted
+		if r.SnapshotError != "" {
+			p.snapshotFailed = true
+			p.err = errors.Join(p.err, errors.New(r.SnapshotError))
+		}
 	case "fileStart", "caseStart", "caseResult", "fileResult":
 		if !filepath.IsAbs(r.File) || (p.run.file != "" && r.File != p.run.file) {
 			p.err = errors.Join(p.err, fmt.Errorf("jest reported unexpected test file %q", r.File))
@@ -289,29 +304,23 @@ func (p *runParser) handle(r report) {
 			}
 			p.emit(event.NodeStarted(fileID))
 		case "caseStart":
-			if p.selected(r.Assertion) {
-				id := p.ensureTest(r.File, r.Assertion)
-				delete(p.results, id)
+			id := p.assertionID(r.File, r.Assertion)
+			if _, finished := p.results[id]; p.selected(r.Assertion, false) && !p.active[id] && !finished && !p.knownDuplicate(r.File, r.Assertion) {
+				p.ensureTest(r.File, r.Assertion)
 				p.active[id] = true
 				p.emit(event.NodeStarted(id))
-			} else {
-				p.ambiguous(r.File, r.Assertion)
 			}
 		case "caseResult":
-			p.finishCase(r.File, r.Assertion)
+			// Jest's live records lack a duplicate occurrence index. Publish the
+			// first provisional result, then reconcile against the full file.
+			// For filtered runs, wait until the full file proves the selection.
+			if _, finished := p.results[p.assertionID(r.File, r.Assertion)]; len(p.run.selectors) == 0 && !finished && !p.knownDuplicate(r.File, r.Assertion) {
+				p.finishCase(r.File, r.Assertion)
+			}
 		case "fileResult":
 			p.fileFinished = true
-			counts := make(map[string]int)
-			for _, a := range r.Assertions {
-				if p.selected(a) {
-					id := testNodeID(p.run.project.ID, r.File, a.Ancestors, a.Title)
-					counts[id]++
-					if counts[id] > 1 && len(p.run.selectors) != 0 {
-						p.ambiguous(r.File, a)
-					}
-				}
-				p.finishCase(r.File, a)
-			}
+			p.enumerationFailed = len(r.Messages) != 0 && len(r.Assertions) == 0
+			p.finishFileCases(r.File, r.Assertions)
 			for _, entry := range r.Console {
 				stream := event.StreamStdout
 				if entry.Type == "error" || entry.Type == "warn" {
@@ -330,26 +339,116 @@ func (p *runParser) handle(r report) {
 	}
 }
 
-func (p *runParser) selected(a assertion) bool {
+func (p *runParser) assertionID(file string, a assertion) string {
+	return testOccurrenceNodeID(p.run.project.ID, file, a.Ancestors, a.Title, a.Occurrence)
+}
+
+func (p *runParser) knownDuplicate(file string, a assertion) bool {
+	id := testOccurrenceNodeID(p.run.project.ID, file, a.Ancestors, a.Title, 1)
+	p.a.mu.Lock()
+	_, known := p.a.locs[id]
+	p.a.mu.Unlock()
+	return known
+}
+
+func (p *runParser) finishFileCases(file string, assertions []assertion) {
+	// Final results include skipped tests and retries only once. Order equal
+	// names by source position, even if Jest ran them in a different order.
+	type group struct {
+		first   int
+		indexes []int
+	}
+	groups := make(map[string]group, len(assertions))
+	for i, a := range assertions {
+		id := testNodeID(p.run.project.ID, file, a.Ancestors, a.Title)
+		g, exists := groups[id]
+		if !exists {
+			g.first = i
+		} else {
+			if len(g.indexes) == 0 {
+				g.indexes = append(g.indexes, g.first)
+			}
+			g.indexes = append(g.indexes, i)
+		}
+		groups[id] = g
+	}
+	for _, g := range groups {
+		slices.SortStableFunc(g.indexes, func(i, j int) int {
+			a, b := assertions[i].Location, assertions[j].Location
+			if a == nil || b == nil {
+				switch {
+				case a == nil && b == nil:
+					return 0
+				case a == nil:
+					return 1
+				default:
+					return -1
+				}
+			}
+			if order := cmp.Compare(a.Line, b.Line); order != 0 {
+				return order
+			}
+			return cmp.Compare(a.Column, b.Column)
+		})
+		for occurrence, index := range g.indexes {
+			assertions[index].Occurrence = occurrence
+		}
+	}
+	ambiguous := false
+	for _, a := range assertions {
+		if p.selected(a, true) {
+			continue
+		}
+		// An unselected duplicate is ambiguous even when skipped. For other
+		// names, Jest reports tests skipped by the selection as pending.
+		if !skippedAssertion(a.Status) || slices.ContainsFunc(p.run.selectors, func(id nodeID) bool { return matchesName(a, id) }) {
+			p.ambiguous(file, a)
+			ambiguous = true
+		}
+	}
+	if !ambiguous {
+		for _, a := range assertions {
+			if p.selected(a, false) {
+				p.finishCase(file, a)
+			}
+		}
+	}
+}
+
+func matchesName(a assertion, id nodeID) bool {
+	if len(a.Ancestors) < len(id.Suites) || !slices.Equal(a.Ancestors[:len(id.Suites)], id.Suites) {
+		return false
+	}
+	return id.Kind != event.KindTest || (len(a.Ancestors) == len(id.Suites) && a.Title == id.Test)
+}
+
+func (p *runParser) selected(a assertion, recordMatch bool) bool {
 	if len(p.run.selectors) == 0 {
 		return true
 	}
 	selected := false
 	for i, id := range p.run.selectors {
-		match := len(a.Ancestors) >= len(id.Suites) && slices.Equal(a.Ancestors[:len(id.Suites)], id.Suites)
-		if id.Kind == event.KindTest {
-			match = match && len(a.Ancestors) == len(id.Suites) && a.Title == id.Test
-		}
-		if match {
-			p.matched[i] = true
+		if matchesName(a, id) && (id.Kind != event.KindTest || a.Occurrence == id.Occurrence) {
+			if recordMatch {
+				p.matched[i] = true
+			}
 			selected = true
 		}
 	}
 	return selected
 }
 
+func skippedAssertion(status string) bool {
+	switch status {
+	case "pending", "skipped", "todo", "disabled":
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *runParser) ambiguous(file string, a assertion) {
-	p.err = errors.Join(p.err, fmt.Errorf("jest name filter is ambiguous in %s (%q); Jest matches flattened names case-insensitively", file, strings.Join(append(slices.Clone(a.Ancestors), a.Title), " ")))
+	p.err = errors.Join(p.err, fmt.Errorf("jest name filter is ambiguous in %s (%q); Jest matches flattened names case-insensitively and cannot distinguish duplicate names", file, strings.Join(append(slices.Clone(a.Ancestors), a.Title), " ")))
 }
 
 func (p *runParser) ensure(id, parent, name string, kind event.Kind, loc *event.Location) {
@@ -389,10 +488,10 @@ func (p *runParser) ensureTest(file string, a assertion) string {
 		p.ensure(id, parent, title, event.KindSuite, &event.Location{File: file})
 		parent = id
 	}
-	id := testNodeID(project, file, a.Ancestors, a.Title)
+	id := p.assertionID(file, a)
 	var loc *event.Location
 	if a.Location != nil {
-		loc = &event.Location{File: file, Line: a.Location.Line, Col: a.Location.Column + 1}
+		loc = &event.Location{File: file, Line: a.Location.Line, Col: a.Location.Column}
 	} else if old, ok := p.a.Locate(id); ok {
 		loc = &old
 	}
@@ -411,12 +510,6 @@ func (p *runParser) finishCase(file string, a assertion) {
 		status = event.StatusSkip
 	default:
 		p.err = errors.Join(p.err, fmt.Errorf("unknown Jest assertion status %q", a.Status))
-		return
-	}
-	if !p.selected(a) {
-		if status != event.StatusSkip {
-			p.ambiguous(file, a)
-		}
 		return
 	}
 	id := p.ensureTest(file, a)
@@ -486,11 +579,11 @@ func (p *runParser) finish(waitErr error) error {
 	if p.run.file != "" && !p.fileFinished {
 		return errors.Join(p.err, waitErr, fmt.Errorf("jest did not run selected file %s", p.run.file))
 	}
-	failed := false
+	failed := p.snapshotFailed
 	for _, value := range p.failures {
 		failed = failed || value
 	}
-	if !failed {
+	if !p.enumerationFailed {
 		for i, matched := range p.matched {
 			if !matched {
 				p.err = errors.Join(p.err, fmt.Errorf("jest did not find selected test or suite in %s: %v", p.run.file, p.run.selectors[i]))

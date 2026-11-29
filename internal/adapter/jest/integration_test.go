@@ -97,7 +97,7 @@ func TestRunRealJest(t *testing.T) {
 	if n := s.Get(fail); n == nil || n.Failure == nil || n.Failure.Diff == "" || len(n.Failure.Frames) == 0 || n.Failure.Frames[0].File != shared || n.Failure.Frames[0].Line == 0 {
 		t.Fatalf("failure details = %+v", n)
 	}
-	if loc, ok := a.Locate(fail); !ok || loc.File != shared || loc.Line == 0 || loc.Col == 0 {
+	if loc, ok := a.Locate(fail); !ok || loc.File != shared || loc.Line != 8 || loc.Col != 5 {
 		t.Errorf("Locate(failure) = %+v, %v", loc, ok)
 	}
 	diagnostic := diagnosticPrefix + fileNodeID(projects["alpha"], broken)
